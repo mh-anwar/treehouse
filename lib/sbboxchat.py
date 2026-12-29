@@ -42,6 +42,10 @@ class ChatError(Exception):
     """A finished sentence for the person."""
 
 
+class VersionMismatch(ChatError):
+    """The CLI refused to send to a server running a different version."""
+
+
 def t3_chat(req):
     try:
         home = ((sb.registry().get("users") or {}).get(ME.pw_name) or {}).get("home_box")
@@ -148,7 +152,7 @@ def t3(*args, text=None, again=True):
     if T3_SKEW in out or "matches the running server" in out:  # T3 was updated, its server still runs the older one
         why = t3_move(*t3_env()[::2]) if again and t3_ports() and not own else "Your T3 has to restart first. Open T3 once."
         if why:
-            raise ChatError(why)
+            raise VersionMismatch(why)
         return t3(*args, text=text, again=False)
     raise ChatError("T3 didn't take it: " + re.sub(r"Thread \S+", "This agent session", t3_error_line(out)))
 

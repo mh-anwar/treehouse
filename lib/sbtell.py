@@ -17,6 +17,7 @@ import sbmsg
 TTL = 6 * 3600
 MAX_TEXT = 2000
 PER_MINUTE = 6
+PARENT_PER_MINUTE = 12
 PER_START = 60
 KEY = re.compile("[a-f0-9]{48}")
 
@@ -25,8 +26,10 @@ ANSWERS = {
     "sent": "T3 accepted the update.",
     "queued": "T3 queued the update for the next turn.",
     "invalid": "That return address is invalid or expired. Include the update in your final answer.",
-    "text": f"Send a nonempty update of at most {MAX_TEXT} characters without secrets or control characters.",
-    "limit": "Too many updates. Wait a minute and retry the same text.",
+    "text": f"Send a nonempty update of at most {MAX_TEXT} characters in UTF-8 without control characters.",
+    "limit": "This delegate or its parent reached the update limit. Wait a minute and retry the same text.",
+    "version": "The parent T3 is updating. Retry the same text after it restarts.",
+    "missing": "T3 is unavailable on the parent machine. Retry the same text when T3 is installed.",
     "full": "This delegate has used all its updates. Include the rest in your final answer.",
     "gone": "The parent thread was deleted or archived. Include the update in your final answer.",
     "waiting": "The parent thread is waiting for a person. Retry the same text after they answer.",
@@ -64,29 +67,41 @@ def note(here, worker, thread, base):
                    "base TEXT, expires REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS updates (key TEXT, digest TEXT, at REAL, status TEXT, "
                    "PRIMARY KEY (key, digest))")
-        db.execute("DELETE FROM starts WHERE expires <= ?", (now,))
+        db.execute("DELETE FROM starts WHERE expires <= ?", (now - 60,))
         db.execute("DELETE FROM updates WHERE key NOT IN (SELECT key FROM starts)")
         db.execute("INSERT INTO starts VALUES (?,?,?,?,?)", (digest(key), worker, thread, base, now + TTL))
-    return (f"\n\nFor updates to the session that started you, use this in place of t3_thread_send. "
-            f"Keep the return address private. It works for six hours. Replace 'Your update here' with "
-            f"your update (up to {MAX_TEXT} characters). Retry with identical text to avoid duplicates.\n"
-            f"\n```sh\nbox t3 tell <<'END_UPDATE'\n{here}.{key}\nYour update here\nEND_UPDATE\n```")
+    return (f"\n\nFor updates to the session that started you, use box t3 tell in place of t3_thread_send. "
+            f"Keep this six-hour return address private. Never put it or the update in a shell command.\n"
+            f"1. Run `mktemp \"$HOME/.t3-tell.XXXXXXXX\"` to make a private file (mode 600).\n"
+            f"2. Use your file tool to write the next line to that file, then your update on the following "
+            f"lines (up to {MAX_TEXT} characters).\n\n{here}.{key}\n\n"
+            f"3. Replace FILE with the path from step 1 and run "
+            f"`(trap 'rm -f -- \"FILE\"' EXIT; box t3 tell < \"FILE\")`. "
+            f"This removes the file afterwards. Retry with identical text to avoid duplicates.")
 
 
-def valid(text):
-    return (isinstance(text, str) and 0 < len(text) <= MAX_TEXT and text.strip() == text
-            and all(c.isprintable() or c in "\n\t" for c in text) and not sbmsg.mask(text)[1])
+def clean(text):
+    if not isinstance(text, str) or not 0 < len(text) <= MAX_TEXT or text.strip() != text:
+        return ""
+    if any(not c.isprintable() and c not in "\n\t\u00a0\u200d" for c in text):
+        return ""
+    return sbmsg.mask(text)[0][:MAX_TEXT]
 
 
 def send(stream):
-    """The first line is the address. Keep it and the text out of both command lines."""
+    """Read a private file on standard input. Only fixed commands go over SSH."""
     from sbboxcore import fed_send_json
-    peer, _, key = stream.readline(100).strip().partition(".")
+    try:
+        address = stream.readline(100)
+        address.encode("utf-8")  # stdin can preserve bad bytes as surrogates
+        raw = stream.read(MAX_TEXT + 2)
+    except UnicodeError:
+        return result("text")
+    peer, _, key = address.strip().partition(".")
     if not sb.BOX_NAME_RE.fullmatch(peer) or not KEY.fullmatch(key):
         return result("invalid")
-    raw = stream.read(MAX_TEXT + 2)
-    text = raw.strip()
-    if len(raw) > MAX_TEXT + 1 or not valid(text):
+    text = clean(raw.strip())
+    if len(raw) > MAX_TEXT + 1 or not text:
         return result("text")
     reply = fed_send_json(peer, "box _portal t3-tell", json.dumps({"key": key, "text": text}, ensure_ascii=False), timeout=135)
     status = reply.get("status")
@@ -112,6 +127,10 @@ def reserve(db, boxes, key, msg):
         return result("full")
     if db.execute("SELECT count(*) FROM updates WHERE key = ? AND at > ?", (key, now - 60)).fetchone()[0] >= PER_MINUTE:
         return result("limit")
+    recent = db.execute("SELECT count(*) FROM updates JOIN starts USING (key) "
+                        "WHERE thread = ? AND base = ? AND at > ?", (*row[1:], now - 60)).fetchone()[0]
+    if recent >= PARENT_PER_MINUTE:
+        return result("limit")
     db.execute("INSERT INTO updates VALUES (?,?,?, 'unknown')", (key, msg, now))
     return row
 
@@ -129,6 +148,10 @@ def deliver(worker, thread, text):
     body += "\n".join("> " + line for line in text.splitlines())
     try:
         got = chat.t3("send", thread, "-", text=body, again=False)
+    except chat.VersionMismatch:
+        return "version"
+    except FileNotFoundError:
+        return "missing"
     except (chat.ChatError, subprocess.SubprocessError, OSError, ValueError, TypeError):
         return "unknown"
     return "queued" if got.get("delivery") == "queued" else "sent"
@@ -141,15 +164,18 @@ def receive(stream, boxes):
         if len(raw) > 16384:
             return result("invalid")
         req = json.loads(raw)
+    except UnicodeDecodeError:
+        return result("text")
     except (ValueError, RecursionError):
         return result("invalid")
     if not isinstance(req, dict) or set(req) != {"key", "text"}:
         return result("invalid")
     if not isinstance(req["key"], str) or not KEY.fullmatch(req["key"]):
         return result("invalid")
-    if not valid(req["text"]):
+    text = clean(req["text"])
+    if not text:
         return result("text")
-    key, msg = digest(req["key"]), digest(req["text"])
+    key, msg = digest(req["key"]), digest(text)
     path = database()
     if not path.exists():
         return result("invalid")
@@ -163,7 +189,7 @@ def receive(stream, boxes):
             previous = os.environ.get("T3CODE_HOME")
             os.environ["T3CODE_HOME"] = base
             try:
-                status = deliver(worker, thread, req["text"])
+                status = deliver(worker, thread, text)
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 status = "asleep"
             finally:
@@ -172,7 +198,7 @@ def receive(stream, boxes):
                 else:
                     os.environ["T3CODE_HOME"] = previous
             with db:
-                if status in ("asleep", "waiting"):
+                if status in ("asleep", "waiting", "version", "missing"):
                     db.execute("DELETE FROM updates WHERE key = ? AND digest = ?", (key, msg))
                 else:
                     db.execute("UPDATE updates SET status = ? WHERE key = ? AND digest = ?", (status, key, msg))

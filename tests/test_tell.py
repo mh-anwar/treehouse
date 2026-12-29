@@ -91,9 +91,79 @@ class Tell(unittest.TestCase):
     def test_invalid_or_oversize_input(self):
         for raw in ("", "null", "[]", "{", "[" * 2000, "{}" + " " * 17000):
             self.assertEqual(tell.receive(io.StringIO(raw), BOXES), tell.result("invalid"))
-        for bad in ("", "\n", "a\x00b", "x" * (tell.MAX_TEXT + 1), "password=notreal", [], "\ud800"):
+        for bad in ("", "\n", "a\x00b", "x" * (tell.MAX_TEXT + 1), [], "\ud800"):
             self.assertEqual(self.receive(bad), tell.result("text"))
         self.run.assert_not_called()
+
+    def test_definite_refusals_are_retryable_and_cost_no_quota(self):
+        sent = self.run.return_value
+        self.run.side_effect = [subprocess.CompletedProcess([], 1, "", "ServerOwnsDatabaseError"),
+                                FileNotFoundError("t3"), sent]
+        with mock.patch.object(tell, "PER_START", 1):
+            for reason in ("version", "missing"):
+                self.assertEqual(self.receive()["status"], reason)
+            self.assertEqual(self.receive(), tell.result("queued"))
+        self.assertEqual(self.run.call_count, 3)
+
+    def test_other_t3_failures_remain_uncertain(self):
+        self.run.return_value = subprocess.CompletedProcess([], 1, "", "Lost connection")
+        for _ in range(2):
+            self.assertEqual(self.receive(), tell.result("unknown"))
+        self.run.assert_called_once()
+
+    def test_address_goes_in_a_private_file_only(self):
+        for word in ("mktemp", "600", "file tool", "box t3 tell <", "rm -f"):
+            self.assertIn(word, self.note)
+        line = next(line for line in self.note.splitlines() if self.key in line)
+        self.assertEqual(line, "birchbox." + self.key)
+        self.assertNotIn("<<", self.note)
+
+    def test_a_delimiter_inside_an_update_is_data(self):
+        self.assertNotIn("END_UPDATE", self.note)
+        text = "Done\nEND_UPDATE\necho unexpected"
+        self.assertEqual(self.receive(text), tell.result("queued"))
+        self.assertIn("> END_UPDATE\n> echo unexpected", self.run.call_args.kwargs["input"])
+
+    def test_mask_before_ssh_and_on_receipt_and_keep_unicode(self):
+        chars = "\U0001f469\u200d\U0001f4bb\u00a0done"
+        text = f"token: expired already\nsecret: missing in CI\n{chars}\npassword=notreal"
+        with mock.patch.object(self.box, "fed_send_json", return_value={"status": "queued"}) as ssh:
+            self.assertTrue(tell.send(io.StringIO(f"birchbox.{self.key}\n{text}"))["ok"])
+            sent = json.loads(ssh.call_args.args[2])["text"]
+        self.assertTrue(self.receive(text)["ok"])
+        for body in (sent, self.run.call_args.kwargs["input"]):
+            self.assertIn(chars, body)
+            self.assertIn("already", body)
+            self.assertIn("in CI", body)
+            self.assertIn("[masked]", body)
+            self.assertNotIn("notreal", body)
+
+    def test_bad_utf8_is_an_input_error(self):
+        for data in (b"\xff", f"birchbox.{self.key}\n".encode() + b"\xff"):
+            for errors in ("strict", "surrogateescape"):
+                with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors=errors) as f:
+                    self.assertEqual(tell.send(f), tell.result("text"))
+        with io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8") as f:
+            self.assertEqual(tell.receive(f, BOXES), tell.result("text"))
+        self.run.assert_not_called()
+
+    def test_parent_limit_spans_keys_and_is_scoped_to_thread_and_base(self):
+        def issue(thread="parent-private", base=self.base):
+            note = tell.note("birchbox", "oakbox", thread, str(base))
+            return re.search(r"birchbox\.([a-f0-9]{48})", note)[1]
+
+        for _ in range(2):
+            key = issue()
+            for i in range(6):
+                self.assertTrue(self.receive(str(i), key=key)["ok"])
+        self.assertEqual(self.receive(), tell.result("limit"))
+        self.assertIn("minute", tell.result("limit")["error"])
+        self.assertTrue(self.receive("0", key=key)["ok"])
+        with mock.patch.object(self.box, "thread_row", return_value=True), mock.patch.object(self.box, "rows", return_value=[]):
+            self.assertTrue(self.receive(key=issue("other"))["ok"])
+            self.assertTrue(self.receive(key=issue(base=self.home))["ok"])
+        with mock.patch("time.time", return_value=tell.time.time() + 61):
+            self.assertTrue(self.receive()["ok"])
 
     def test_sleep_then_waiting_then_finished(self):
         self.awake.return_value = False
