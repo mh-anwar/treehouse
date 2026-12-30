@@ -105,7 +105,7 @@ def _whole(ev):
           "members": lambda: _members(ev.get("members")),
           "tree": lambda: _sha(ev.get("tree")),
           "check": lambda: isinstance(ev.get("check"), str) and checks.NAME.fullmatch(ev["check"]),
-          "outcome": lambda: ev.get("outcome") in ("passed", "failed", "timeout", "empty"),
+          "outcome": lambda: ev.get("outcome") in ("passed", "failed"),
           "tasks": lambda: isinstance(ev.get("tasks"), list) and all(_id(t) for t in ev["tasks"]),
           "place": lambda: isinstance(ev.get("repo"), str) and REPO.fullmatch(ev["repo"])
           and isinstance(ev.get("target"), str) and checks.BRANCH.fullmatch(ev["target"])}
@@ -179,9 +179,6 @@ def fold(state, ev):
                           "check": _text(ev.get("check"), 40), "commit": _text(ev.get("commit"), 64), "ts": ts,
                           "tries": ev["tries"][:4] if isinstance(ev.get("tries"), list) else []})
         del q["runs"][:-50]
-        # The target fails without the change as well, so that said nothing about it. These files still need this check.
-        if _sha(ev.get("excused")) and (rows := q["failed"].get(f"{ev['repo']} {ev['excused']}", {}).get(_text(ev.get("check")))):
-            rows.clear()
         for m in _members(ev.get("members")) or ():
             if (e := here(m)) and e["state"] == WAITING:
                 e["why"] = "" if ev.get("outcome") == "passed" else why
@@ -403,6 +400,30 @@ def ground(state, members):
     return json.dumps(rows, sort_keys=True, default=str)
 
 
+def altered(state, members, where):
+    """Why these submissions aren't what was judged any more, or ""."""
+    for m in members:
+        e = queue(state)["entries"].get(m[0])
+        if not e or member(e) != m or place(e["repo"], e["target"]) != where or e["state"] not in (WAITING, LANDED):
+            return f"task #{m[0]} changed while it was being checked"
+        # Landed already: a line that was wrong when it was written can have come true with this very push.
+        if e["state"] == WAITING and (why := not_ready(state, e)):
+            return f"task #{m[0]} changed while it was being checked: {why}"
+    return ""
+
+
+def overtaken(state, members, judged):
+    """Why what these submissions were judged on isn't so any more, or ""."""
+    included, before, files, green, hold = judged
+    if other := strangers(state, {m[0] for m in members}, included):
+        return f"the work of task {numbers(other[:3])} came to be in what was checked, and {'it isn' if len(other) == 1 else 'they aren'}'t part of it"
+    if hold and queue(state)["failed"].get(files) or queue(state)["failed"].get(files, {}).keys() - green:
+        return f"the files of {numbers(m[0] for m in members)} failed a check somewhere else while they were being checked"
+    if ground(state, members) != before:
+        return f"what {numbers(m[0] for m in members)} build on changed while it was being checked"
+    return ""
+
+
 def under_way(state, i):
     """The push a task is part of that nobody has heard the end of, or None."""
     return next((p for p in queue(state)["pushes"].values() if p["state"] == "sent" and i in [m[0] for m in p["members"]]), None)
@@ -439,13 +460,7 @@ def check(state, ev):
         judged = JUDGED.get(ev["commit"])
         if not judged:
             return "only the run that built and checked a candidate may push it"
-        included, before, files, green, hold = judged
-        if other := strangers(state, {m[0] for m in ev["members"]}, included):
-            return f"the work of task {numbers(other[:3])} came to be in what was checked, and {'it isn' if len(other) == 1 else 'they aren'}'t part of it"
-        if any(name not in green or rows and hold for name, rows in queue(state)["failed"].get(files, {}).items()):
-            return f"the files of {numbers(m[0] for m in ev['members'])} failed a check somewhere else while they were being checked"
-        if ground(state, ev["members"]) != before:
-            return f"what {numbers(m[0] for m in ev['members'])} build on changed while it was being checked"
+        return overtaken(state, ev["members"], judged) or None
     return None
 
 
@@ -489,13 +504,8 @@ def _refusal(state, ev, now):
         return f"merging into {ev['target']} {LOST}"
     p = q["pushes"].get(push_of(ev)) if op in ("refused", "landed") else None
     if op == "push":
-        for m in ev["members"]:
-            e = entries.get(m[0])
-            if not e or member(e) != m or place(e["repo"], e["target"]) != where or e["state"] not in (WAITING, LANDED):
-                return f"task #{m[0]} changed while it was being checked"
-            # Landed already: a line that was wrong when it was written can have come true with this very push.
-            if e["state"] == WAITING and (why := not_ready(state, e)):
-                return f"task #{m[0]} changed while it was being checked: {why}"
+        if why := altered(state, ev["members"], where):
+            return why
     elif op == "back":
         m = ev["members"][0]
         if not (e := entries.get(m[0])) or member(e) != m or place(e["repo"], e["target"]) != where or e["state"] != WAITING:
@@ -1140,7 +1150,7 @@ class Work:
         """One check, and once more on the very same files when it fails: ("passed", "failed", "flaky" or "stopped", its runs).
         tree: the files a failure is written down for, before anything else happens."""
         runs = []
-        while not runs or len(runs) == 1 and runs[0]["outcome"] in ("failed", "timeout"):
+        while not runs or len(runs) == 1 and runs[0]["outcome"] == "failed":
             r = self.one(name, copy, commit)
             if r["outcome"] == "stopped":          # the machine ended it: that says nothing about the change
                 return "stopped", [r]
@@ -1172,13 +1182,11 @@ class Work:
         # What failed on these files before isn't forgotten: whatever is selected now, whoever asks, and on whatever they stand.
         # Asked of the board now: the other half of a batch may have been the very same files.
         known = queue(self.ctx.state())["failed"].get(f"{self.m.key} {c['tree']}", {})
-        for name in [n for n in known if n not in self.conf["checks"]]:
-            rows = known.pop(name)
-            if rows:
-                return {**out, "outcome": "gone", "check": name, "why": rows[0][1]}
+        if gone := next((n for n in known if n not in self.conf["checks"]), None):
+            return {**out, "outcome": "gone", "check": gone, "why": known[gone][0][1]}
         for name, rows in known.items():
             steady = all(x[0] != "passed" for x in rows)
-            if rows and (steady or self.conf["flaky"] == "hold"):
+            if steady or self.conf["flaky"] == "hold":
                 return {**out, "outcome": "failed" if steady else "flaky", "check": name, "why": rows[0][1]}
         if self.spent >= (self.asked_budget or self.conf["budget"]):
             return {**out, "outcome": "budget"}
@@ -1208,30 +1216,20 @@ class Work:
         return out
 
     def to_blame(self, c, name):
-        """Is it the change that fails this check? Not when the target moved meanwhile, and Stop when the target has the same trouble."""
-        said, runs = "passed", []
+        """Is it for the builder to look into? Not when the target moved meanwhile. When the target fails the check too, that only tells
+        where to look: the failure stays with these files, and the queue stops here until the target is repaired."""
         if name in self.conf["checks"]:
             copy = self.copy(c["base"])
             try:
-                said, runs = self.ask(name, copy, c["base"])
+                r = self.one(name, copy, c["base"])
             finally:
                 self.m.drop(copy[0])
-        if self.still(c["base"]) and said == "passed":
-            return True
-        if self.tip != c["base"]:
-            return False
-        ours = [x[0] for x in queue(self.ctx.state())["failed"].get(f"{self.m.key} {c['tree']}", {}).get(name, [])]
-        theirs, stay = [x["outcome"] for x in runs], f"{numbers(c['order'])} stay in the queue: the check {name} fails, and on {self.target} itself it "
-        if said != "failed":
-            raise Stop(stay + ("fails and passes by turns" if said == "flaky" else "was ended by the machine") + ", so nobody can say why")
-        if theirs[0] == "empty" and "empty" not in ours:
-            return True                       # it has no tests there yet. The change's own ones fail
-        # Only the very same trouble, as often, takes the failure off the change. No tests prove nothing about it.
-        if "empty" not in theirs and len(ours) <= len(theirs) and set(ours) == set(theirs):
-            self.tell("result", tasks=[], commit=c["base"], outcome=said, check=name, excused=c["tree"], split=True,
-                      text=f"{self.target} without the change: {name} fails too")
-        raise Stop(f"{self.target} itself fails the check {name} ({runs[0]['why']}), also without the waiting changes. Nobody's change is to "
-                   "blame; repair that first")
+            if r["outcome"] != "passed" and self.still(c["base"]):
+                raise Stop(f"{self.target} itself fails the check {name} too ({r['why']}), without the waiting changes. Nothing lands there until "
+                           "that is repaired, and nobody's change is returned for it")
+            if r["outcome"] != "passed":
+                return False
+        return self.still(c["base"])
 
     def still(self, base):
         """Is the target where it was judged? What failed against an older one says nothing now, and everything starts over."""
@@ -1324,13 +1322,25 @@ class Work:
         self.landed.append({"commit": commit, "tasks": done})
         self.notes += [f"Task #{m[0]} isn't done: {entries[m[0]]['why']}." for m in members if m[0] in entries and m[0] not in done]
 
+    def judged(self, c, state):
+        return (self.m.new_commits(c["base"], c["commit"]), ground(state, c["members"]), f"{self.m.key} {c['tree']}", c["green"],
+                self.conf["flaky"] == "hold")
+
+    def as_judged(self, c, state):
+        """Asked once more before saying that it passes: is all of it still so?"""
+        if not self.still(c["base"]):
+            return False
+        now = self.ctx.state()
+        if why := altered(now, c["members"], self.where) or overtaken(now, c["members"], self.judged(c, state)):
+            self.moved(why)
+        return not why
+
     def push(self, c, state):
         """Land a candidate that has just passed. The board takes the push only if everything is as it was
         judged, and the remote only while the target is still at the commit it was tested on."""
         if not self.still(c["base"]):
             return
-        included = self.m.new_commits(c["base"], c["commit"])
-        JUDGED[c["commit"]] = (included, ground(state, c["members"]), f"{self.m.key} {c['tree']}", c["green"], self.conf["flaky"] == "hold")
+        JUDGED[c["commit"]] = self.judged(c, state)
         try:
             self.tell("push", commit=c["commit"], base=c["base"], members=c["members"],
                       text=f"pushing {numbers(c['order'])} to {self.target}")
@@ -1402,6 +1412,8 @@ class Work:
                 if publish:
                     self.push(c, state)
                     continue
+                if not self.as_judged(c, state):
+                    continue
                 self.passed.append({"commit": c["commit"], "base": base, "tasks": c["order"], "checks": c["selection"]["checks"],
                                     "widened": [say(w) for w in c["selection"]["wide"]]})
                 return
@@ -1430,12 +1442,26 @@ class Work:
         gone = {t for r in self.landed for t in r["tasks"]} | {t for r in self.passed for t in r["tasks"]} | {b["task"] for b in self.back}
         left = [i for i, e in q["entries"].items() if place(e["repo"], e["target"]) == self.where and e["state"] == WAITING and i not in gone]
         why = {w["task"]: w["why"] for w in plan.get("waiting", [])}
-        fine = {t for r in self.landed + self.passed for t in r["tasks"]} | {i for i, e in q["entries"].items() if e["state"] == LANDED}
+        fine, tip = {t for r in self.passed for t in r["tasks"]}, ""
+        if asked:                   # what landed can have been taken off again: the remote knows
+            with contextlib.suppress(GitError):
+                tip = self.m.fetch(self.target)
+        for i in dict.fromkeys(asked):
+            if (e := q["entries"].get(i)) and e["state"] == LANDED:
+                if tip and on_target(self.m, e, tip):
+                    fine.add(i)
+                else:
+                    self.notes.append(f"Task #{i} landed once, and {self.target} " + ("doesn't have it now." if tip else "can't be asked now."))
         missing = [i for i in dict.fromkeys(asked) if i not in fine]
         return {"ok": not stopped and not self.back and not missing, "missing": missing, "repo": self.m.key, "target": self.target, "base": self.tip, "landed": self.landed,
                 "passed": self.passed, "back": self.back, "stopped": stopped, "notes": self.notes, "runs": self.spent,
                 "waiting": [{"task": i, "why": why.get(i) or q["entries"][i]["why"] or "its turn comes later"} for i in left],
                 "logs": self.dir}
+
+
+def on_target(m, e, tip):
+    """Is all of a landed submission there?"""
+    return all(m.within(c, tip) for c in (e["landed"], e["commit"], e["test"]) if c)
 
 
 def _fits(pattern, path):
@@ -1555,11 +1581,13 @@ def cmd_submit(a, ctx):
         try:
             ctx.append(ev)
             rows.append({"task": i, "ok": True, "commit": build, "note": f"#{i} is in the queue for {target}"})
-        except ValueError as e:
-            e2 = queue(ctx.state())["entries"].get(i)      # asked again after a lost answer: that's fine, and nothing changed
+        except ValueError as err:
+            e2, text = queue(ctx.state())["entries"].get(i), str(err)      # asked again after a lost answer: that's fine, and nothing changed
             same = bool(e2 and e2["commit"] == build and (e2["repo"], e2["target"]) == (m.key, target)
                         and e2["state"] in (WAITING, PUSHING, LANDED))
-            rows.append({"task": i, "ok": same, "commit": build, "note" if same else "error": str(e)})
+            if same and e2["state"] == LANDED and not on_target(m, e2, tip):
+                same, text = False, f"task #{i} landed once, and {target} doesn't have it now. Its work needs a new task"
+            rows.append({"task": i, "ok": same, "commit": build, "note" if same else "error": text})
     ok = all(r["ok"] for r in rows)
     ctx.out({"ok": ok, "repo": m.key, "target": target, "tasks": rows}, "\n".join(r.get("note") or r["error"] for r in rows))
     return 0 if ok else 1
@@ -1666,11 +1694,13 @@ def focused(a, ctx):
     w.tip = m.tip(target)
     w.conf, state = opted_in(m, w.tip), ctx.state()
     p = arrange(state, m, w.conf, w.where, w.tip, a.ids)
-    if missing := [x for x in p["waiting"] if x["task"] in a.ids]:
-        raise Stop(f"#{missing[0]['task']} can't be checked: {missing[0]['why']}")
-    c, clashes, _ = w.candidate(w.tip, p["batch"], p["needs"], state)
-    if clashes or not c:
-        raise Stop(f"#{clashes[0][0]} conflicts in {', '.join(say(f, 80) for f in clashes[0][1][:5])}" if clashes else "nothing to check")
+    # All that was asked for at once, whatever the size of a batch.
+    c, clashes, _ = w.candidate(w.tip, p["batch"] + p["later"], p["needs"], state)
+    if not c:
+        raise Stop(f"none of {numbers(a.ids)} can be checked: " + "; ".join([*(f"#{x['task']} {x['why']}" for x in p["waiting"]),
+                                                                          *(f"#{i} conflicts" for i, *_ in clashes)] or ["they landed already"]))
+    why = {x["task"]: x["why"] for x in p["waiting"]} | {i: f"it conflicts in {', '.join(say(f, 80) for f in files[:5])}" for i, files, _ in clashes}
+    missing = [{"task": i, "why": why.get(i, "it landed already, or needs a change that conflicts")} for i in dict.fromkeys(a.ids) if i not in c["order"]]
     sel = w.selection(c, state)
     names = sel["checks"] if sel["wide"] else [n for n in sel["checks"] if n not in w.conf["required"] or n in w.conf["first"]
                                               or any(n in need and rx.fullmatch(f) for _, rx, need in w.conf["paths"]
@@ -1682,10 +1712,14 @@ def focused(a, ctx):
             r = w.one(n, copy, c["commit"])
             rows.append({x: r[x] for x in ("check", "outcome", "why", "code", "secs")}
                         | ({} if r["outcome"] == "passed" else {"output": tail(r["log"], (copy[0], w.dir))}))
-    ok = all(r["outcome"] == "passed" for r in rows)
-    ctx.out({"ok": ok, "target": target, "commit": c["commit"], "checks": rows, "widened": [say(x) for x in sel["wide"]], "logs": w.dir},
+    c["green"] = [r["check"] for r in rows]
+    ok = all(r["outcome"] == "passed" for r in rows) and not missing
+    if ok and not w.as_judged(c, state):
+        raise Stop(f"{w.notes[-1].rstrip('.')}. Ask again")
+    ctx.out({"ok": ok, "target": target, "commit": c["commit"], "tasks": c["order"], "missing": missing, "checks": rows, "widened": [say(x) for x in sel["wide"]], "logs": w.dir},
             "\n".join([*(f"{r['check']}: {r['outcome']}" + (f", {r['why']}" if r["why"] else "") for r in rows),
                        "" if rows else "No path of this change has a check of its own.",
+                       *(f"Not checked: #{x['task']}, {x['why']}" for x in missing),
                        "Before landing, everything required still runs on the changes together."]).strip())
     return 0 if ok else 1
 

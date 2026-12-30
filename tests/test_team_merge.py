@@ -55,8 +55,10 @@ with open(os.environ["RUNLOG"], "a") as f:
     f.write(name + " " + os.getcwd() + "\\n")
 here = {{f for _, _, fs in os.walk(".") for f in fs}}
 print("output of", name, os.getcwd(), "token=" + "ghp_" + "a" * 36)
-if name + "-none" not in here:
-    print("===== 2 passed in 0.01s =====")
+for a in sys.argv:
+    if a.startswith("--junitxml="):
+        with open(a[11:], "w") as f:
+            f.write("<testsuites><testsuite>" + ("" if name + "-none" in here else "<testcase name='a'/>") + "</testsuite></testsuites>")
 if "slow" in here:
     time.sleep(60)
 if "wait" in here:
@@ -72,7 +74,6 @@ for f in here:
         open(mark, "w").close()
         sys.exit(1)
 if name + "-none" in here:
-    print("no tests ran in 0.00s")
     sys.exit(5)
 if "left" in here and "right" in here or name + "-fails" in here or any(f.startswith("bad") for f in here):
     print("it is broken")
@@ -152,48 +153,107 @@ class TheMap(unittest.TestCase):
 
 
 class Verdicts(unittest.TestCase):
-    def test_exit_codes_are_read_per_runner(self):
-        for runner, code, out, want in (
-                ("pytest", 0, "3 passed in 0.12s", "passed"), ("pytest", 0, "== 1 failed, 2 passed, 1 skipped in 61.2s (0:01:01) ==", "failed"),
-                ("pytest", 0, "== 2 passed, 1 skipped in 61.2s (0:01:01) ==", "passed"),
-                ("pytest", 0, "", "empty"), ("pytest", 0, "no tests ran in 0.01s", "empty"), ("pytest", 0, "2 skipped in 0.01s", "empty"), ("pytest", 5, "no tests ran in 0.01s", "empty"), ("pytest", 5, "", "failed"), ("pytest", 1, "", "failed"), ("pytest", 4, "", "failed"),
-                ("exit-code", 5, "", "failed"), ("exit-code", 0, "", "passed"), ("exit-code", 124, "", "timeout"), ("exit-code", -9, "", "failed"),
-                ("unittest", 0, "Ran 3 tests in 0.1s\n\nOK", "passed"), ("unittest", 0, "Ran 0 tests in 0.0s\n\nOK", "empty"),
-                ("unittest", 5, "Ran 0 tests in 0.0s", "empty"), ("unittest", 0, "", "empty"), ("unittest", 1, "Ran 3 tests in 1s", "failed"),
-                ("unittest", 0, "Ran 2 tests in 0.1s\n\nOK (skipped=2)", "empty"), ("unittest", 0, "Ran 0 tests in 0.1s\n\nOK (skipped=1)", "empty"),
-                ("unittest", 0, "Ran 2 tests in 0.1s\n\nOK (skipped=1, expected failures=1)", "empty"),
-                ("unittest", 0, "Ran 1 test in 0.1s\n\nOK (expected failures=1)", "empty"),
-                ("unittest", 0, "Ran 3 tests in 0.1s\n\nOK (skipped=1, expected failures=1)", "passed"),
-                ("pytest", 0, "2 xfailed in 0.1s", "empty"), ("pytest", 0, "1 xfailed, 1 xpassed in 0.1s", "empty"), ("pytest", 0, "3 deselected in 0.1s", "empty"),
-                ("node", 0, "\u2714 a.test.js (20.1ms)\n\u2139 tests 1\n\u2139 pass 1", "empty"), ("node", 0, "ok 1 - ui/a.test.mjs\n# tests 1\n# pass 1", "empty"),
-                ("node", 0, "\u2714 a.test.js (20.1ms)\n\u2714 adds (1ms)\n\u2139 pass 2", "passed"), ("node", 0, "# tests 2\n# pass 0\n# todo 2", "empty"),
-                ("jest", 0, "Tests:       2 todo, 2 total", "empty"), ("vitest", 0, "      Tests  1 expected fail | 2 todo (3)", "empty"),
-                ("go", 0, "--- PASS: TestA (0.0s)\n    --- SKIP: TestA/one (0.0s)\nok  \texample.net/a", "empty"),
-                ("go", 0, "--- PASS: TestA (0.0s)\n    --- SKIP: TestA/one (0.0s)\n    --- PASS: TestA/two (0.0s)\nok  \texample.net/a", "passed"),
-                ("cargo", 0, "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 7 filtered out", "empty"),
-                ("node", 0, "# tests 4\n# pass 4", "passed"), ("node", 0, "\u2139 tests 2\n\u2139 pass 0\n\u2139 skipped 2", "empty"),
-                ("jest", 0, "Tests:       2 skipped, 2 total", "empty"), ("vitest", 0, "      Tests  2 skipped (2)", "empty"),
-                ("jest", 0, "No tests found, exiting with code 0", "empty"), ("jest", 1, "No tests found, exiting with code 1", "empty"),
-                ("jest", 1, "FAIL ui/a.test.js\n    Expected: \"No tests found\"\nTests:       1 failed, 1 total", "failed"),
-                ("jest", 1, "No tests found, exiting with code 1\nTests:       1 failed, 1 total", "failed"),
-                ("jest", 1, "    No tests found, exiting with code 1", "failed"), ("vitest", 1, "x No test files found", "failed"),
-                ("jest", 0, "Tests:       1 failed, 3 passed, 4 total", "failed"), ("jest", 0, "Tests:       3 passed, 3 total", "passed"),
-                ("vitest", 0, "\x1b[2m      Tests \x1b[22m \x1b[1m\x1b[32m3 passed\x1b[39m\x1b[22m\x1b[90m (3)\x1b[39m", "passed"),
-                ("vitest", 0, "No test files found, exiting with code 0", "empty"),
-                ("go", 0, "--- PASS: TestA (0.00s)\nok  \texample.net/a\t0.01s", "passed"), ("go", 0, "ok  \texample.net/a\t0.01s", "empty"),
-                ("go", 0, "--- SKIP: TestA (0.00s)\nok  \texample.net/a\t0.01s", "empty"), ("go", 0, "?   \texample.net/a\t[no test files]", "empty"),
-                ("go", 0, "ok  \texample.net/a\t0.01s [no tests to run]", "empty"),
-                ("cargo", 0, "test result: ok. 0 passed; 0 failed; 0 ignored\ntest result: ok. 2 passed; 0 failed", "passed"),
-                ("cargo", 0, "test result: ok. 0 passed; 0 failed; 3 ignored", "empty"), ("cargo", 101, "running 2 tests", "failed"),
-                ("exit-code", 143, "[treehouse] this job was stopped because it reached its own memory limit (4G).", "stopped")):
-            self.assertEqual(checks.judge(runner, code, out)[0], want, (runner, code, out))
+    def said(self, runner, run, files, **more):
+        """(outcome, why) of a real check on a folder with these files."""
+        limit = shutil.which("timeout")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(checks.shutil, "which", {"timeout": limit}.get):
+            tree = os.path.join(d, "tree")
+            for path, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(tree, path)), exist_ok=True)
+                with open(os.path.join(tree, path), "w") as f:
+                    f.write(text)
+            r = checks.run("x", {"run": run, "runner": runner, "dir": ".", "timeout": 100, **more}, tree, os.path.join(d, "log"))
+            with open(os.path.join(d, "log")) as f:
+                self.log = f.read()
+            return r["outcome"], r["why"]
+
+    def table(self, runner, run, rows):
+        for files, args, want in rows:
+            with self.subTest(files=files, args=args):
+                self.assertEqual(self.said(runner, [*run, *args], files)[0], want, self.log)
+
+    def test_unittest(self):
+        head = "import unittest\nclass T(unittest.TestCase):\n"
+        self.table("unittest", [sys.executable, "-m", "unittest"], [
+            ({"test_a.py": head + "    def test(self): pass\n"}, [], "passed"),
+            ({"tests/test_a.py": "import mine\n" + head + "    def test(self): self.assertEqual(mine.X, 1)\n", "mine.py": "X = 1\n"},
+             ["discover", "-s", "tests"], "passed"),
+            ({"test_a.py": head + "    def test(self):\n        for i in 1, 2:\n            with self.subTest(i): pass\n"}, [], "passed"),
+            ({"test_a.py": head + "    def test(self): self.fail()\n"}, [], "failed"),
+            ({"test_a.py": head + "    @unittest.expectedFailure\n    def test(self): self.fail()\n"}, [], "failed"),
+            ({"test_a.py": head + "    @unittest.skip('later')\n    def test(self): pass\n"}, [], "failed"),
+            ({"test_a.py": head + "    def test(self):\n        with self.subTest(1): self.skipTest('later')\n"}, [], "failed"),
+            ({"test_a.py": head + "    def test(self): print('Ran 5 tests in 0.1s', 'OK')\n    test = unittest.skip('x')(test)\n"}, [], "failed"),
+            ({"test_a.py": "import os\nos._exit(0)\n"}, [], "failed"), ({"a.txt": ""}, [], "failed")])
+
+    @unittest.skipUnless(shutil.which("pytest") and not subprocess.run(["pytest", "--version"], capture_output=True).returncode
+                         or shutil.which("uv") and not subprocess.run(["uv", "run", "-q", "--no-project", "--with", "pytest", "pytest", "--version"],
+                                                                      capture_output=True).returncode, "no pytest here")
+    def test_pytest(self):
+        run = ["pytest"] if not subprocess.run(["pytest", "--version"], capture_output=True).returncode else \
+            ["uv", "run", "-q", "--no-project", "--with", "pytest", "pytest"]
+        self.table("pytest", run, [
+            ({"test_a.py": "def test(): pass\n"}, ["-q", "-q"], "passed"),
+            ({"test_a.py": "import pytest\n@pytest.mark.xfail\ndef test(): assert 0\n"}, [], "failed"),
+            ({"test_a.py": "import pytest\ndef test(): pytest.skip()\n"}, [], "failed"),
+            ({"test_a.py": "def test(): pass\n"}, ["-k", "nothing"], "failed"), ({"test_a.py": "def test(): assert 0\n"}, [], "failed")])
+
+    @unittest.skipUnless(shutil.which("node"), "no Node here")
+    def test_node(self):
+        t = 'const {test} = require("node:test");\n'
+        self.table("node", ["node", "--test"], [
+            ({"a.test.js": t + 'test("adds", () => {})'}, [], "passed"),
+            ({"a.test.js": t + 'test("fetches file.js", () => {})'}, [], "passed"),
+            ({"a.test.js": t + 'test("p", async t => { await t.test("in", () => {}) })'}, [], "passed"),
+            ({"a.test.js": t + 'test("p", async t => { await t.test("in", {skip: true}, () => {}) })'}, [], "failed"),
+            ({"a.test.js": t + 'test("a", {todo: true}, () => {})'}, [], "failed"),
+            ({"a.test.js": t + 'test("a", () => { throw 1 })'}, [], "failed"),
+            ({"a.test.js": "\n"}, [], "failed"), ({"checks/plain": "\n"}, ["checks/plain"], "failed")])
+
+    @unittest.skipUnless(shutil.which("go"), "no Go here")
+    def test_go(self):
+        mod, head = {"go.mod": "module x\ngo 1.21\n"}, 'package x\nimport "testing"\n'
+        one = {**mod, "a_test.go": head + 'func TestA(t *testing.T) { t.Run("one", func(t *testing.T) {}) }\n'}
+        self.table("go", ["go", "test"], [
+            (one, ["./..."], "passed"), (one, ["-run", "TestA/none", "./..."], "failed"), (one, ["-run", "Nope", "./..."], "failed"),
+            ({**mod, "a_test.go": head + 'func TestA(t *testing.T) { t.Run("one", func(t *testing.T) { t.Skip() }) }\n'}, ["./..."], "failed"),
+            ({**mod, "a_test.go": head + "func TestA(t *testing.T) { t.Fatal() }\n"}, ["./..."], "failed"),
+            ({**mod, "a.go": "package x\n"}, ["./..."], "failed")])
+        self.assertIn("no test files", self.log)            # people still get something to read
+
+    def test_jest_and_vitest_s_results(self):
+        """Neither is installed here: a stand-in writes the format both document."""
+        write = "import json, sys\nf = [a.split('=')[1] for a in sys.argv if a.startswith('--output')][0]\njson.dump({'testResults': [{'assertionResults': "
+        for runner in ("jest", "vitest"):
+            for words, want in ((["passed", "pending"], "passed"), (["pending", "todo", "skipped", "disabled"], "failed"), ([], "failed"),
+                                (["passed", "failed"], "failed")):
+                text = write + repr([{"status": w} for w in words]) + "}]}, open(f, 'w'))\n"
+                self.assertEqual(self.said(runner, [sys.executable, "it.py"], {"it.py": text})[0], want, (runner, words))
+
+    def test_what_a_program_prints_is_no_result(self):
+        loud = "print('===== 3 passed in 0.1s =====')\n"
+        self.assertEqual(self.said("pytest", [sys.executable, "it.py"], {"it.py": loud}), ("failed", "it left no results that can be read"))
+        self.assertEqual(self.said("exit-code", [sys.executable, "it.py"], {"it.py": loud})[0], "passed")
+        for mess in ("import os, sys; os.mkfifo(sys.argv[-1][11:])", "import os, sys; os.symlink('/etc/passwd', sys.argv[-1][11:])",
+                     "import sys; open(sys.argv[-1][11:], 'w').write('<a><b>')"):
+            self.assertEqual(self.said("pytest", [sys.executable, "it.py"], {"it.py": mess})[0], "failed", mess)
+
+    def test_exit_codes(self):
+        for code, log, want in ((0, "", "passed"), (5, "", "failed"), (124, "", "failed"), (-9, "", "failed"),
+                                (143, "[treehouse] this job was stopped because it reached its own memory limit (4G).", "stopped")):
+            self.assertEqual(checks.judge("exit-code", code, log, "", "")[0], want, code)
+
+    def test_a_runner_has_to_be_started_by_the_check_itself(self):
+        for runner, run in (("go", '["make", "test"]'), ("node", '["npm", "test"]'), ("unittest", '["./run-tests"]'), ("cargo", '["cargo", "test"]')):
+            with self.assertRaises(checks.BadMap, msg=runner):
+                checks.parse(MAP.replace('["fake-check", "ui"]\nrunner = "exit-code"', f'{run}\nrunner = "{runner}"').encode())
 
     def test_a_time_limit_ends_the_check_and_what_it_started(self):
         limit = shutil.which("timeout")
         with tempfile.TemporaryDirectory() as d, mock.patch.object(checks.shutil, "which", {"timeout": limit}.get):
             c = {"run": ["sh", "-c", "sleep 300 & echo $! > pid; wait"], "runner": "exit-code", "dir": ".", "timeout": 1}
             r = checks.run("x", c, d, os.path.join(d, "log"))
-            self.assertEqual(r["outcome"], "timeout")
+            self.assertEqual((r["outcome"], r["why"]), ("failed", "it took longer than its time limit"))
             with open(os.path.join(d, "pid")) as f:
                 pid = f.read().strip()
             time.sleep(0.1)
@@ -658,7 +718,7 @@ class NoTests(Base):
         a = self.task({"docs/suite-none": "1"})
         r = self.box("land")[1]
         self.assertEqual((r["landed"], [b["task"] for b in r["back"]]), ([], [a]))
-        self.assertIn("found no tests", r["back"][0]["why"])
+        self.assertIn("exit code 5", r["back"][0]["why"])
 
 
 class TheProjectDecides(Base):
@@ -1236,26 +1296,6 @@ class OneTaskPerCommit(Base):
         r = self.box("land")[1]
         self.assertEqual((r["landed"], [b["task"] for b in r["back"]], self.on_main("docs/api-fails")), ([], [a], False), r)
 
-    def test_a_check_that_failed_on_the_target_too_is_still_needed(self):
-        start = self.main()
-        self.advance({"docs/api-fails": "1"})
-        a = self.task({"docs/a": "1"}, plan={"paths": ["ui/**"]})
-        self.assertIn("main itself fails the check api", self.box("land")[1]["stopped"])
-        self.plan(a, paths=["docs/**"])
-        git("update-ref", "refs/heads/main", start, cwd=self.repo)
-        r = self.box("land")[1]
-        self.assertEqual((r["landed"], [b["task"] for b in r["back"]]), ([], [a]), r)
-
-    def test_a_target_that_failed_too_is_no_mark_against_the_change(self):
-        broken = os.path.join(self.tmp, "broken")
-        with open(os.path.join(self.tmp, "bin", "fake-check"), "a") as f:
-            f.write(f"\nsys.exit(os.path.exists({broken!r}))\n")
-        open(broken, "w").close()
-        a = self.task({"docs/a": "1"})
-        self.assertIn("main itself fails", self.box("land")[1]["stopped"])
-        os.unlink(broken)
-        self.assertEqual(self.box("land")[1]["landed"][0]["tasks"], [a])
-
     def test_a_result_touches_only_what_it_judged(self):
         a = self.task({"docs/bad": "1"})
         test = self.worker({"docs/test_a": "1"})
@@ -1402,22 +1442,28 @@ class WhoIsToBlame(Base):
             return {**r, "outcome": said, "why": "" if said == "passed" else said, "code": 0 if said == "passed" else 1}
         return mock.patch.object(checks, "run", look)
 
-    def test_a_target_without_tests_clears_nothing(self):
-        """The change brings the first tests, and they fail. That the target finds none is no excuse for that."""
-        a = self.task({"docs/first": "1"})
-        with self.by_files(lambda name, files: "failed" if "first" in files else "empty"):
+    def test_a_target_that_fails_in_its_own_way_excuses_nothing(self):
+        """Nothing lands until it is repaired, nobody's change is returned meanwhile, and what failed stays failed."""
+        self.advance({"docs/broken": "1"})
+        a, b = self.task({"docs/first": "1"}), self.task({"docs/b": "1"})
+        with self.by_files(lambda name, files: "failed" if {"first", "broken"} & files else "passed"):
+            for _ in range(2):
+                r = self.box("land")[1]
+                self.assertEqual((r["landed"], r["back"]), ([], []))
+                self.assertIn("main itself fails the check suite too", r["stopped"])
+            for x in merge.queue(self.state())["failed"].values():
+                self.assertTrue(all(x.values()))
+            self.advance({"docs/broken": None})
             r = self.box("land")[1]
-        self.assertEqual([b["task"] for b in r["back"]], [a], r)
-        rows = [v for x in merge.queue(self.state())["failed"].values() for v in x.values()]
-        self.assertEqual([x[0] for x in rows[0]], ["failed", "failed"])
+        self.assertEqual(([x["tasks"] for x in r["landed"]], [x["task"] for x in r["back"]]), ([[b]], [a]), r)
 
-    def test_another_kind_of_trouble_on_the_target_clears_nothing(self):
-        a = self.task({"docs/first": "1"})
-        with self.by_files(lambda name, files: "failed" if "first" in files else "timeout"):
+    def test_files_that_failed_beside_a_broken_target_stay_failed(self):
+        a = self.task({"docs/a": "1"})
+        broken = [True] * 3                      # twice for the change, once for the target
+        with self.by_files(lambda name, files: "failed" if broken and broken.pop() else "passed"):
+            self.assertIn("main itself fails", self.box("land")[1]["stopped"])
             r = self.box("land")[1]
-        self.assertEqual((r["back"], self.entry(a)["state"]), ([], "queued"))
-        self.assertIn("main itself fails", r["stopped"])
-        self.assertTrue(all(v for x in merge.queue(self.state())["failed"].values() for v in x.values()))
+        self.assertEqual((r["landed"], [x["task"] for x in r["back"]]), ([], [a]), r)
 
     def test_a_target_that_was_repaired_during_the_checks(self):
         a = self.task({"docs/new": "1"})
@@ -1472,6 +1518,38 @@ class WhoIsToBlame(Base):
         self.assertEqual(self.box("check", need)[0], 0)
         self.assertEqual(self.box("land", need)[0], 0)
         self.assertEqual(self.box("land", need)[0], 0)               # asked again: it is there
+
+    def test_asked_again_after_the_target_was_set_back(self):
+        start = self.main()
+        a = self.task({"docs/a": "1"})
+        self.box("land", a)
+        git("update-ref", "refs/heads/main", start, cwd=self.repo)
+        for op in ("land", "check"):
+            code, r = self.box(op, a)
+            self.assertEqual((code, r["missing"]), (1, [a]))
+            self.assertIn("landed once, and main doesn't have it now", " ".join(r["notes"]))
+        self.assertIn("landed once", self.box("submit", a)[1]["tasks"][0]["error"])
+
+    def test_a_check_is_only_fine_for_what_is_there_at_its_end(self):
+        a = self.task({"docs/a": "1"})
+        with during(lambda: self.box("withdraw", a)):
+            code, r = self.box("check", a)
+        self.assertEqual((code, r["passed"], r["missing"]), (1, [], [a]))
+        self.box("submit", a)
+        with during(lambda: self.advance({"docs/bad": "1"})):
+            code, r = self.box("check", a)
+        self.assertEqual((code, r["passed"]), (1, []), r)
+
+    def test_focused_tests_everything_it_was_asked_for(self):
+        self.advance({checks.FILE: MAP.replace("version = 1", "version = 1\nbatch = 1")})
+        a, b = self.task({"ui/a.js": "1"}), self.task({"api/bad": "1"})
+        code, r = self.box("check", a, b, "--focused")
+        self.assertEqual((code, r["tasks"], sorted(self.ran())), (1, [a, b], ["api", "ui"]))
+        c, d = self.task({"shared.txt": "one\nb\nc\n"}), self.task({"shared.txt": "two\nb\nc\n"})
+        code, r = self.box("check", c, d, "--focused")
+        self.assertEqual((code, r["tasks"], [x["task"] for x in r["missing"]]), (1, [c], [d]))
+        with during(lambda: self.box("withdraw", a)):
+            self.assertEqual(self.box("check", a, "--focused")[0], 1)
 
 
 class ItsOwnRun(Base):
@@ -1816,12 +1894,6 @@ class AnyOrder(Base):
     conf = MAP.replace('["main"]', '["main", "next"]')
     KINDS = ["docs/f", "docs/f", "docs/f", "api/f", "ui/f.js", "docs/bad", "docs/once", "docs/once", "docs/api-fails", "docs/api-fails", "docs/api-first",
              "docs/quiet", "shared.txt"]
-    # what a runner says when no test really passed
-    QUIET = [("unittest", "Ran 1 test in 0.1s\n\nOK (expected failures=1)"), ("unittest", "Ran 1 test in 0.1s\n\nOK (skipped=1)"),
-             ("pytest", "1 xfailed, 1 xpassed in 0.01s"), ("pytest", "3 deselected in 0.01s"), ("node", "# tests 2\n# pass 0\n# todo 2"),
-             ("node", "\u2714 a.test.js (1.1ms)\n\u2139 tests 1\n\u2139 pass 1"), ("jest", "Tests:       1 todo, 1 total"),
-             ("vitest", "      Tests  1 expected fail (1)"), ("go", "--- PASS: TestA (0.0s)\n    --- SKIP: TestA/b (0.0s)\nok  \tx"),
-             ("cargo", "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 3 filtered out")]
     ACTS = ["new"] * 6 + ["stack"] * 3 + ["submit"] * 4 + ["paths"] * 4 + ["empty"] * 2 + ["same", "replace", "withdraw", "tests", "publish tests",
                                                                                            "publish tests", "judge", "need", "cancel"]
 
@@ -1954,8 +2026,18 @@ class AnyOrder(Base):
         ids = [self.rnd.choice(mine)] if mine and self.rnd.random() < 0.3 else []
         code, r = self.box(op, *ids, "--target", target, "--budget", budget)
         if ids and not code:
-            e = merge.queue(self.state())["entries"].get(ids[0], {})
-            self.assertTrue(e.get("state") == "landed" or any(ids[0] in x["tasks"] for x in r["passed"] + r["landed"]), "NOT ASKED: said fine without it")
+            e, k = merge.queue(self.state())["entries"].get(ids[0], {}), self.state()["tasks"][ids[0]]
+            there = [self.is_in(c, target, self.repo) for c in (e.get("commit"), e.get("test")) if c]
+            self.assertTrue(there, "NOT ASKED: said fine without it")
+            if e["state"] == "landed":
+                self.assertTrue(all(there), "GONE: said it landed, and the target doesn't have it")
+            else:
+                self.assertTrue(any(ids[0] in x["tasks"] and x["base"] == self.tip(target) for x in r["passed"]), "OLD: fine for an older target")
+                self.assertEqual((sbteamattempt.published(k), sbteamattempt.published(k, "test")), (e["commit"], e["test"]), "OLD: fine for an older one")
+        if self.rnd.random() < 0.1 and mine:
+            ids, self.whose = self.rnd.sample(mine, min(2, len(mine))), "worker"
+            code, r = self.box("check", *ids, "--focused", "--target", target)
+            self.assertTrue(code or set(ids) <= set(r["tasks"]), "FOCUSED: said fine without testing all")
         self.tidy(target)
         os.environ["HOME"] = home
 
@@ -1994,11 +2076,9 @@ class AnyOrder(Base):
         need &= there
         tree, me = git("rev-parse", commit + "^{tree}", cwd=where), os.environ["HOME"]
         bad = {r["name"] for r in self.notes if r["tree"] == tree and r["why"] == "candidate" and not r["ok"]}
-        # Where the target failed as well, a failure is no verdict. The check still has to be green now.
-        excused = {e["check"] for e in sbteam.read_events(self.tdir)[0] if e.get("excused") == tree}
-        self.assertEqual(bad - there - excused, set(), "HOLD: failed a check that is gone")
+        self.assertEqual(bad - there, set(), "HOLD: failed a check that is gone")
         if not self.allow:
-            self.assertEqual(bad - excused, set(), "HOLD: these files failed before")
+            self.assertEqual(bad, set(), "HOLD: these files failed before")
         for name in need | (bad & there):
             mine = [r["ok"] for r in self.notes if (r["name"], r["commit"], r["who"]) == (name, commit, me)]
             self.assertTrue(mine, f"UNCHECKED: {name} never ran for who lands this")
@@ -2022,11 +2102,12 @@ class AnyOrder(Base):
         self.rnd, self.n, self.work, self.notes = random.Random(seed), 0, tempfile.mkdtemp(dir=self.tmp), []
         self.allow, self.read, self.lost, self.tips, self.now = self.rnd.random() < 0.4, 0, False, [], ""
         if self.allow:
-            self.advance({checks.FILE: self.conf.replace("version = 1", 'version = 1\nflaky = "allow"')})
+            self.advance({checks.FILE: self.conf.replace("version = 1", 'version = 1\nflaky = "allow"\nbatch = 1' if self.rnd.random() < 0.3 else
+                                                         'version = 1\nflaky = "allow"')})
         self.tips.append(self.tip())
         git("branch", "next", "main", cwd=self.repo)
         git("clone", "-q", self.repo, self.work)
-        self.lose, self.take_back, self.target = False, False, "main"
+        self.lose, self.take_back, self.target, self.whose = False, False, "main", "worker"
         homes = self.homes = [os.environ["HOME"], os.path.join(self.tmp, "home-of-bob")]
         os.makedirs(homes[1])
         shutil.copy(os.path.join(homes[0], ".gitconfig"), homes[1])
@@ -2057,13 +2138,10 @@ class AnyOrder(Base):
             here = [os.path.basename(f) for f in git("ls-files", cwd=tree).splitlines()]
             first = [(f, os.environ["HOME"]) for f in here if f.startswith("once-api" if name == "api" else "once")
                      and (name == "api" or not f.startswith("once-api")) and (f, os.environ["HOME"]) not in once]
-            quiet = [f for f in here if f.startswith("quiet")]
-            fails = f"{name}-fails" in here and f"{name}-fixed" not in here or f"{name}-first" in here and f"{name}-none" in here
-            outcome, why = ("failed", "exit code 1") if first or fails or any(f.startswith("bad") for f in here) else ("passed", "")
-            if outcome == "passed" and (quiet or f"{name}-none" in here):
-                runner, text = self.QUIET[int(quiet[0][5:]) % len(self.QUIET)] if quiet else ("pytest", "no tests ran in 0.01s")
-                outcome, why = checks.judge(runner, 0, text)
-            ok = outcome == "passed" and not quiet and f"{name}-none" not in here
+            fails = f"{name}-fails" in here and f"{name}-fixed" not in here or f"{name}-first" in here
+            why = "exit code 1" if first or fails or any(f.startswith("bad") for f in here) else \
+                "no test in it passed" if f"{name}-none" in here or any(f.startswith("quiet") for f in here) else ""
+            ok, outcome = not why, "failed" if why else "passed"
             once.update(first[:1])                  # fails the first time, for each account
             self.notes.append({"name": name, "commit": sha, "tree": files, "why": self.whose, "who": os.environ["HOME"],
                                "ok": ok, "said": outcome})
@@ -2083,10 +2161,8 @@ class AnyOrder(Base):
                 busy.clear()
             if ev.get("op") == "back" and ev.get("kind") == "failed":
                 self.assertEqual(self.base, self.tip(ev["target"]), "OLD TARGET: returned for what it did to a target that has moved since")
-            if ev.get("excused"):
-                ours = [n["said"] for n in self.notes if (n["name"], n["tree"], n["why"]) == (ev["check"], ev["excused"], "candidate") and not n["ok"]]
-                theirs = [n["said"] for n in self.notes if (n["name"], n["tree"], n["why"]) == (ev["check"], self.now, "target")][-2:]
-                self.assertEqual((set(theirs), len(theirs)), (set(ours[-2:]), 2), "EXCUSED: the target had other trouble")
+                last = [n["ok"] for n in self.notes if (n["name"], n["tree"], n["why"]) == (ev["check"], self.now, "target")]
+                self.assertNotEqual(last[-1:], [False], "BLAMED: returned though the target fails it too")
             stored = append(tdir, ev, *args, **kw)
             if ev.get("as") == "lead" and ev["type"] == "merge" and not busy:
                 busy.append(1)
@@ -2095,7 +2171,7 @@ class AnyOrder(Base):
                     self.allowed(self.mirror, ev["commit"], ev["target"])
                     if self.lose or self.rnd.random() < 0.35:
                         self.lost, self.lose = "soon", False
-                elif self.rnd.random() < 0.1:
+                elif ev["op"] != "free" and self.rnd.random() < 0.1:       # after that there is nothing left to look at again
                     self.rnd.choice([self.act, self.move])()
                 busy.clear()
             return stored
@@ -2127,7 +2203,7 @@ class AnyOrder(Base):
 
 
 def _seeds():
-    for part in os.environ.get("MERGE_SEEDS", "5,16,20,28,45,82").split(","):       # each of these found another fault once
+    for part in os.environ.get("MERGE_SEEDS", "3,15,16,20,28,82").split(","):       # each of these found another fault once
         first, _, last = part.partition("-")
         yield from range(int(first), int(last or first) + 1)
 
