@@ -5,6 +5,7 @@ branch is at, never from the change being checked, and only its commands are eve
 Reading is strict. A file that can't be fully understood is an error, not an empty list: an empty list would check nothing.
 Stdlib only."""
 
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -16,15 +17,17 @@ import stat
 import subprocess
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 
 FILE = ".treehouse/checks.toml"
 MAX_FILE = 256 * 1024
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 BRANCH = re.compile(r"(?!.*(?:\.\.|//|@\{|\.lock(?:/|$)|/\.|\.$|/$))[A-Za-z0-9_][A-Za-z0-9._/@+-]{0,120}")
-RUNNERS = ("unittest", "pytest", "node", "jest", "vitest", "go", "cargo", "exit-code")
+RUNNERS = ("unittest", "pytest", "node", "jest", "vitest", "go", "exit-code")
 TOP = {"version", "land", "targets", "required", "wide", "first", "shared", "batch", "budget", "flaky", "checks",
        "paths"}
 CHECK = {"run", "runner", "dir", "timeout"}
+FORMS = {"go": "go test ...", "node": "node --test ...", "unittest": "python3 -m unittest ..."}
 MAX_LOG = 64 << 20
 QUEUE_PATIENCE = 6 * 3600     # waiting for a turn on a full machine is not the check's own time
 
@@ -159,11 +162,16 @@ def parse(data):
         runner, folder, timeout = c.get("runner"), c.get("dir", "."), c.get("timeout", 3600)
         if runner not in RUNNERS:
             raise BadMap(f"the check {name!r} must say its `runner`: {', '.join(RUNNERS)} (exit-code: this program's exit code is proof enough)")
+        run = argv(c.get("run"), f"`run` of the check {name!r}")
+        fits = {"go": lambda: os.path.basename(run[0]) == "go" and run[1:2] == ["test"], "unittest": lambda: ("-m", "unittest") in zip(run, run[1:]),
+                "node": lambda: os.path.basename(run[0]) == "node" and "--test" in run}
+        if runner in fits and not fits[runner]():
+            raise BadMap(f"the check {name!r} has to start its runner itself ({FORMS[runner]}), so that it can be asked for its results")
         if not isinstance(folder, str) or not folder or "\0" in folder or folder.startswith("/") or ".." in folder.split("/"):
             raise BadMap(f"the check {name!r} has a `dir` outside the project")
         if type(timeout) is not int or not 1 <= timeout <= 86400:
             raise BadMap(f"the check {name!r} needs a `timeout` from 1 to 86400 seconds")
-        checks[name] = {"run": argv(c.get("run"), f"`run` of the check {name!r}"), "runner": runner,
+        checks[name] = {"run": run, "runner": runner,
                         "dir": os.path.normpath(folder), "timeout": timeout}
     land = d.get("land", False)
     if land is not False and land != "push":
@@ -260,65 +268,91 @@ def environment():
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-# How many tests really passed, by the runner's own words. One that was skipped, is still to do or was expected to fail shows nothing.
-PASSED = {"pytest": r"^=*\s*(?:\d+ [a-z]+, )*(\d+) passed\b.* in [\d.]+s", "node": r"^(?:#|\u2139) pass (\d+)$",
-          "cargo": r"^test result: \w+\. (\d+) passed;", "jest": r"^Tests:\s.*?\b(\d+) passed", "vitest": r"^\s*Tests\s.*?\b(\d+) passed"}
-
-# The runner's own word that something failed. It counts whatever the exit code is.
-FAILED = {"unittest": r"^FAILED \(", "pytest": r"^=*\s*(?:\d+ [a-z]+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s",
-          "node": r"^(?:#|\u2139) fail [1-9]", "jest": r"^(?:Tests|Test Suites):\s.*?\b[1-9]\d* failed", "cargo": r"^test result: FAILED",
-          "vitest": r"^\s*(?:Tests|Test Files)\s.*?\b[1-9]\d* failed", "go": r"^\s*--- FAIL: |^FAIL\b"}
-# The runner's own line for an empty run. Not the same words somewhere in a test's output.
-EMPTY = {"unittest": r"^(?:NO TESTS RAN|Ran 0 tests in .*)$", "pytest": r"^=*\s*(?:no tests ran|\d+ deselected).* in [\d.]+s",
-         "jest": r"^No tests found, exiting with code \d+$", "vitest": r"^No test files found, exiting with code \d+$"}
+OURS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sbteamunit.py")
 
 
-def executed(runner, out):
-    """How many tests passed; None when the output doesn't say."""
+def asking(check, out):
+    """The check's command, asked to write its results for machines to the file `out` as well. What a runner prints for people is
+    never read: every one words it differently, and a test can print the same."""
+    run, runner = check["run"], check["runner"]
+    if runner == "pytest":
+        return [*run, f"--junitxml={out}"]
+    if runner == "go":              # on its standard output, which goes to the file
+        return [*run[:2], "-json", *run[2:]]
+    if runner == "node":
+        return [run[0], "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit",
+                f"--test-reporter-destination={out}", *run[1:]]
+    if runner == "jest":
+        return [*run, "--json", f"--outputFile={out}"]
+    if runner == "vitest":
+        return [*run, "--reporter=default", "--reporter=json", f"--outputFile.json={out}"]
     if runner == "unittest":
-        ran = re.findall(r"^Ran (\d+) tests? in ", out, re.M)
-        words = "\n".join(re.findall(r"^(?:OK|FAILED) \((.*)\)", out, re.M))
-        return max(0, sum(map(int, ran)) - sum(map(int, re.findall(r"\b(?:skipped|expected failures)=(\d+)", words)))) if ran else None
-    if runner == "go":      # a test whose parts were all skipped says PASS itself, so only the parts count
-        said = re.findall(r"^\s*--- (PASS|FAIL|SKIP): (\S+)", out, re.M)
-        return sum(w == "PASS" and not any(o.startswith(n + "/") for _, o in said) for w, n in said) if said else None
-    found = re.findall(PASSED[runner], out, re.M)
-    if runner == "node":    # a file without any test in it is listed as a test that passed
-        files = re.findall(r"^(?:\u2714 |ok \d+ - ).*\.[cm]?[jt]sx?(?: \([\d.]+ms\))?$", out, re.M)
-        return max(0, sum(map(int, found)) - len(files)) if found else None
-    return sum(map(int, found)) if found else None
+        i = next(i for i, two in enumerate(zip(run, run[1:])) if two == ("-m", "unittest"))
+        return [*run[:i], OURS, out, *run[i + 2:]]
+    return list(run)
 
 
-def judge(runner, code, out):
-    """(outcome, why) from a runner's own exit code and output. Outcomes: passed, failed, empty (nothing shows that a test ran),
-    timeout, stopped (the machine ended it, so it says nothing about the change)."""
-    out = ANSI.sub("", out)
-    if code and re.search(r"^\[treehouse\] (?:this job was stopped|the machine, or all heavy jobs)", out, re.M):
+def _result(out):
+    """What a check left in its result file. Tests can put anything in its place."""
+    fd = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a file")
+        return f.read(MAX_LOG)
+
+
+def counted(runner, out, cwd):
+    """(tests that passed, tests that failed) from a runner's results, or None without any. Only tests without further ones inside
+    count, and only the word "passed": not skipped, still to do or expected to fail."""
+    try:
+        data = _result(out)
+        if runner == "unittest":
+            d = json.loads(data)
+            return int(d["passed"]), int(d["failed"])
+        if runner in ("jest", "vitest"):
+            said = [t["status"] for f in json.loads(data)["testResults"] for t in f["assertionResults"]]
+            return said.count("passed"), said.count("failed")
+        if runner == "go":
+            ends, none = {}, set()
+            for ev in map(json.loads, filter(lambda ln: ln.startswith(b"{"), data.splitlines())):
+                pkg, test = ev.get("Package"), ev.get("Test")
+                if ev.get("Action") in ("pass", "fail", "skip"):
+                    ends[pkg, test or ""] = ev["Action"]
+                elif not test and ev.get("Output") == "testing: warning: no tests to run\n":     # the filter left only empty shells
+                    none.add(pkg)
+            shells = {(pkg, test[:i]) for pkg, test in ends for i, c in enumerate(test) if c == "/"}
+            return (sum(v == "pass" and bool(k[1]) and k not in shells and k[0] not in none for k, v in ends.items()),
+                    sum(v == "fail" for v in ends.values()))
+        passed = failed = 0
+        for t in ET.fromstring(data).iter("testcase"):
+            words = {x.tag for x in t}
+            # Node lists a file in which no test was found as a test with the file's own name.
+            shell = runner == "node" and t.get("file") == os.path.join(os.path.realpath(cwd), t.get("name", ""))
+            failed += bool(words & {"failure", "error"})
+            passed += not words & {"failure", "error", "skipped"} and not shell
+        return passed, failed
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, ET.ParseError):
+        return None
+
+
+def judge(runner, code, log, out, cwd):
+    """(outcome, why): passed, failed, or stopped when the machine ended it, which says nothing about the change."""
+    if code and re.search(r"^\[treehouse\] (?:this job was stopped|the machine, or all heavy jobs)", ANSI.sub("", log), re.M):
         return "stopped", "the machine ran out of memory for it"
     if code == 124:
-        return "timeout", "it took longer than its time limit"
-    failed = runner in FAILED and re.search(FAILED[runner], out, re.M)
-    if not failed and code in {"pytest": (5,), "unittest": (5,), "jest": (1,), "vitest": (1,)}.get(runner, ()) \
-            and re.search(EMPTY[runner], out, re.M) and not executed(runner, out):
-        return "empty", "it found no tests to run"
+        return "failed", "it took longer than its time limit"
+    if code < 0 or code > 128:
+        return "failed", f"it was ended by signal {-code if code < 0 else code - 128}"
     if code:
-        what = {126: "its program can't be run", 127: "its program isn't there"}.get(code)
-        if runner == "pytest":
-            what = what or {2: "the tests couldn't be loaded, or were interrupted", 3: "pytest itself failed",
-                            4: "pytest couldn't start with these files"}.get(code)
-        if code < 0 or code > 128:
-            what = what or f"it was ended by signal {-code if code < 0 else code - 128}"
-        return "failed", what or f"exit code {code}"
+        return "failed", {126: "its program can't be run", 127: "its program isn't there"}.get(code) or f"exit code {code}"
     if runner == "exit-code":
         return "passed", ""
-    if failed:
-        return "failed", "its output says that something failed, though its exit code doesn't"
-    n = executed(runner, out)
-    if n:
-        return "passed", ""
-    if n == 0:
-        return "empty", "no test in it passed: there are none, or they were skipped, are still to do or were expected to fail"
-    return "empty", "nothing in its output shows that a test passed" + (" (go test shows it with -v)" if runner == "go" else "")
+    said = counted(runner, out, cwd)
+    if said is None:
+        return "failed", "it left no results that can be read"
+    if said[1]:
+        return "failed", "its results name a test that failed, though its exit code doesn't"
+    return ("passed", "") if said[0] else ("failed", "no test in it passed: there are none, or they were skipped or expected to fail")
 
 
 def _end(session):
@@ -354,7 +388,7 @@ def inside(tree, folder):
 
 def run(name, check, tree, log, keep=()):
     """Run one check in a checked-out candidate, as this account, through `heavy` where that is installed. Its output goes
-    to the file `log`. keep: open files it inherits. Returns {"check", "outcome", "why", "code", "secs"}."""
+    to the file `log`, its results for machines beside it. keep: open files it inherits. Returns {"check", "outcome", "why", "code", "secs"}."""
     began = time.monotonic()
 
     def done(outcome, why, code=None):
@@ -362,7 +396,8 @@ def run(name, check, tree, log, keep=()):
     cwd = inside(tree, check["dir"])
     if cwd is None:
         return done("failed", f"the folder {check['dir']} isn't there")
-    cmd = list(check["run"])
+    out = f"{log}.result"
+    cmd = asking(check, out)
     # The time limit starts when the check does, not when it joins the queue, so it goes inside.
     limit = shutil.which("timeout")
     if not limit:
@@ -372,9 +407,10 @@ def run(name, check, tree, log, keep=()):
     if heavy:
         cmd = [heavy, "--", *cmd]
     most = check["timeout"] + (QUEUE_PATIENCE if heavy else 30)
-    with open(log, "wb") as f:
+    events = open(out, "xb") if check["runner"] == "go" else contextlib.nullcontext()
+    with open(log, "wb") as f, events as g:
         try:
-            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=g or f, stderr=f if g else subprocess.STDOUT,
                                  env=environment(), start_new_session=True, pass_fds=keep)
         except OSError:
             return done("failed", "its program can't be started", 127)
@@ -386,8 +422,8 @@ def run(name, check, tree, log, keep=()):
                     break
                 except subprocess.TimeoutExpired:
                     if time.monotonic() - began > most:
-                        ended = "timeout", "it took longer than its time limit"
-                    elif os.fstat(f.fileno()).st_size > MAX_LOG:
+                        ended = "failed", "it took longer than its time limit"
+                    elif any(os.fstat(x.fileno()).st_size > MAX_LOG for x in (f, g) if x):
                         ended = "failed", "it wrote far too much output"
                     if ended:
                         break
@@ -396,6 +432,10 @@ def run(name, check, tree, log, keep=()):
             p.wait()
     if ended:
         return done(*ended, p.returncode)
-    with open(log, errors="replace") as f:
-        outcome, why = judge(check["runner"], p.returncode, f.read(MAX_LOG))
-    return done(outcome, why, p.returncode)
+    with open(log, "a+", errors="replace") as f:
+        if g:                           # for people, what the events say
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                f.write("".join(json.loads(ln).get("Output", "") for ln in _result(out).splitlines() if ln.startswith(b"{")))
+        f.seek(0)
+        text = f.read(MAX_LOG)
+    return done(*judge(check["runner"], p.returncode, text, out, cwd), p.returncode)
