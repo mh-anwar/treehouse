@@ -260,11 +260,9 @@ def environment():
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-# How many tests really passed, by the runner's own words. A skipped test shows nothing.
+# How many tests really passed, by the runner's own words. One that was skipped, is still to do or was expected to fail shows nothing.
 PASSED = {"pytest": r"^=*\s*(?:\d+ [a-z]+, )*(\d+) passed\b.* in [\d.]+s", "node": r"^(?:#|\u2139) pass (\d+)$",
-          "cargo": r"^test result: \w+\. (\d+) passed;", "jest": r"^Tests:\s.*?\b(\d+) passed", "vitest": r"^\s*Tests\s.*?\b(\d+) passed",
-          "go": r"^\s*--- PASS: ()"}
-
+          "cargo": r"^test result: \w+\. (\d+) passed;", "jest": r"^Tests:\s.*?\b(\d+) passed", "vitest": r"^\s*Tests\s.*?\b(\d+) passed"}
 
 # The runner's own word that something failed. It counts whatever the exit code is.
 FAILED = {"unittest": r"^FAILED \(", "pytest": r"^=*\s*(?:\d+ [a-z]+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s",
@@ -278,10 +276,17 @@ EMPTY = {"unittest": r"^(?:NO TESTS RAN|Ran 0 tests in .*)$", "pytest": r"^=*\s*
 def executed(runner, out):
     """How many tests passed; None when the output doesn't say."""
     if runner == "unittest":
-        ran, skipped = re.findall(r"^Ran (\d+) tests? in ", out, re.M), re.findall(r"^(?:OK|FAILED) \(.*?\bskipped=(\d+)", out, re.M)
-        return max(0, sum(map(int, ran)) - sum(map(int, skipped))) if ran else None
+        ran = re.findall(r"^Ran (\d+) tests? in ", out, re.M)
+        words = "\n".join(re.findall(r"^(?:OK|FAILED) \((.*)\)", out, re.M))
+        return max(0, sum(map(int, ran)) - sum(map(int, re.findall(r"\b(?:skipped|expected failures)=(\d+)", words)))) if ran else None
+    if runner == "go":      # a test whose parts were all skipped says PASS itself, so only the parts count
+        said = re.findall(r"^\s*--- (PASS|FAIL|SKIP): (\S+)", out, re.M)
+        return sum(w == "PASS" and not any(o.startswith(n + "/") for _, o in said) for w, n in said) if said else None
     found = re.findall(PASSED[runner], out, re.M)
-    return sum(int(x or 1) for x in found) if found else None
+    if runner == "node":    # a file without any test in it is listed as a test that passed
+        files = re.findall(r"^(?:\u2714 |ok \d+ - ).*\.[cm]?[jt]sx?(?: \([\d.]+ms\))?$", out, re.M)
+        return max(0, sum(map(int, found)) - len(files)) if found else None
+    return sum(map(int, found)) if found else None
 
 
 def judge(runner, code, out):
@@ -312,7 +317,7 @@ def judge(runner, code, out):
     if n:
         return "passed", ""
     if n == 0:
-        return "empty", "no test in it ran, they were all skipped or there are none"
+        return "empty", "no test in it passed: there are none, or they were skipped, are still to do or were expected to fail"
     return "empty", "nothing in its output shows that a test passed" + (" (go test shows it with -v)" if runner == "go" else "")
 
 
