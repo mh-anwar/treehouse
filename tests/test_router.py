@@ -372,6 +372,34 @@ class ThreadSuccessorProtocol(unittest.TestCase):
         con.commit()
         con.close()
 
+    def test_thread_limit_does_not_close_the_pool_here_or_on_a_peer(self):
+        now = sbroutermoves._iso_ts("2026-12-22T20:05:00Z")
+        for billing, message, other in (("proxy", "Usage limit reached", "ok"),
+                                        ("subscription", "Usage limit reached", "out"),
+                                        ("subscription", "All credentials for model claude-opus-4 are cooling down", "ok")):
+            with self.subTest(billing=billing, message=message), tempfile.TemporaryDirectory() as home, \
+                    unittest.mock.patch.dict(os.environ, T3CODE_HOME=os.path.join(home, ".t3")):
+                self._make_db(home, {"class": "usage_limit", "message": message, "resetAt": now + 7200})
+                sbrouterusage.save_state(home, {"subs": {"claude-1": sub("claude-1", 0.5, 48, billing=billing)}})
+                self.assertTrue(sbroutermoves.tick(home, {}, now)["ok"])
+                for plans in (sbrouterusage.read_state(home)["subs"], sbrouterusage.summary_for_peer(home, now=now)):
+                    plan = plans["claude-1"]
+                    self.assertEqual(sbrouter.refusal_state(plan, now, "claude-opus-4")[0], "out")
+                    self.assertEqual(sbrouter.refusal_state(plan, now, "all")[0], other)
+                    self.assertEqual(sbrouter.refusal_state(plan, now + 7200, "claude-opus-4")[0], "ok")
+
+    def test_upgrade_narrows_only_the_matching_pool_limit_without_restarting_its_timer(self):
+        now = sbroutermoves._iso_ts("2026-12-22T20:05:00Z")
+        with tempfile.TemporaryDirectory() as home, unittest.mock.patch.dict(os.environ, T3CODE_HOME=os.path.join(home, ".t3")):
+            self._make_db(home, {"class": "usage_limit", "message": "Usage limit reached"})
+            pool = sub("claude-1", 0.5, 48, billing="proxy")
+            pool = sbrouter.record_refusal(pool, 429, now, model="claude-opus-4", reason="Usage limit reached", weekly=True)
+            pool = sbrouter.record_refusal(pool, 402, now, model="claude-opus-4", reason="Plan ended")
+            sbrouterusage.save_state(home, {"subs": {"claude-1": pool}, "seen_refusals": {"th1:r1": now}})
+            self.assertTrue(sbroutermoves.tick(home, {}, now + 30)["ok"])
+            rows = sbrouterusage.read_state(home)["subs"]["claude-1"]["refusal_state"]["out"]
+            self.assertEqual([(r["scope"], r["until"]) for r in rows], [("model", now + 3600), ("account", now + 3600)])
+
     def test_short_limit_left_to_t3_dead_account_switches_and_idempotent(self):
         with tempfile.TemporaryDirectory() as home:
             old = os.environ.get("T3CODE_HOME")

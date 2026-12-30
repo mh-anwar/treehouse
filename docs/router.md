@@ -53,7 +53,9 @@ A background tick scans T3's read-only database for threads whose latest run fai
 - **Short limits (< 20 min)** are left to T3's built-in retry so the existing prompt cache is preserved instead of
   throwing away cached context.
 - **Long limits (>= 20 min)** wait 2 minutes, then report (default) or continue on another flat-rate subscription
-  when `box router successor on` is enabled.
+  when `box router successor on` is enabled. Behind a proxy, the model can select one account. The router records
+  a quota refusal against that model on this machine and linked machines. On upgrade the next pass narrows an
+  older refusal when it can match it to the failed run. The reset time stays the same.
 - **Dead accounts (401/402/403 plan ended)** mark the subscription dead and report or continue right away.
 - **Lean `/pickup` handoff by default (no context dump).** When continuing automatically or via
   `box router continue THREAD`, treehouse starts a fresh thread (`t3 thread start`) with a compact `/pickup` brief
@@ -122,3 +124,35 @@ box paused cancel ID                             # call that restart off
   subscriptions), `box problems`, and `box crash`.
 - **Rescued after failure:** threads started manually in T3's composer and scheduled tasks (T3 runs no pre-start
   hook for those).
+
+## Optional routing for an existing subscription pool
+
+When several subscriptions share one Messages endpoint, the normal router sees only one provider.
+The optional adapter in [share/pool](../share/pool) lets each user pause a provider and route
+`all` across the remaining models. It needs an existing, trusted, subscription-only proxy on the
+same host. The proxy still chooses between accounts serving the same model. Configure it to retry
+eligible credentials and allow independent sessions for child tasks.
+
+New installations, joining machines and upgrades only receive source files. They start no listener
+and leave all provider settings alone. For an opt-in deployment:
+
+1. Build the adapter with `go build .` in the pool source directory. Run it as the user, in a
+   private working directory on a trusted network. Set `PORT` to a free port. The listener uses
+   HTTP on all interfaces, so use a private encrypted network or a local transport.
+2. Create a private `policy.json` there. Set `proxy_port` to the local proxy port, `credentials`
+   to a file containing the user's `API_KEY=...` line, `status` to the ranking file and
+   `source_ips` to a list of allowed client IPs. Give each user a separate key. An optional
+   `holds` object maps provider names to RFC 3339 expiry times. Restart the adapter after policy
+   changes. Holds expire automatically. Keep these files out of the source directory.
+3. Have the proxy's quota reader call `lib/sbpool.py`'s `capacity` once per enabled account with
+   the plan size, remaining fractions, UTC resets and any refusal or cooldown. Call `weights`
+   on those rows to get each priority and weight. Write a JSON object with a `ranking` array
+   atomically. Each row needs `provider`, `model`, `new_priority`, `new_weight`, `unavailable`
+   and `retry_at`. Use explicit subscription models only. No keys or account identifiers are needed.
+   Refresh with a persistent calendar timer such as `OnCalendar=*-*-* *:00/5:00` and
+   `Persistent=true`. Verify that the timer shows a next run after a reboot.
+4. Point just that user's Messages provider at the adapter. Explicit model choices pass through.
+   Auto uses the session ID to keep a stable preference while weights are unchanged. An exhausted
+   account, a refusal or a timeout before the response starts lets another model try. Once output
+   starts the request is never replayed. If all choices are cooling down, the response includes
+   the earliest retry time. To undo, restore the original provider URL.

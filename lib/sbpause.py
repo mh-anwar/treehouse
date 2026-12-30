@@ -50,7 +50,6 @@ FURTHEST = 60 * 86400      # no allowance resets later than this: a nonsense tim
 PASS_TIME = 90             # one pass; what is left waits for the next
 CANCEL_TOOLS = ("mcp__t3-code__task_cancel", "t3-code.task_cancel")       # Claude's name for it, and Codex's
 BY_T3 = "limit-arm:"       # how the id of a restart request starts that T3 made by itself
-MODEL_LIMIT = re.compile(r"\b(?:opus|sonnet|haiku|fable)\b[^.\n]{0,20}\blimit|credentials for model ", re.I)
 LAST_WORD = ("off", "started", "asked-for", "conflict")      # what another machine isn't asked about again
 LIMIT_TEXT = re.compile(r"limit|quota|\b429\b|cooling down|out of usage", re.I)
 
@@ -429,7 +428,7 @@ class Look:
             if x["asked"] < self._from(x["instance"]) or done.get(x["model"].lower(), 0) > x["at"]:
                 continue
             last = max(done.values(), default=0)
-            narrow = info.get("billing") == "proxy" or info.get("driver") == "antigravity" or MODEL_LIMIT.search(x["message"]) or last > x["at"]
+            narrow = info.get("billing") == "proxy" or info.get("driver") == "antigravity" or sbroutermoves.MODEL_LIMIT.search(x["message"]) or last > x["at"]
             said, later, read = self.reading(x["instance"], x["at"]) if info.get("billing") != "proxy" else ("", 0, 0)
             later = later if read > last else 0
             until = max(x["reset"] or x["at"] + NO_TIME, later)
