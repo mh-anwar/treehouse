@@ -17,7 +17,7 @@ import stat
 import subprocess
 import time
 import tomllib
-import xml.etree.ElementTree as ET
+import urllib.parse
 
 FILE = ".treehouse/checks.toml"
 MAX_FILE = 256 * 1024
@@ -283,8 +283,8 @@ def asking(check, out):
     if runner == "go":              # on its standard output, which goes to the file
         return [*run[:2], "-json", *run[2:]]
     if runner == "node":
-        return [run[0], "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit",
-                f"--test-reporter-destination={out}", *run[1:]]
+        return [run[0], "--test-reporter=spec", "--test-reporter-destination=stdout",
+                f"--test-reporter=file://{urllib.parse.quote(os.path.join(HERE, 'sbteamnode.mjs'))}", f"--test-reporter-destination={out}", *run[1:]]
     if runner == "jest":
         return [*run, "--json", f"--outputFile={out}"]
     if runner == "vitest":
@@ -312,17 +312,18 @@ def _result(out):
         return f.read(MAX_LOG)
 
 
-def counted(runner, out, cwd):
+def counted(runner, out):
     """(tests that passed, tests that failed) from a runner's results, or None without any. Only tests without further ones inside
     count, and only the word "passed": not skipped, still to do or expected to fail."""
     try:
         data = _result(out)
-        if runner in ("unittest", "pytest"):
+        if runner in ("unittest", "pytest", "node"):
             d = json.loads(data)
             return int(d["passed"]), int(d["failed"])
         if runner in ("jest", "vitest"):
             d = json.loads(data)
-            said = [t["status"] for f in d["testResults"] for t in f["assertionResults"]]
+            # Jest says since version 30 which tests were expected to fail. Before, and in Vitest, they look like any other.
+            said = [t["status"] for f in d["testResults"] for t in f["assertionResults"] if not t.get("failing")]
             # A file that can't even be loaded has no tests to name. It shows in its own state and in the whole.
             return said.count("passed"), said.count("failed") + sum(f["status"] == "failed" for f in d["testResults"]) + (d["success"] is not True)
         if runner == "go":
@@ -336,19 +337,12 @@ def counted(runner, out, cwd):
             shells = {(pkg, test[:i]) for pkg, test in ends for i, c in enumerate(test) if c == "/"}
             return (sum(v == "pass" and bool(k[1]) and k not in shells and k[0] not in none for k, v in ends.items()),
                     sum(v == "fail" for v in ends.values()))
-        passed = failed = 0
-        for t in ET.fromstring(data).iter("testcase"):
-            words = {x.tag for x in t}
-            # Node lists a file in which no test was found as a test with the file's own name.
-            shell = t.get("file") == os.path.join(os.path.realpath(cwd), t.get("name", ""))
-            failed += bool(words & {"failure", "error"})
-            passed += not words & {"failure", "error", "skipped"} and not shell
-        return passed, failed
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, ET.ParseError):
+        raise ValueError(runner)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
 
-def judge(runner, code, log, out, cwd):
+def judge(runner, code, log, out):
     """(outcome, why): passed, failed, or stopped when the machine ended it, which says nothing about the change."""
     if code and re.search(r"^\[treehouse\] (?:this job was stopped|the machine, or all heavy jobs)", ANSI.sub("", log), re.M):
         return "stopped", "the machine ran out of memory for it"
@@ -360,7 +354,7 @@ def judge(runner, code, log, out, cwd):
         return "failed", {126: "its program can't be run", 127: "its program isn't there"}.get(code) or f"exit code {code}"
     if runner == "exit-code":
         return "passed", ""
-    said = counted(runner, out, cwd)
+    said = counted(runner, out)
     if said is None:
         return "failed", "it left no results that can be read"
     if said[1]:
@@ -453,4 +447,4 @@ def run(name, check, tree, log, keep=()):
                 f.write("".join(json.loads(ln).get("Output", "") for ln in _result(out).splitlines() if ln.startswith(b"{")))
         f.seek(0)
         text = f.read(MAX_LOG)
-    return done(*judge(check["runner"], p.returncode, text, out, cwd), p.returncode)
+    return done(*judge(check["runner"], p.returncode, text, out), p.returncode)

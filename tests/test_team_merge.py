@@ -8,6 +8,7 @@ import io
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -160,6 +161,24 @@ class TheMap(unittest.TestCase):
         checks.parse(same.replace("[checks.ui]", '[checks.ui]\ndir = "ui"').encode())
 
 
+def nodes():
+    """{version: program} of every Node here that the reporter reads."""
+    out, names = {}, re.compile(r"node(?:js)?(?:-?\d+)?")
+    more = [p for p in os.environ.get("TREEHOUSE_TEST_NODES", "").split(":") if p]
+    for d in dict.fromkeys(os.environ.get("PATH", "").split(":")):
+        with contextlib.suppress(OSError):
+            more += [os.path.join(d, n) for n in os.listdir(d) if names.fullmatch(n)]
+    for p in more:
+        with contextlib.suppress(OSError):
+            v = subprocess.run([p, "--version"], capture_output=True, text=True).stdout.strip().removeprefix("v")
+            if re.fullmatch(r"\d+\.\d+\.\d+", v) and tuple(map(int, v.split(".")[:2])) >= (18, 17) and not v.startswith("19."):
+                out.setdefault(v, p)
+    return out
+
+
+NODES = nodes()
+
+
 class Verdicts(unittest.TestCase):
     def said(self, runner, run, files, **more):
         """(outcome, why) of a real check on a folder with these files."""
@@ -178,7 +197,8 @@ class Verdicts(unittest.TestCase):
     def table(self, runner, run, rows):
         for files, args, want in rows:
             with self.subTest(files=files, args=args):
-                self.assertEqual(self.said(runner, [*run, *args], files)[0], want, self.log)
+                said = self.said(runner, [*run, *args], files)[0]
+                self.assertEqual(said, want, self.log)
 
     def test_unittest(self):
         head = "import unittest\nclass T(unittest.TestCase):\n"
@@ -212,17 +232,38 @@ class Verdicts(unittest.TestCase):
             ({"test_a.py": "import pytest\ndef test(): pytest.skip()\n"}, [], "failed"),
             ({"test_a.py": "def test(): pass\n"}, ["-k", "nothing"], "failed"), ({"test_a.py": "def test(): assert 0\n"}, [], "failed")])
 
-    @unittest.skipUnless(shutil.which("node"), "no Node here")
+    @unittest.skipUnless(NODES, "no Node here")
     def test_node(self):
-        t = 'const {test} = require("node:test");\n'
-        self.table("node", ["node", "--test"], [
-            ({"a.test.js": t + 'test("adds", () => {})'}, [], "passed"),
-            ({"a.test.js": t + 'test("fetches file.js", () => {})'}, [], "passed"),
-            ({"a.test.js": t + 'test("p", async t => { await t.test("in", () => {}) })'}, [], "passed"),
-            ({"a.test.js": t + 'test("p", async t => { await t.test("in", {skip: true}, () => {}) })'}, [], "failed"),
-            ({"a.test.js": t + 'test("a", {todo: true}, () => {})'}, [], "failed"),
-            ({"a.test.js": t + 'test("a", () => { throw 1 })'}, [], "failed"),
-            ({"a.test.js": "\n"}, [], "failed"), ({"checks/plain": "\n"}, ["checks/plain"], "failed")])
+        """With every Node there is on this machine; TREEHOUSE_TEST_NODES=/a/node:/b/node adds more."""
+        t = 'const {test, describe} = require("node:test");\n'
+        for version, node in NODES.items():
+            with self.subTest(node=version):
+                self.table("node", [node, "--test"], [
+                    ({"a.test.js": t + 'test("adds", () => {})'}, [], "passed"),
+                    ({"a.test.js": 'require("node:test")("adds", () => {})'}, [], "passed"),
+                    ({"a.test.js": t + 'test("fetches file.js", () => {})'}, [], "passed"),
+                    ({"a.test.js": t + 'test("a.test.js", () => {}); test(__filename, () => {})'}, [], "passed"),
+                    ({"a.test.js": t + 'test("p", async t => { await t.test("in", () => {}) })'}, [], "passed"),
+                    ({"a.test.js": "\n", "b.test.js": t + 'test("adds", () => {})'}, [], "passed"),
+                    ({"a.test.js": t + 'test("p", async t => { await t.test("in", {skip: true}, () => {}) })'}, [], "failed"),
+                    ({"a.test.js": t + 'test("a", {todo: true}, () => {})'}, [], "failed"),
+                    ({"a.test.js": t + 'describe("nothing", () => {})'}, [], "failed"),
+                    ({"a.test.js": t + 'test("a", () => { throw 1 })'}, [], "failed"),
+                    ({"a.test.js": "\n"}, [], "failed"), ({"checks/plain": "\n"}, ["checks/plain"], "failed")])
+
+    @unittest.skipUnless(NODES, "no Node here")
+    def test_what_other_versions_of_node_report(self):
+        """Events written down from real ones, given to the reporter: so each version is checked wherever this runs."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "team_node_events.json")) as f:
+            rows = json.load(f)
+        self.assertEqual(len({x["node"].split(".")[0] for x in rows}), 7)
+        script = ("import {readFileSync} from 'node:fs'; const {default: results} = await import(process.argv[1]);\n"
+                  "for (const row of JSON.parse(readFileSync(process.argv[2]))) for await (const x of results(row.events)) console.log(x);")
+        r = subprocess.run([next(iter(NODES.values())), "--input-type=module", "-e", script, "file://" + os.path.join(checks.HERE, "sbteamnode.mjs"),
+                            os.path.join(here, "team_node_events.json")], capture_output=True, text=True)
+        self.assertEqual([(x["node"], x["file"], json.loads(y)["passed"]) for x, y in zip(rows, r.stdout.splitlines(), strict=True)],
+                         [(x["node"], x["file"], x["passed"]) for x in rows], r.stderr)
 
     @unittest.skipUnless(shutil.which("go"), "no Go here")
     def test_go(self):
@@ -238,7 +279,7 @@ class Verdicts(unittest.TestCase):
     def test_jest_and_vitest_s_results(self):
         """Neither is installed here: a stand-in writes the format both document."""
         write = "import json, sys\nf = [a.split('=')[1] for a in sys.argv if a.startswith('--output')][0]\njson.dump({'success': True, 'testResults': [{'status': 'passed', 'assertionResults': "
-        for runner in ("jest", "vitest"):
+        for runner in ("jest", "vitest"):          # "focused", "pending": words Jest really uses for a file with skipped tests
             for words, want in ((["passed", "pending"], "passed"), (["pending", "todo", "skipped", "disabled"], "failed"), ([], "failed"),
                                 (["passed", "failed"], "failed")):
                 text = write + repr([{"status": w} for w in words]) + "}]}, open(f, 'w'))\n"
@@ -249,7 +290,8 @@ class Verdicts(unittest.TestCase):
         good = {"status": "passed", "assertionResults": [{"status": "passed"}]}
         for runner in ("jest", "vitest"):
             for d in ({"success": True, "testResults": [good, {"status": "failed", "assertionResults": []}]}, {"success": False, "testResults": [good]},
-                      {"testResults": [good]}):
+                      {"testResults": [good]}, {"success": True, "testResults": [
+                          {"status": "passed", "assertionResults": [{"status": "passed", "failing": True}]}]}):
                 self.assertEqual(self.said(runner, [sys.executable, "it.py"], {"it.py": write % d})[0], "failed", d)
 
     def test_what_a_program_prints_is_no_result(self):
@@ -263,7 +305,7 @@ class Verdicts(unittest.TestCase):
     def test_exit_codes(self):
         for code, log, want in ((0, "", "passed"), (5, "", "failed"), (124, "", "failed"), (-9, "", "failed"),
                                 (143, "[treehouse] this job was stopped because it reached its own memory limit (4G).", "stopped")):
-            self.assertEqual(checks.judge("exit-code", code, log, "", "")[0], want, code)
+            self.assertEqual(checks.judge("exit-code", code, log, "")[0], want, code)
 
     def test_a_runner_has_to_be_started_by_the_check_itself(self):
         for runner, run in (("go", '["make", "test"]'), ("node", '["npm", "test"]'), ("unittest", '["./run-tests"]'), ("cargo", '["cargo", "test"]')):
