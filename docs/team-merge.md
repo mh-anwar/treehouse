@@ -33,7 +33,7 @@ version = 1
 land = "push"                  # leave out: only checking
 targets = ["main"]             # the branches changes may land on
 required = ["suite"]           # every candidate runs these, always
-first = ["types"]              # quick ones that run before the others
+first = ["types"]              # what runs before the others: quick ones, or a build they rest on
 shared = ["lib/common/**"]     # a change here is checked widely
 
 [checks.suite]
@@ -88,6 +88,10 @@ every other program (Cargo, `make test`, a script) the project says with `runner
 Checks run on this machine, through the check queue where there is one. The time limit starts when the check does.
 
 What a change needs is worked out for that change by itself. In a batch the needs add up; after a split none is lost.
+
+There is one order, wherever checks run: the `first` steps, then the others as the file lists them, then the required ones. That holds for
+a batch, on the target itself, for a check that has to run because it failed before, and for `--focused`. What a `first` step makes has to be in
+`.gitignore` to be there for the others: other new files are cleared away between two checks.
 
 A long queue or a deadline changes the size of a batch (a deadline halves it), never what is checked.
 
