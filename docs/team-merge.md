@@ -76,7 +76,7 @@ machines; what it prints is only for people. The queue asks for them itself, by 
 
 | `runner` | Results | The command |
 |---|---|---|
-| `pytest` | JUnit XML | Takes pytest's options at its end |
+| `pytest` | From a small plugin of the queue's own | Takes pytest's options at its end |
 | `unittest` | From a small runner of the queue's own | `python3 -m unittest ...`, with any Python |
 | `go` | `go test -json` | `go test ...` |
 | `node` | JUnit XML | `node --test ...` |
@@ -118,9 +118,10 @@ older version of what it needs has to be brought up to date.
   `box team merge land ID` lands others meanwhile.
 - **What failed isn't forgotten.** Every failure is written down the moment it happens, for exactly the files that were checked. The same files
   don't get through later: not with another selection of checks, another budget, other commits, another account or another base.
-- **The target fails the check too:** that only tells where to look. The failure stays with the change's files, nothing is returned, and
-  nothing lands on this target until it is repaired. After that, a change that failed for the same reason needs a new version, or lands with
-  the repaired files as they are then.
+- **The target fails the check too:** nothing is returned, and the check is written down for the target's files. Nothing lands on a
+  target with these files any more, not even what never needed the check, until the check passes there, which every command tries first, or the target has
+  other files. Whoever looks after the target has to repair it: by hand, or with a change that passes the check itself. `box team merge land ID`
+  lands just that one. What failed before stays with the files it failed on.
 - **The target moved during the checks:** nothing is returned for what it did to the old one. Everything starts over.
 - **The check that failed is gone from the project's list:** held, since nothing can show now that the files are right. Put the check back, or
   publish the change with other files.
