@@ -77,7 +77,7 @@ machines; what it prints is only for people. The queue asks for them itself, by 
 | `pytest` | From a small plugin of the queue's own | Takes pytest's options at its end |
 | `unittest` | From a small runner of the queue's own | `python3 -m unittest ...`, with any Python |
 | `go` | `go test -json` | `go test ...` |
-| `node` | JUnit XML | `node --test ...` |
+| `node` | From a small reporter of the queue's own | `node --test ...`, Node 18.17 and newer |
 | `jest`, `vitest` | JSON | Takes the runner's options at its end |
 
 Tests that contain other tests don't count themselves, and only the word "passed" does: not skipped, still to do or expected to fail. For
@@ -188,6 +188,7 @@ project leave `land` out: `check` tests the changes together, and people or agen
 - That at least one test passed is there to notice a check that ran nothing at all. It doesn't judge how well a project's own command
   chooses its tests. With a filter in it, a test can count although all that was in it was left out: in Go a parent whose parts the filter
   doesn't match, in pytest one whose only subtests were skipped. Don't put filters into required checks.
+- Vitest, and Jest before version 30, report a test that is expected to fail, and does, as one that passed.
 - Checks run code from teammates as the account that calls `check` or `land`, like running their branch by hand. Working copies
   keep accidents apart; they are no wall against a teammate who means harm.
 - Submodules aren't fetched into the working copy.
