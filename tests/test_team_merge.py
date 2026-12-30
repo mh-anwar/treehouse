@@ -150,15 +150,14 @@ class TheMap(unittest.TestCase):
         for paths in (["ui/a.js", "api/a"], ["api/a", "ui/a.js"]):
             self.assertEqual(checks.select(conf, [(p, "") for p in paths])["checks"], ["build", "ui", "api", "suite"])
         self.assertEqual(checks.select(conf, [("docs/a", "")], (), ["api"])["checks"], ["build", "api", "suite"])
-        conf["checks"]["suite"]["run"] = ["make"]              # the same command as the first step: it keeps the first place
-        s = checks.select(conf, [("api/a", "")])
-        self.assertEqual((s["checks"], s["covers"]), (["suite", "api"], ["api", "build", "suite"]))
 
-    def test_the_same_command_runs_once(self):
-        same = MAP.replace('["fake-check", "ui"]', '["fake-check", "suite"]')
-        s = self.pick("ui/app.js", text=same)
-        self.assertEqual(s["checks"], ["suite"])
-        self.assertIn("also as ui", s["why"]["suite"])
+    def test_two_names_for_one_command(self):
+        same = MAP.replace('["fake-check", "ui"]', '["fake-check", "api"]')
+        with self.assertRaisesRegex(checks.BadMap, "'ui' and 'api' stand for the same command"):
+            checks.parse(same.encode())
+        with self.assertRaisesRegex(checks.BadMap, "the same command"):         # another limit or runner makes it no other command
+            checks.parse(same.replace("[checks.ui]", "[checks.ui]\ntimeout = 5").encode())
+        checks.parse(same.replace("[checks.ui]", '[checks.ui]\ndir = "ui"').encode())
 
 
 class Verdicts(unittest.TestCase):
@@ -302,9 +301,6 @@ class Base(unittest.TestCase):
     conf = MAP
 
     def setUp(self):
-        on = mock.patch.dict(os.environ, TREEHOUSE_MERGE_QUEUE="try")     # not released yet
-        on.start()
-        self.addCleanup(on.stop)
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="merge-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         home, bin_ = os.path.join(self.tmp, "home"), os.path.join(self.tmp, "bin")
@@ -779,7 +775,7 @@ class TheProjectDecides(Base):
         self.assertEqual(self.box("check")[1]["passed"][0]["tasks"], [a])
 
     def test_a_change_cannot_choose_its_own_checks(self):
-        easy = MAP.replace('["fake-check", "suite"]', '["true"]').replace('["fake-check", "ui"]', '["true"]').replace('["fake-check", "api"]', '["true"]')
+        easy = MAP.replace('"fake-check"', '"true"')
         a = self.task({checks.FILE: easy, "docs/bad": "1"})
         r = self.box("land")[1]
         self.assertEqual(([b["task"] for b in r["back"]], r["landed"]), ([a], []))
