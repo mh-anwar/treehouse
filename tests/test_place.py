@@ -509,6 +509,39 @@ class Place(unittest.TestCase):
         self.assertIn("as birchbox:/data/shop/brief.md says", out["updatedInput"]["task"])
         self.assertIn("copy it first (rsync -a)", out["updatedInput"]["task"])
 
+    def test_each_start_of_a_batch_is_asked_about_until_the_session_insists(self):
+        jobs = [dict(title=f"Job {i}", task=f"Build part {i}, results on birchbox") for i in range(4)]
+        for kw in jobs:
+            self.assertTrue(self.go(self.full(), **kw)[0].get("asked"), kw)
+        # reworded but still tied: the same start, no second question, and the others are still asked about
+        self.stays("names birchbox", self.full(), title="Job 0", task="Build part 0 and leave it on birchbox")
+        self.assertTrue(self.go(self.full(), title="Job 4", task="Build part 4, results on birchbox")[0].get("asked"))
+        self.stays("names birchbox", self.full(), **jobs[1])
+        self.stays("names birchbox", self.full(), title="Job 5", task="Build part 5, results on birchbox")
+
+    def test_a_task_that_says_how_to_read_its_files_from_elsewhere_moves(self):
+        for text in ("Read first, on birchbox (elsewhere `ssh birchbox cat ...`), under /data/shop/briefs/: common.md, art.md.",
+                     "Read first: birchbox:/data/shop/brief.md. From another machine read it with `ssh birchbox cat ...`."):
+            with mock.patch.object(p.text_ties, "__defaults__", ((), lambda path: True)):
+                e, out = self.go(self.full(), task=text)
+            self.assertEqual(e["to"], "oakbox", text)
+            self.assertIn(text, out["updatedInput"]["task"])
+            self.assertIn("Copy results back only to a destination the task names", out["updatedInput"]["task"])
+        _, out = self.go(self.full(), tool="t3_thread_launch", message=text)
+        self.assertIn("Copy results back only", out["updatedInput"]["message"])
+        read = "Read first, on birchbox (elsewhere `ssh birchbox cat ...`), under /data/shop/. "
+        for text, why in ((read + "Leave a copy in ~/keep on birchbox.", "names birchbox"),
+                          (read + "Results: /data/out/glb", "/data/out/glb"), (read + "Keep it on this machine.", "this machine"),
+                          ("Never run it from another machine, `ssh birchbox cat x` fails", "this machine"),
+                          ("From another machine: `ssh birchbox cat x > y`", "names birchbox"),
+                          ("From another machine: `ssh birchbox cat x && echo done`", "names birchbox"),
+                          ("From another machine: `ssh birchbox rg --pre cmd x`", "names birchbox"),
+                          ("Read on birchbox (elsewhere `ssh oakbox cat x`)", "names birchbox"),
+                          (read + "Use http://localhost:4000/", "localhost:4000"),
+                          ("From another machine: `ssh birchbox systemctl restart shop`", "names birchbox")):
+            self.assertIn(why, p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", exists=lambda path: True), text)
+        self.assertIn("names birchbox", p.text_ties("Elsewhere `ssh birchbox cat ~/shop/a`", ["birchbox"], "/home/ada", [ROOT]))
+
     def test_nobody_is_asked_without_a_reason_to(self):
         self.stays("this machine", task="Run it on this machine")                 # it has room itself
         w = self.full(links={})

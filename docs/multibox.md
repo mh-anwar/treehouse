@@ -394,8 +394,13 @@ half of this machine's cores are free.
 here, isolation `shared` for work that edits files, the id of this machine's own T3) used to keep a start here silently. In
 one group of machines that was nearly every start: agents write such sentences by habit, and one machine ran at twice its
 cores while four idled. Now, when this machine is struggling or has less than 15% of its cores free and another clearly has
-more room, the call is refused once with the numbers and what to change. Made again as it was, it runs here, and that
-session isn't asked again for 30 minutes. A file written as `NAME:/path` is no tie: the new session is told to copy it.
+more room, each distinct start is refused once with the numbers and what to change. A reworded call with the same title
+gets no second question. Repeating the original call keeps it here and stops the questions for that session for 30 minutes.
+
+A file written as `NAME:/path` can travel. The new session copies the input and returns results only to a named destination.
+An explicit way to read a file remotely, such as “From another machine read it with `ssh birchbox cat /data/shop/brief`”,
+also lets the task move. This exception covers simple quoted reads. A redirect, another command inside the quotes, a local
+service or an instruction to stay here still ties the task to the machine.
 
 **What stays here:** a machine the caller named by id; a task that names a machine, says "this machine", uses a
 service on localhost or a file or folder that exists here, however it is spelled (`~`, `$HOME`, `file://`). Paths into the

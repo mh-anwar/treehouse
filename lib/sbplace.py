@@ -25,15 +25,15 @@ A native subagent (Claude's Agent, Codex's spawn_agent) is part of its parent's 
 another machine. Its heavy commands can still run elsewhere (`heavy`, `box run --anywhere`).
 
 Work that stays here (stay_reason, text_ties, checkout_ties): an environment the caller named; a machine named in the
-text, "this machine", a service on localhost, a file or folder that exists here (also one of the checkout's that the
+text (except instructions for reading a file remotely), "this machine", a service on localhost, a file or folder that exists here (also one of the checkout's that the
 new session's commit doesn't have); for work in the caller's own checkout also uncommitted changes, a named file Git
 ignores, a server running from it, a localhost database in its .env, or a role that edits files. Commits that aren't pushed don't tie it when the other machine can reach this one over SSH: the
 new session fetches the exact commit straight from this checkout, and nothing is pushed anywhere. A worktree never gets uncommitted changes, on this machine or another, so those don't tie it.
 
 Asked once: when another machine clearly has more room and this one is nearly full, a start that would stay only because of
 how the caller put it (its words, a file here, "shared", this machine's own id) isn't kept here silently. The call is
-refused once with the numbers and what to change (ask_text); the same call again runs here. At most once per session in
-ASK_EVERY. Everyday wording ("other agents work on this machine too") used to pin nearly every start to a full machine.
+refused once with the numbers and what to change (ask_text). Each start gets its own question until the caller repeats
+the same call. Then it runs here and the session isn't asked again for ASK_EVERY.
 
 What a task needs (lib/sbcapable.py): a task that says so in a treehouse-needs block only goes to a machine that has it. Machines
 are filtered by their own answers first and scored after, the chosen one is asked again right before the start, and one that
@@ -99,7 +99,7 @@ MAX_TRIES = 2             # machines a refused start is tried on: the first, and
 DOWN_FOR = 60             # a machine that didn't answer isn't asked again for this long
 BAD_FOR = 600             # a machine where a start failed gets no new ones for this long
 RETRY_WINDOW = 1800       # the same call again within this: the moved one failed, so it runs here
-ASK_EVERY = 1800          # a session is asked at most this often whether its work can run elsewhere
+ASK_EVERY = 1800          # after a repeat the session can keep work here without being asked again
 NEARLY_FULL = 0.15        # ... and only while less than this share of the cores is free here (or it is struggling)
 PREPARE_EVERY = 3600      # bringing a missing project to a machine is tried at most this often
 PREPARE_AT_ONCE = 2       # ... on this many machines, the roomiest first
@@ -136,6 +136,15 @@ def far_paths(names):
     return re.compile(r"(?<![\w@./-])(?:[\w.-]+@)?(?:" + "|".join(map(re.escape, names)) + r")(?:\.[\w.-]+)?:(?=~?/)[^\s\"'`)]+", re.I)
 
 
+def read_far(names):
+    """An explicit way to read files over SSH. Match the whole quoted read so redirects and chained commands still tie."""
+    host = "(?:" + "|".join(map(re.escape, names)) + ")"
+    read = r"(?:cat|head|tail|ls|grep|rg)(?: (?!-)[\w.@+~/-]{1,120}){1,4}`"
+    return re.compile(
+        rf"\bon (?P<source>{host}) \(elsewhere `ssh (?P=source) {read}\)(?:,? (?:under|in|at) (?:~/|/)[\w.@+~/-]+)?"
+        rf"|\b(?:elsewhere|from another (?:machine|computer|host))[:,]? (?:read (?:it |them )?with )?`ssh {host} {read}", re.I)
+
+
 def unfold(text, home):
     """$HOME and file:// written out, so a path is found however it's spelled."""
     return re.sub(r"\bfile://(?=/)", "", re.sub(r"\$(?:HOME\b|\{HOME\})", lambda _: home, text))
@@ -143,16 +152,17 @@ def unfold(text, home):
 
 def text_ties(text, names, home, own=(), exists=os.path.lexists):
     """Why the text needs this machine, or "". own: folders whose paths are rewritten for the other machine. A file written
-    as NAME:/path is no tie: whoever reads that copies it from there."""
+    as NAME:/path or with instructions for reading it remotely can be used elsewhere."""
+    if HERE_RE.search(text):
+        return "the task is about this machine"
+    if m := PORT_RE.search(text):
+        return f"the task uses {m.group(0)}"
+    # A path that rewrite() would make relative to the new checkout would break the remote command.
+    text = read_far(names).sub(lambda m: m[0] if localize(m[0], own, home) != m[0] else " ", text)
     text = far_paths(names).sub(" ", text)
     for n in names:
         if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", text, re.I):
             return f"the task names {n}"
-    if HERE_RE.search(text):
-        return "the task is about this machine"
-    m = PORT_RE.search(text)
-    if m:
-        return f"the task uses {m.group(0)}"
     text = unfold(text, home)
     for lead, rest in PATH_RE.findall(text) + [m[1:] for m in QUOTED_RE.findall(text)]:
         p = os.path.normpath((home + "/" if lead == "~/" else "/") + rest.rstrip("."))
@@ -225,7 +235,8 @@ def call_text(tool, inp):
 
 
 ASK_HOW = {
-    "words": "leave out what says so (other machines have the same account, tools, rules and sign-ins)",
+    "words": "leave out what says so (other machines have the same account, tools, rules and sign-ins). "
+             "Write paths for inputs and results on this machine as {here}:/path",
     "files": "write files it needs as {here}:/path, so it copies them itself first (rsync over SSH works between the machines)",
     "shared": "give it isolation \"worktree\" and commit what it needs; its answer names the branch to fetch",
     "explicit": "leave out the environment id, or use {env} ({to}) with a projectId from t3_project_list there",
@@ -238,7 +249,7 @@ def ask_text(here, to, env, why, kind, load, cores, room):
             f"start on {here} because {why}. Does it really need {here}?\n"
             f"- It doesn't: {how}. Then make the call again and it starts where there's room.\n"
             f"- It does (a service, hardware or a lot of data that is only there): make the same call again, it runs here. "
-            f"You won't be asked again for {ASK_EVERY // 60} minutes; keep it in mind for your next starts.")
+            f"After that you won't be asked again for {ASK_EVERY // 60} minutes.")
 
 
 def fingerprint(session, tool, inp):
@@ -785,9 +796,13 @@ def pin_text(sha, source="origin"):
             f"`git fetch -q {source} && git switch -q --detach {sha}` first; if that fails, stop and say so.{why}")
 
 
+def copy_note(here):
+    return f"For an input at {here}:/path, copy it first (rsync -a). Copy results back only to a destination the task names."
+
+
 def note_for_child(here, to, sha, dest, source="origin", far=False):
     pin = pin_text(sha, source) + " " if sha else ""
-    pin += f"A file written as {here}:/path is on that machine: copy it first (rsync -a). " if far else ""
+    pin += copy_note(here) + " " if far else ""
     return (f"\n\nYou are on {to}, already in a new checkout of your own: the folder you started in (don't make another one). "
             f"The session that started you works on {here}. {pin}"
             f"That session can't see files here, so put everything it needs in your final answer. If you commit, do it on a "
@@ -882,8 +897,8 @@ def rewrite(tool, inp, plan):
     (what `git fetch` gets it from), base (a branch of the origin), dest (how that machine reaches this work back), own, thread, scratch."""
     out = json.loads(json.dumps(inp))
     services = plan.get("services") or ""
-    note = note_for_child(plan["here"], plan["to"], plan["sha"], plan["dest"], plan["source"],
-                          bool(far_paths([plan["here"]]).search(call_text(tool, inp)))) + services
+    far = any(pattern([plan["here"]]).search(call_text(tool, inp)) for pattern in (far_paths, read_far))
+    note = note_for_child(plan["here"], plan["to"], plan["sha"], plan["dest"], plan["source"], far) + services
     if tool == "delegate_task":
         out["task"] = localize(out["task"], plan["own"], plan["home"]) + note
         out["target"] = {**(out.get("target") or {}), "environmentId": plan["env"], "projectId": plan["project"]}
@@ -903,7 +918,8 @@ def rewrite(tool, inp, plan):
     if th.get("interaction") in ("default", "plan"):
         out.setdefault("interactionMode", th["interaction"])
     if out.get("message"):
-        out["message"] = localize(out["message"], plan["own"], plan["home"]) + (note if plan["sha"] else services)
+        tip = "\n\n" + copy_note(plan["here"]) if far else ""
+        out["message"] = localize(out["message"], plan["own"], plan["home"]) + (note if plan["sha"] else tip + services)
     if plan["scratch"]:
         return out
     out["projectId"] = plan["project"]
@@ -1941,10 +1957,17 @@ def _place(event, w, store, now, said):
         if to == here or not at["struggling"] and room.get(here, 0) >= cores * NEARLY_FULL:
             return stay(why, **kw)
 
+        call = fingerprint(entry["session"], tool, inp)
+        title = fingerprint(entry["session"], tool, {"title": inp["title"]}) if inp.get("title") else call
+
         def first(s):
-            if recent(s, "asked", entry["session"], now, ASK_EVERY):
+            if recent(s, "asked", call, now, ASK_EVERY):    # a repeat confirms that the work belongs here
+                stamp(s, "insisted", entry["session"], now)
+            if recent(s, "insisted", entry["session"], now, ASK_EVERY) or recent(s, "asked", title, now, ASK_EVERY):
                 return False
-            stamp(s, "asked", entry["session"], now)
+            stamp(s, "asked", call, now)
+            if title != call:
+                stamp(s, "asked", title, now)
             return True
         if not entry["session"] or not store(first):
             return stay(why, wanted=to, **kw)
