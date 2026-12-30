@@ -1,8 +1,7 @@
 # The merge queue (`box team merge`)
 
-**Built, not released.** `box team merge` answers that it isn't ready. Independent reviews still found rare ways for a failed check to
-be forgotten when paths, accounts or the target change between two commands. `TREEHOUSE_MERGE_QUEUE=try` turns it on for whoever works
-on it, and for its tests. What follows describes how it is meant to work. Until then: merge as the project does, then `box team attempt finish`.
+**Built, not released.** `box team merge` answers that it isn't ready. `TREEHOUSE_MERGE_QUEUE=try` turns it on for whoever works on it, and
+for its tests. Until it is released: merge as the project does, then `box team attempt finish`.
 
 Several agents finish changes at the same time. The queue puts them together in a private copy, runs the project's checks once on
 the result and lands exactly that commit. It is off until a project turns it on. The contract with the other parts of team work
