@@ -12,7 +12,7 @@ is [team-work.md](team-work.md); the code is `lib/sbteammerge.py`, and `lib/sbte
 | `box team merge submit ID...` | Queues a task's published commit | No |
 | `box team merge withdraw ID...` | Takes it out again | No |
 | `box team merge preview [ID...]` | Order, checks, why more is checked, what waits and why. Changes nothing | No |
-| `box team merge check [ID...]` | Builds the next batch and runs its checks. Fine only if every task named passed | No |
+| `box team merge check [ID...]` | Builds the next batch and runs its checks. Fine only if every task named passed, and is still the same at the end | No |
 | `box team merge check ID --focused` | A worker's own quick check: only what the changed files need. No permission to land | No |
 | `box team merge land [ID...]` | Checks and lands, batch after batch | Yes, where the project allows it |
 | `box team merge status` | The queue, who is merging now, and what it saved | No |
@@ -38,7 +38,7 @@ shared = ["lib/common/**"]     # a change here is checked widely
 
 [checks.suite]
 run = ["python3", "-m", "unittest", "discover", "-s", "tests"]
-runner = "unittest"            # unittest, pytest, node, jest, vitest, go, cargo or exit-code
+runner = "unittest"            # unittest, pytest, node, jest, vitest, go or exit-code
 timeout = 1800                 # seconds, without the wait for a turn
 
 [checks.types]
@@ -71,10 +71,19 @@ The paths come from the difference itself; a rename counts as the old and the ne
 no pattern, or is a lock file, build configuration, a shared path, a symbolic link, a submodule or the list of checks; when a task
 changes a file it didn't announce or provides an interface to others.
 
-A check passes when its runner says so and its output shows that at least one test passed. Tests that were
-skipped, are still to do or were expected to fail don't count, and "no tests
-found" is never a pass, whatever the exit code: a path that needs a check without tests is for the project to put right. `go test` shows its tests only with `-v`. A runner whose output shows nothing (a quiet
-mode, a custom reporter) doesn't pass, and one that names a failure never does, whatever its exit code; when its exit code is enough for the project, the file says so with `runner = "exit-code"`.
+A check passes when its program ends well and its results show at least one test that passed. Those are the results a runner writes for
+machines; what it prints is only for people. The queue asks for them itself, by adding options to the command:
+
+| `runner` | Results | The command |
+|---|---|---|
+| `pytest` | JUnit XML | Takes pytest's options at its end |
+| `unittest` | From a small runner of the queue's own | `python3 -m unittest ...`, with any Python |
+| `go` | `go test -json` | `go test ...` |
+| `node` | JUnit XML | `node --test ...` |
+| `jest`, `vitest` | JSON | Takes the runner's options at its end |
+
+Tests that contain other tests don't count themselves, and only the word "passed" does: not skipped, still to do or expected to fail. For
+every other program (Cargo, `make test`, a script) the project says with `runner = "exit-code"` that its exit code is proof enough.
 
 Checks run on this machine, through the check queue where there is one. The time limit starts when the check does.
 
@@ -109,8 +118,9 @@ older version of what it needs has to be brought up to date.
   `box team merge land ID` lands others meanwhile.
 - **What failed isn't forgotten.** Every failure is written down the moment it happens, for exactly the files that were checked. The same files
   don't get through later: not with another selection of checks, another budget, other commits, another account or another base.
-- **The target fails too,** in the same way and as often: everything is held, nobody is blamed, and that failure doesn't count against the
-  change. That the target has no tests for a check excuses nothing.
+- **The target fails the check too:** that only tells where to look. The failure stays with the change's files, nothing is returned, and
+  nothing lands on this target until it is repaired. After that, a change that failed for the same reason needs a new version, or lands with
+  the repaired files as they are then.
 - **The target moved during the checks:** nothing is returned for what it did to the old one. Everything starts over.
 - **The check that failed is gone from the project's list:** held, since nothing can show now that the files are right. Put the check back, or
   publish the change with other files.
