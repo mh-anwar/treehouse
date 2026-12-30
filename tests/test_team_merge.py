@@ -55,10 +55,9 @@ with open(os.environ["RUNLOG"], "a") as f:
     f.write(name + " " + os.getcwd() + "\\n")
 here = {{f for _, _, fs in os.walk(".") for f in fs}}
 print("output of", name, os.getcwd(), "token=" + "ghp_" + "a" * 36)
-for a in sys.argv:
-    if a.startswith("--junitxml="):
-        with open(a[11:], "w") as f:
-            f.write("<testsuites><testsuite>" + ("" if name + "-none" in here else "<testcase name='a'/>") + "</testsuite></testsuites>")
+if "TREEHOUSE_RESULTS" in os.environ:
+    with open(os.environ["TREEHOUSE_RESULTS"], "w") as f:
+        f.write('{{"passed": %d, "failed": 0}}' % (name + "-none" not in here))
 if "slow" in here:
     time.sleep(60)
 if "wait" in here:
@@ -195,6 +194,12 @@ class Verdicts(unittest.TestCase):
         self.table("pytest", run, [
             ({"test_a.py": "def test(): pass\n"}, ["-q", "-q"], "passed"),
             ({"test_a.py": "import pytest\n@pytest.mark.xfail\ndef test(): assert 0\n"}, [], "failed"),
+            ({"test_a.py": "import pytest\n@pytest.mark.xfail\ndef test(): pass\n"}, [], "failed"),
+            ({"test_a.py": "import pytest\n@pytest.mark.xfail\ndef test(): pass\ndef test_b(): pass\n"}, [], "passed"),
+            ({"test_a.py": "import mine\ndef test(): assert mine.X\n", "mine.py": "X = 1\n", "pytest.ini": "[pytest]\npythonpath = .\n"}, [], "passed"),
+            ({"test_a.py": "def test(): pass\n", "test_b.py": "import nothing_there\n"}, ["--continue-on-collection-errors"], "failed"),
+            ({"test_a.py": "import os, subprocess, sys\ndef test(): pass\ndef test_in():\n    open('test_in.txt', 'w').write('def test(): assert 0')\n"
+              "    subprocess.run([sys.executable, '-m', 'pytest', 'test_in.txt'])\n"}, [], "passed"),
             ({"test_a.py": "import pytest\ndef test(): pytest.skip()\n"}, [], "failed"),
             ({"test_a.py": "def test(): pass\n"}, ["-k", "nothing"], "failed"), ({"test_a.py": "def test(): assert 0\n"}, [], "failed")])
 
@@ -215,7 +220,7 @@ class Verdicts(unittest.TestCase):
         mod, head = {"go.mod": "module x\ngo 1.21\n"}, 'package x\nimport "testing"\n'
         one = {**mod, "a_test.go": head + 'func TestA(t *testing.T) { t.Run("one", func(t *testing.T) {}) }\n'}
         self.table("go", ["go", "test"], [
-            (one, ["./..."], "passed"), (one, ["-run", "TestA/none", "./..."], "failed"), (one, ["-run", "Nope", "./..."], "failed"),
+            (one, ["./..."], "passed"), (one, ["-run", "TestA/none", "./..."], "failed"), (one, ["-v", "-run", "TestA/none", "./..."], "failed"), (one, ["-v", "./..."], "passed"), (one, ["-run", "Nope", "./..."], "failed"),
             ({**mod, "a_test.go": head + 'func TestA(t *testing.T) { t.Run("one", func(t *testing.T) { t.Skip() }) }\n'}, ["./..."], "failed"),
             ({**mod, "a_test.go": head + "func TestA(t *testing.T) { t.Fatal() }\n"}, ["./..."], "failed"),
             ({**mod, "a.go": "package x\n"}, ["./..."], "failed")])
@@ -223,19 +228,27 @@ class Verdicts(unittest.TestCase):
 
     def test_jest_and_vitest_s_results(self):
         """Neither is installed here: a stand-in writes the format both document."""
-        write = "import json, sys\nf = [a.split('=')[1] for a in sys.argv if a.startswith('--output')][0]\njson.dump({'testResults': [{'assertionResults': "
+        write = "import json, sys\nf = [a.split('=')[1] for a in sys.argv if a.startswith('--output')][0]\njson.dump({'success': True, 'testResults': [{'status': 'passed', 'assertionResults': "
         for runner in ("jest", "vitest"):
             for words, want in ((["passed", "pending"], "passed"), (["pending", "todo", "skipped", "disabled"], "failed"), ([], "failed"),
                                 (["passed", "failed"], "failed")):
                 text = write + repr([{"status": w} for w in words]) + "}]}, open(f, 'w'))\n"
                 self.assertEqual(self.said(runner, [sys.executable, "it.py"], {"it.py": text})[0], want, (runner, words))
 
+    def test_a_suite_that_failed_as_a_whole(self):
+        write = "import json, sys\nf = [a.split('=')[1] for a in sys.argv if a.startswith('--output')][0]\njson.dump(%r, open(f, 'w'))\n"
+        good = {"status": "passed", "assertionResults": [{"status": "passed"}]}
+        for runner in ("jest", "vitest"):
+            for d in ({"success": True, "testResults": [good, {"status": "failed", "assertionResults": []}]}, {"success": False, "testResults": [good]},
+                      {"testResults": [good]}):
+                self.assertEqual(self.said(runner, [sys.executable, "it.py"], {"it.py": write % d})[0], "failed", d)
+
     def test_what_a_program_prints_is_no_result(self):
         loud = "print('===== 3 passed in 0.1s =====')\n"
         self.assertEqual(self.said("pytest", [sys.executable, "it.py"], {"it.py": loud}), ("failed", "it left no results that can be read"))
         self.assertEqual(self.said("exit-code", [sys.executable, "it.py"], {"it.py": loud})[0], "passed")
-        for mess in ("import os, sys; os.mkfifo(sys.argv[-1][11:])", "import os, sys; os.symlink('/etc/passwd', sys.argv[-1][11:])",
-                     "import sys; open(sys.argv[-1][11:], 'w').write('<a><b>')"):
+        for mess in ("import os; os.mkfifo(os.environ['TREEHOUSE_RESULTS'])", "import os; os.symlink('/etc/passwd', os.environ['TREEHOUSE_RESULTS'])",
+                     "import os; open(os.environ['TREEHOUSE_RESULTS'], 'w').write('{')"):
             self.assertEqual(self.said("pytest", [sys.executable, "it.py"], {"it.py": mess})[0], "failed", mess)
 
     def test_exit_codes(self):
@@ -599,6 +612,14 @@ class Failing(Base):
         self.box("submit", b)
         self.assertEqual(self.state()["tasks"][b]["state"], "claimed")
         self.assertEqual(self.box("land")[0], 0)
+
+    def test_new_files_stay_where_they_were_put(self):
+        """One file goes and another with the same text comes: to git that can look like a folder with a new name."""
+        self.advance({"docs/old": "same\n"})
+        b = self.task({"docs/b": "1"})
+        self.box("land", self.task({"docs/old": None, "api/a": "same\n"}))
+        r = self.box("land")[1]
+        self.assertEqual(([x["tasks"] for x in r["landed"]], self.on_main("docs/b")), ([[b]], True), r)
 
     def test_one_failing_member_is_found_and_the_others_land(self):
         ids = [self.task({f"docs/{n}": "1"}) for n in "abcd"]
@@ -1450,16 +1471,59 @@ class WhoIsToBlame(Base):
             for _ in range(2):
                 r = self.box("land")[1]
                 self.assertEqual((r["landed"], r["back"]), ([], []))
-                self.assertIn("main itself fails the check suite too", r["stopped"])
+                self.assertIn("main itself fails the check suite", r["stopped"])
             for x in merge.queue(self.state())["failed"].values():
                 self.assertTrue(all(x.values()))
             self.advance({"docs/broken": None})
             r = self.box("land")[1]
         self.assertEqual(([x["tasks"] for x in r["landed"]], [x["task"] for x in r["back"]]), ([[b]], [a]), r)
 
+    def test_nothing_lands_on_a_target_that_fails_a_check_itself(self):
+        """Not even what never needed that check. Only what passes it, and everything again once the target does."""
+        self.advance({"docs/broken": "1"})
+        a, b = self.task({"api/a": "1"}), self.task({"docs/b": "1"})
+        sick = []
+        with self.by_files(lambda name, files: "failed" if name == "api" and ("broken" in files or sick) else "passed"):
+            self.assertIn("Whoever looks after main has to repair that", self.box("land", a)[1]["stopped"])
+            r = self.box("land", b)[1]
+            self.assertEqual((r["landed"], r["back"], self.on_main("docs/b")), ([], [], False), r)
+            self.assertIn("main itself fails the check api", r["stopped"])
+            self.assertEqual([(x["target"], x["check"]) for x in self.box("status")[1]["broken"]], [("main", "api")])
+            tip = self.main()
+            self.advance({"docs/else": "1"})
+            self.assertIn("main itself fails", self.box("land", a)[1]["stopped"])
+            git("update-ref", "refs/heads/main", tip, cwd=self.repo)            # and back: that isn't forgotten
+            self.advance({}, "the same files")
+            self.assertEqual(self.box("land", b)[1]["landed"], [])
+            fix = self.task({"docs/broken": None})
+            self.assertEqual(self.box("land", fix)[1]["landed"][0]["tasks"], [fix])
+            self.assertEqual(sorted(i for x in self.box("land")[1]["landed"] for i in x["tasks"]), [a, b])
+            c, d = self.task({"api/c": "1"}), self.task({"docs/d": "1"})
+            sick.append(1)                           # trouble of the machine, and it passes
+            self.assertIn("main itself fails", self.box("land", c)[1]["stopped"])
+            self.assertEqual(self.box("land", d)[1]["landed"], [])
+            sick.clear()
+            self.assertEqual(self.box("land", d)[1]["landed"][0]["tasks"], [d])
+
+    def test_a_target_that_moves_away_while_it_is_asked_and_comes_back(self):
+        self.advance({"docs/broken": "1"})
+        a, b, tip, asked = self.task({"api/a": "1"}), self.task({"docs/b": "1"}), self.main(), []
+
+        def says(name, files):
+            if name == "api" and "a" not in files and not asked:
+                asked.append(self.advance({"docs/else": "1", "docs/broken": None}))
+            return "failed" if name == "api" and "broken" in files else "passed"
+        with self.by_files(says):
+            self.box("land", a)
+            self.assertTrue(asked)
+            git("update-ref", "refs/heads/main", tip, cwd=self.repo)
+            r = self.box("land", b)[1]
+        self.assertEqual(r["landed"], [])
+        self.assertIn("main itself fails the check api", r["stopped"])
+
     def test_files_that_failed_beside_a_broken_target_stay_failed(self):
         a = self.task({"docs/a": "1"})
-        broken = [True] * 3                      # twice for the change, once for the target
+        broken = [True] * 3                      # twice for the change, once for the target, which passes when it is asked again
         with self.by_files(lambda name, files: "failed" if broken and broken.pop() else "passed"):
             self.assertIn("main itself fails", self.box("land")[1]["stopped"])
             r = self.box("land")[1]
@@ -1539,6 +1603,31 @@ class WhoIsToBlame(Base):
         with during(lambda: self.advance({"docs/bad": "1"})):
             code, r = self.box("check", a)
         self.assertEqual((code, r["passed"]), (1, []), r)
+
+    def test_a_target_that_moves_at_the_very_end(self):
+        a = self.task({"docs/a": "1"})
+        real = merge.Work.as_judged
+
+        def then_it_moves(w, c, state):
+            ok = real(w, c, state)
+            self.advance({"docs/else": "1"})
+            return ok
+        for ids in ([], [a]):
+            with mock.patch.object(merge.Work, "as_judged", then_it_moves):
+                code, r = self.box("check", *ids)
+            self.assertEqual((code, r["passed"]), (1, []))
+            self.assertIn("changed since", " ".join(r["notes"]))
+
+    def test_submitted_again_with_other_tests_while_the_review_is_open(self):
+        a = self.task({"docs/a": "1"}, submit=False)
+        self.publish(a, self.worker({"docs/t": "1"}), "test")
+        self.box("submit", a)
+        old = self.entry(a)["test"]
+        self.publish(a, self.worker({"docs/t": "2"}), "test")
+        self.verdict(a, "waiting")
+        code, r = self.box("submit", a)
+        self.assertEqual((code, r["ok"], self.entry(a)["test"]), (1, False, old))
+        self.assertIn("review isn't finished", r["tasks"][0]["error"])
 
     def test_focused_tests_everything_it_was_asked_for(self):
         self.advance({checks.FILE: MAP.replace("version = 1", "version = 1\nbatch = 1")})
@@ -1999,7 +2088,18 @@ class AnyOrder(Base):
             self.command("check", "main", 12)
             self.move("main", "list")
             self.command("land", "main", 12)
-        elif how < 0.6:                  # work on top of somebody's push, which is taken back while it is checked
+        elif how < 0.4:                  # the target fails a check itself, and work that never needed it comes next
+            self.move("main", "no tests")
+            for path in (f"api/n{self.n}", f"docs/n{self.n}"):
+                git("fetch", "-q", cwd=self.work)
+                git("checkout", "-q", "--force", "--detach", "origin/main", cwd=self.work)
+                self.write(self.work, {path: "1\n"})
+                sha = self.commit(self.work, "work")
+                git("push", "-q", "origin", f"HEAD:refs/heads/w-{sha[:10]}", cwd=self.work)
+                i = self.task(commit=sha, submit=False)
+                self.act("submit", i, "main")
+                self.command("land", "main", 12, [i])
+        elif how < 0.7:                  # work on top of somebody's push, which is taken back while it is checked
             self.move("main", "push")
             sha, path = self.change()
             self.act("submit", self.task(commit=sha, submit=False, plan={"paths": [path]}), "main")
@@ -2019,12 +2119,14 @@ class AnyOrder(Base):
             for t in ("main", "next", "main"):
                 self.command("land", t, 12)
 
-    def command(self, op, target, budget):
+    def command(self, op, target, budget, ids=()):
         home = os.environ["HOME"]
         os.environ["HOME"], self.lost, self.target = self.rnd.choice(self.homes), False, target
         mine = [i for i, e in merge.queue(self.state())["entries"].items() if e["target"] == target]
-        ids = [self.rnd.choice(mine)] if mine and self.rnd.random() < 0.3 else []
+        ids = [i for i in ids if i in mine] or ([self.rnd.choice(mine)] if mine and self.rnd.random() < 0.3 else [])
         code, r = self.box(op, *ids, "--target", target, "--budget", budget)
+        if not code:
+            self.assertTrue(all(x["base"] == self.tip(target) for x in r["passed"]), "OLD: fine for an older target")
         if ids and not code:
             e, k = merge.queue(self.state())["entries"].get(ids[0], {}), self.state()["tasks"][ids[0]]
             there = [self.is_in(c, target, self.repo) for c in (e.get("commit"), e.get("test")) if c]
@@ -2075,6 +2177,12 @@ class AnyOrder(Base):
             need = {"suite", "api", "ui"}
         need &= there
         tree, me = git("rev-parse", commit + "^{tree}", cwd=where), os.environ["HOME"]
+        there_now, last = git("rev-parse", base + "^{tree}", cwd=where), {}
+        for n in self.notes:
+            if n["tree"] == there_now and n["why"] == "target":
+                last[n["name"]] = n["ok"]
+        for name in [n for n, ok in last.items() if not ok and n in there]:
+            self.assertTrue(any(n["ok"] for n in self.notes if (n["name"], n["commit"]) == (name, commit)), "BROKEN: landed on a target that fails a check")
         bad = {r["name"] for r in self.notes if r["tree"] == tree and r["why"] == "candidate" and not r["ok"]}
         self.assertEqual(bad - there, set(), "HOLD: failed a check that is gone")
         if not self.allow:
@@ -2203,7 +2311,7 @@ class AnyOrder(Base):
 
 
 def _seeds():
-    for part in os.environ.get("MERGE_SEEDS", "3,15,16,20,28,82").split(","):       # each of these found another fault once
+    for part in os.environ.get("MERGE_SEEDS", "3,15,16,20,21,192").split(","):       # each of these found another fault once
         first, _, last = part.partition("-")
         yield from range(int(first), int(last or first) + 1)
 
