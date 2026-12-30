@@ -268,7 +268,8 @@ def environment():
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-OURS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sbteamunit.py")
+HERE = os.path.dirname(os.path.abspath(__file__))
+OURS, PLUGIN = os.path.join(HERE, "sbteamunit.py"), "sbteampytest"
 
 
 def asking(check, out):
@@ -276,7 +277,7 @@ def asking(check, out):
     never read: every one words it differently, and a test can print the same."""
     run, runner = check["run"], check["runner"]
     if runner == "pytest":
-        return [*run, f"--junitxml={out}"]
+        return [*run, "-p", PLUGIN]
     if runner == "go":              # on its standard output, which goes to the file
         return [*run[:2], "-json", *run[2:]]
     if runner == "node":
@@ -290,6 +291,14 @@ def asking(check, out):
         i = next(i for i, two in enumerate(zip(run, run[1:])) if two == ("-m", "unittest"))
         return [*run[:i], OURS, out, *run[i + 2:]]
     return list(run)
+
+
+def _with_plugin(env, out):
+    """pytest finds its plugins by name. Ours goes to a folder of its own, so that nothing else of treehouse can be imported there."""
+    folder = f"{out}.plugin"
+    os.makedirs(folder)
+    shutil.copyfile(os.path.join(HERE, f"{PLUGIN}.py"), os.path.join(folder, f"{PLUGIN}.py"))
+    return {**env, "TREEHOUSE_RESULTS": out, "PYTHONPATH": os.pathsep.join(filter(None, [folder, env.get("PYTHONPATH")]))}
 
 
 def _result(out):
@@ -306,19 +315,21 @@ def counted(runner, out, cwd):
     count, and only the word "passed": not skipped, still to do or expected to fail."""
     try:
         data = _result(out)
-        if runner == "unittest":
+        if runner in ("unittest", "pytest"):
             d = json.loads(data)
             return int(d["passed"]), int(d["failed"])
         if runner in ("jest", "vitest"):
-            said = [t["status"] for f in json.loads(data)["testResults"] for t in f["assertionResults"]]
-            return said.count("passed"), said.count("failed")
+            d = json.loads(data)
+            said = [t["status"] for f in d["testResults"] for t in f["assertionResults"]]
+            # A file that can't even be loaded has no tests to name. It shows in its own state and in the whole.
+            return said.count("passed"), said.count("failed") + sum(f["status"] == "failed" for f in d["testResults"]) + (d["success"] is not True)
         if runner == "go":
             ends, none = {}, set()
             for ev in map(json.loads, filter(lambda ln: ln.startswith(b"{"), data.splitlines())):
                 pkg, test = ev.get("Package"), ev.get("Test")
                 if ev.get("Action") in ("pass", "fail", "skip"):
                     ends[pkg, test or ""] = ev["Action"]
-                elif not test and ev.get("Output") == "testing: warning: no tests to run\n":     # the filter left only empty shells
+                elif str(ev.get("Output")).strip() == "testing: warning: no tests to run":     # the filter left only empty shells
                     none.add(pkg)
             shells = {(pkg, test[:i]) for pkg, test in ends for i, c in enumerate(test) if c == "/"}
             return (sum(v == "pass" and bool(k[1]) and k not in shells and k[0] not in none for k, v in ends.items()),
@@ -327,7 +338,7 @@ def counted(runner, out, cwd):
         for t in ET.fromstring(data).iter("testcase"):
             words = {x.tag for x in t}
             # Node lists a file in which no test was found as a test with the file's own name.
-            shell = runner == "node" and t.get("file") == os.path.join(os.path.realpath(cwd), t.get("name", ""))
+            shell = t.get("file") == os.path.join(os.path.realpath(cwd), t.get("name", ""))
             failed += bool(words & {"failure", "error"})
             passed += not words & {"failure", "error", "skipped"} and not shell
         return passed, failed
@@ -397,7 +408,9 @@ def run(name, check, tree, log, keep=()):
     if cwd is None:
         return done("failed", f"the folder {check['dir']} isn't there")
     out = f"{log}.result"
-    cmd = asking(check, out)
+    cmd, env = asking(check, out), environment()
+    if check["runner"] == "pytest":
+        env = _with_plugin(env, out)
     # The time limit starts when the check does, not when it joins the queue, so it goes inside.
     limit = shutil.which("timeout")
     if not limit:
@@ -411,7 +424,7 @@ def run(name, check, tree, log, keep=()):
     with open(log, "wb") as f, events as g:
         try:
             p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=g or f, stderr=f if g else subprocess.STDOUT,
-                                 env=environment(), start_new_session=True, pass_fds=keep)
+                                 env=env, start_new_session=True, pass_fds=keep)
         except OSError:
             return done("failed", "its program can't be started", 127)
         ended = ""
