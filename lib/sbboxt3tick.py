@@ -540,6 +540,11 @@ def cmd_t3_tick(a):
             sbroutermoves.tick(HOME, CFG)
     except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
         sbcrash.note("box", ex, "subscription router, in the T3 tick")
+    try:  # delegates that a usage limit stopped: no restart of work that was cancelled or handed over
+        import sbpause
+        sbpause.sweep(HOME, far=sbpause.Far(sb, CFG, ME.pw_name, HOME))
+    except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
+        sbcrash.note("box", ex, "delegates at a usage limit, in the T3 tick")
     try:
         plan = json.loads(sys.stdin.read() or "{}")
     except ValueError:

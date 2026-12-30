@@ -24,6 +24,10 @@ import os
 import re
 import sys
 
+if __name__ == "__main__":  # python -I leaves this folder out
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sbcheckfair as fair
+
 # argv[0] basenames that run scripts: the script decides what it is
 SCRIPT_RUNNERS = re.compile(r"^(node|nodejs|node\d+|bun|deno)$")
 NODE_OPTS_WITH_VALUE = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
@@ -290,14 +294,22 @@ def slots(cfg, ncpu):
 
 class Queue:
     """Running and waiting checks. Times are monotonic seconds; pids are ints. The daemon calls add() on exec,
-    gone() on exit, tick() every second; each returns the pids to stop / resume."""
+    gone() on exit, admit() every second. Only a new arrival can be stopped."""
 
-    def __init__(self, n_slots, hold_max_s=1800):
+    def __init__(self, n_slots, hold_max_s=1800, *, mode="report", headroom=False, difference=None):
         self.slots = n_slots
         self.hold_max = hold_max_s
         self.running = {}   # pid -> {"uid", "what", "since", "w": slots it takes}
         self.waiting = {}
         self.others = 0     # slots' worth of cores that Nix builds, VMs and job containers use now (measured)
+
+        self.mode = mode if mode in ("off", "on") else "report"
+        self.headroom = headroom and self.mode != "off"
+        self.boosted, self.aged = {}, {}
+        self.recent, self.durations = {}, {}
+        self.comparison = {"decisions": 0, "different": 0}
+        self.difference = difference
+        self._blocked = None
 
     def counted(self, now):
         """Running checks that still hold a slot (a check counts for hold_max at most: long builds, misread
@@ -315,19 +327,31 @@ class Queue:
     def tracked(self, pid):
         return pid in self.running or pid in self.waiting
 
-    def add(self, pid, uid, what, now, w=1):
-        """A new check. Returns "run" or "wait" (the caller stops it)."""
+    def add(self, pid, uid, what, now, w=1, *, interactive=False, frees=0, priority="normal"):
+        """Charge a launch on entry, before the command or any workers start."""
         if self.tracked(pid):
             return "run" if pid in self.running else "wait"
-        rec = {"uid": uid, "what": what, "since": now, "w": w}
-        if not self.slots or (self.fits(w, now) and not self.waiting):
+        rec = {"uid": uid, "what": what, "since": now, "w": w, "interactive": interactive, "ticket": (now, pid),
+               "frees": fair.frees_count(frees), "skips": 0,
+               "priority": {"low": 0, "normal": 1, "high": 2, "urgent": 3}.get(priority, 1)}
+        if interactive and self.headroom:
+            self.recent[uid] = now
+        if not self.slots or (not self.waiting and self.fits(w, now) and not self._hold_new(rec, now)):
             self.running[pid] = rec
             return "run"
         self.waiting[pid] = rec
         return "wait"
 
+    def _hold(self, rec, now):
+        if not self.headroom or not self.counted(now):
+            return False
+        expected = self.durations.get((rec["uid"], rec["w"]), 0)
+        return fair.hold_last(rec, now, self.slots - self.used(now), self.recent, expected)
+
     def gone(self, pid, now):
-        self.running.pop(pid, None)
+        rec = self.running.pop(pid, None)
+        if rec and (self.mode == "on" or self.headroom) and not rec["interactive"]:
+            self.durations[rec["uid"], rec["w"]] = now - rec["since"]
         self.waiting.pop(pid, None)
         return self.admit(now)
 
@@ -338,19 +362,71 @@ class Queue:
             rec["since"] = now
             self.running[pid] = rec
 
+    def _compare(self, before, after, reason):
+        self.comparison["decisions"] += 1
+        if before is after:
+            return
+        self.comparison["different"] += 1
+        self.comparison[reason] = self.comparison.get(reason, 0) + 1
+        if self.difference:
+            self.difference(reason, before, after)
+
+    def _hold_new(self, rec, now):
+        if not self._hold(rec, now):
+            return False
+        if self.mode == "report":
+            self._compare(rec, None, "headroom")
+        return self.mode == "on"
+
+    def _next(self, now):
+        running = [self.running[p] for p in self.counted(now)]
+        if self.mode != "on":
+            busy = {}
+            for r in running:
+                busy[r["uid"]] = busy.get(r["uid"], 0) + 1
+            old = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
+            if self.mode == "off":
+                return old, False, "order", old
+        head, boost, reason = fair.choose(self.waiting, running, now, self.boosted, self.aged)
+        if self._hold(self.waiting[head], now):
+            pid, reason = None, "headroom"
+        else:
+            pid, reason = fair.rank(self.waiting, head, reason)
+        if self.mode == "report":
+            before, after = self.waiting[old], self.waiting.get(pid)
+            if not self.fits(before["w"], now):
+                before = None
+            if after and not self.fits(after["w"], now):
+                after = None
+            # Count one comparison per actual grant, or once while a wide head blocks.
+            decision = (old, pid)
+            if before or (after and self._blocked != decision):
+                self._compare(before, after, reason)
+            self._blocked = None if before else decision
+            return old, boost and old == pid, reason if old == pid else "order", old
+        return pid, boost, reason, head
+
     def admit(self, now):
-        """Waiting checks that get a free slot now: the account with the fewest running checks first, then the
-        oldest. The next one in line is never passed by a narrower one behind it. Returns their pids (the caller
-        resumes them)."""
+        """Charge each grant before picking again, including grants awaiting SIGCONT."""
         out = []
         while self.waiting:
-            busy = {}
-            for p in self.counted(now):
-                busy[self.running[p]["uid"]] = busy.get(self.running[p]["uid"], 0) + 1
-            pid = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
-            if not self.fits(self.waiting[pid].get("w", 1), now):
+            if self.counted(now) and self.used(now) >= self.slots:
+                break
+            pid, boost, reason, head = self._next(now)
+            if pid is None or not self.fits(self.waiting[pid]["w"], now):
                 break
             rec = self.waiting.pop(pid)
+            if head != pid:
+                # The selected check consumed the earlier place. Keeping it would buy a second turn.
+                self.waiting[head]["ticket"] = rec["ticket"]
+            if boost:
+                self.boosted[rec["uid"]] = now
+            if reason == "age":
+                self.aged[rec["uid"]] = now
+            if reason == "plan":
+                for p, r in self.waiting.items():
+                    if fair.same_share(r, rec) and (r["since"], p) < (rec["since"], pid):
+                        r["skips"] += 1
             rec["waited"] = now - rec["since"]
             rec["since"] = now
             self.running[pid] = rec
@@ -361,12 +437,46 @@ class Queue:
         order = sorted(self.waiting, key=lambda p: (self.waiting[p]["since"], p))
         return order.index(pid) + 1 if pid in self.waiting else 0
 
+    def next_free(self, now):
+        """Conservative estimate for optional overflow. Unknown or overdue means no evidence to move."""
+        if self.mode != "on":
+            return 0
+        remaining = []
+        for pid in self.counted(now):
+            r = self.running[pid]
+            duration = 0 if r["interactive"] else self.durations.get((r["uid"], r["w"]), 0)
+            remaining.append(min(duration, self.hold_max) - (now - r["since"]))
+        return max(0, int(min(remaining, default=0)))
+
     def snapshot(self, now):
-        def rows(d):
-            return [{"pid": p, "uid": r["uid"], "what": r["what"], "for_s": int(now - r["since"])}
-                    for p, r in sorted(d.items(), key=lambda kv: kv[1]["since"])]
-        return {"slots": self.slots, "running": rows(self.running), "waiting": rows(self.waiting),
-                "holding": self.used(now), "others": self.others}
+        """Public totals, also on machines with no other accounts yet."""
+        return {"slots": self.slots, "running": len(self.running), "waiting": len(self.waiting),
+                "holding": self.used(now), "others": self.others, "mode": self.mode,
+                "comparison": dict(self.comparison), "headroom": self.headroom, "next_s": self.next_free(now)}
+
+    def wait_reason(self, pid, now, free=None):
+        rec = self.waiting[pid]
+        if free is None:
+            free = max(0, self.slots - self.used(now))
+        if rec["w"] > free:
+            if rec["w"] == 1:
+                return "Your check needs one slot. All slots on this machine are in use."
+            return f"Your check needs {rec['w']} slots. This machine has {free} free."
+        if self.mode == "on" and self._hold(rec, now):
+            return "The queue is keeping one slot free briefly after a terminal request."
+        return "The queue is taking turns across accounts and making room for wider checks."
+
+    def accounts(self, now):
+        """Private views for turn and the waiting messages. The daemon never reads these back."""
+        views = {}
+        free = max(0, self.slots - self.used(now))
+        for kind, jobs in (("running", self.running), ("waiting", self.waiting)):
+            for pid, rec in jobs.items():
+                row = {"pid": pid}
+                if kind == "waiting":
+                    row["why"] = self.wait_reason(pid, now, free)
+                views.setdefault(rec["uid"], {"running": [], "waiting": []})[kind].append(row)
+        return views
 
 
 # ---------- /proc readers (proc root as an argument, for tests) ----------
@@ -380,7 +490,7 @@ def read_argv(pid, proc="/proc"):
     return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a] or None
 
 
-def read_env(pid, keys=("TREEHOUSE_CHECKQ", "TREEHOUSE_CHECKQ_TEST"), proc="/proc"):
+def read_env(pid, keys=("TREEHOUSE_CHECKQ", "TREEHOUSE_CHECKQ_TEST", "TREEHOUSE_FREES", "TREEHOUSE_PRIORITY"), proc="/proc"):
     try:
         with open(f"{proc}/{pid}/environ", "rb") as f:
             raw = f.read(65536)
@@ -433,6 +543,23 @@ def in_container(pid, proc="/proc"):
     return "docker-" in cg or "libpod-" in cg
 
 
+def session(pid, uid, proc="/proc"):
+    """Start in boot ticks and foreground process group in a system login session. A service PTY alone is insufficient."""
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
+            fields = f.read().rsplit(b")", 1)[1].split()
+        born = int(fields[19])
+        if int(fields[4]) == 0 or int(fields[2]) != int(fields[5]):
+            return born, False
+    except (OSError, ValueError, IndexError):
+        return None, False
+    try:
+        with open(f"{proc}/{pid}/cgroup") as f:
+            return born, bool(re.search(rf"^0::/user\.slice/user-{uid}\.slice/session-\d+\.scope$", f.read(), re.M))
+    except OSError:
+        return born, False
+
+
 def cores_used(path):
     """CPU seconds a cgroup has used so far, or None when it's gone."""
     try:
@@ -477,13 +604,13 @@ class Meter:
         return out
 
 
-STATE = "/run/sharedbox/checkq.json"
+STATE = "/run/sharedbox/checkq.json"  # private recovery record, same location for upgrades and rollback
 
 
 def queue_full(snap, now_ts, max_age=60):
     """From the daemon's state file: every slot held, or someone already waiting. A stale or missing file (the
     queue isn't running) is never full."""
-    if not isinstance(snap, dict) or now_ts - (snap.get("ts") or 0) > max_age or not snap.get("slots"):
+    if not isinstance(snap, dict) or not 0 <= now_ts - (snap.get("ts") or 0) <= max_age or not snap.get("slots"):
         return False
     return bool(snap.get("waiting")) or (snap.get("holding") or 0) >= snap["slots"]
 
@@ -493,14 +620,81 @@ def checks_summary(snap, now_ts=None):
     running. No accounts or commands."""
     import time
     now_ts = time.time() if now_ts is None else now_ts
-    if not isinstance(snap, dict) or now_ts - (snap.get("ts") or 0) > 60 or not snap.get("slots"):
+    if not isinstance(snap, dict) or not 0 <= now_ts - (snap.get("ts") or 0) <= 60 or not snap.get("slots"):
         return None
+    waiting = snap.get("waiting") or 0
     return {"slots": int(snap["slots"]), "holding": int(snap.get("holding") or 0),
-            "waiting": len(snap.get("waiting") or [])}
+            "waiting": len(waiting) if isinstance(waiting, list) else int(waiting)}
 
 
-def read_state(path=STATE):
+def peer_room(data):
+    """fetch_box gets no checks field when the remote queue has stopped updating."""
+    checks = (data or {}).get("checks")
+    if not isinstance(checks, dict) or data.get("maintenance") or checks.get("waiting") != 0:
+        return 0
+    slots, held = checks.get("slots"), checks.get("holding")
+    if type(slots) is not int or type(held) is not int or not 0 <= held < slots:
+        return 0
+    return slots - held
+
+
+def overflow_peer(argv, rows, me, times, wait):
+    """The usual machine survey, restricted to peers that fit and beat even the local wait alone."""
+    import sbmulti
+    options = []
+    for row in rows:
+        if row["name"] == me:
+            options.append(row)
+            continue
+        data = row.get("data")
+        room = peer_room(data)
+        if not row["ok"] or not room or not 0 < times.get(row["name"], 0) < wait:
+            continue
+        w = weight(argv, classify(argv) or "check", data["ncpu"], data["checks"]["slots"])
+        if w <= room:
+            options.append(row)
+    name = sbmulti.pick(options, me)
+    return name if name != me else ""
+
+
+def overflow(argv, snap, now):
+    """Only the automatic fallback for pure checks. The explicit --anywhere path stays in box run."""
+    if not snap or snap.get("mode") != "on":
+        return "--anywhere" if queue_full(snap, now) or overloaded() else ""
+    if not checks_summary(snap, now) or kind(argv) != "pure" or os.environ.get("TREEHOUSE_ROUTE") == "local":
+        return ""
+    w = weight(argv, classify(argv) or "check", os.cpu_count(), snap["slots"])
+    if not queue_full(snap, now) and snap["holding"] + w <= snap["slots"]:
+        return ""
+    wait = snap.get("next_s", 0) - (now - snap["ts"])
+    if wait <= 0:
+        return ""
+    import time
+    import sbcommon as sb
+    import sbroute
+    home = os.path.expanduser("~")
+    job = sbroute.Job(argv, os.getcwd(), dict(os.environ), home)
+    if job.kind != "pure" or job.stay():
+        return ""
+    mem = sbroute.Memory(home)
+    rec = mem.command(job.key)
+    if not rec.get("machines"):
+        return ""
+    around = sbroute.surroundings(job.root, job.sub, job.kind)
+    times = {name: m["s"] for name, m in rec["machines"].items() if sbroute.usable(rec, name, around, now)}
+    if not times:
+        return ""
+    rows, me = sbroute.rooms(sb.load_config(), job, mem)
+    return overflow_peer(argv, rows, me, times, wait - (time.time() - now))
+
+
+def read_state(path=None):
     import json
+    if path is None:
+        public = read_state(STATE + ".summary")
+        if public is not None:
+            return public
+        path = STATE  # during upgrade from a queue with a single state file
     try:
         with open(path) as f:
             return json.load(f)
@@ -508,10 +702,54 @@ def read_state(path=STATE):
         return None
 
 
+def my_state():
+    snap = read_state() or {}
+    if not isinstance(snap.get("running"), int):
+        return snap  # older daemon
+    mine = read_state(f"{STATE}.users/{os.getuid()}") or {}
+    if mine.get("generation") != snap.get("generation"):
+        mine = {}
+    return {**snap, "running": mine.get("running", []), "waiting": mine.get("waiting", [])}
+
+
+def summary(snap, now):
+    counts = checks_summary(snap, now)
+    if not counts:
+        return "The check queue is off or has no recent report."
+    lines = [f"This machine is using {counts['holding']} of {counts['slots']} slots. "
+             f"The queue has {counts['waiting']} waiting."]
+    if snap.get("mode") == "report":
+        c = snap["comparison"]
+        lines.append(f"The new rules would change {c['different']} of {c['decisions']} decisions since the queue started.")
+        for key, label in (("weight", "Slot use"), ("foreground", "Terminal requests"), ("age", "Older checks"),
+                           ("plan", "Work waiting on a check"), ("headroom", "Keeping a slot free briefly")):
+            if c.get(key):
+                lines.append(f"{label} would change {c[key]} decisions.")
+    elif snap.get("mode") == "on":
+        lines.append("The queue takes turns by slots in use.")
+    else:
+        lines.append("The queue takes turns by number of checks running.")
+    return "\n".join(lines)
+
+
+FRESH_S = 1.5         # a check this young has done nothing yet that a pause could break
+
+
+def before_turn(pid, argv, proc="/proc"):
+    """A heavy job's own program (lib/sharedbox-heavy-run) that hasn't started the job yet: it only waits for its turn."""
+    if len(argv) < 3 or argv[1] != "-I" or os.path.basename(argv[2]) != "sharedbox-heavy-run":
+        return False
+    try:
+        with open(f"{proc}/{pid}/task/{pid}/children") as f:
+            return not f.read().strip()
+    except OSError:
+        return False
+
+
 TURN_STALE = 30       # the queue writes its state at least every 5 s; one this old has no queue behind it
 
 
-def wait_turn(pid, read=read_state, status=read_status, pause=None, clock=None):
+def wait_turn(pid, read=my_state, status=read_status, pause=None, clock=None):
     """Return once the queue has let `pid` (this process) run. The queue pauses a check a moment after it started, and on a
     busy machine later than that: what the check has started by then would run on. "run": it may. "none": no queue here.
     "unlisted": the queue wrote its state three times since and doesn't know this process: it was started after it."""
@@ -545,8 +783,29 @@ def main(argv):
     """`sbcheckq.py kind CMD...` prints pure|test|none; `sbcheckq.py full` exits 0 when this machine's queue is
     full or the machine is overloaded (for bin/sharedbox-heavy)."""
     import time
+    if argv in (["summary"], ["summary", "--json"]):
+        import json
+        snap, now = read_state(), time.time()
+        report = {}
+        if checks_summary(snap, now):
+            report = {**checks_summary(snap, now), "mode": snap.get("mode", "off"),
+                      "comparison": snap.get("comparison", {}),
+                      "mine": [r for r in my_state().get("waiting") or [] if r.get("why")]}
+        if "--json" in argv:
+            print(json.dumps(report))
+        else:
+            print(summary(snap, now))
+            for row in report.get("mine", []):
+                print(f"Your check {row['pid']} is waiting. {row['why']}")
+        return 0
     if argv[:1] == ["kind"]:
         print(script_kind(argv[1:]) or "none")
+        return 0
+    if argv[:1] == ["overflow"]:
+        try:
+            print(overflow(argv[1:], read_state(), time.time()))
+        except Exception:  # An unavailable comparison or survey must leave the command here.
+            return 1
         return 0
     if argv[:1] == ["full"]:
         return 0 if queue_full(read_state(), time.time()) or overloaded() else 1

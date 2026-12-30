@@ -32,7 +32,8 @@ from sbboxskills import (
 from sbboxaccounts import (
     claude_use_machines,
     ACCOUNT_FILES, ACCOUNT_KEYS, ACCOUNT_LABELS, ACCOUNT_MAX, GROUP_RE, account_group, account_groups,
-    account_push, account_put, account_share, accounts_info, claude_own, claude_push,
+    account_push, account_put, account_share, accounts_info, claude_own, claude_push, codex_changed, codex_observe,
+    codex_pass, codex_promise, codex_start,
     claude_token_info, gh_finish, login_account, mark_setup_done, portal_logged_in, portal_login_code,
     portal_login_start, portal_login_wait, portal_logout, set_account_group, set_claude_group,
     sign_in_state, t3_json)
@@ -529,6 +530,9 @@ def cmd_portal(a):
             ident = ident if isinstance(ident, dict) else {}
             out = t3_app_here({k: str(ident.get(k) or "")[:200] for k in ("email", "ts_id", "login")},
                               phone=phone_hours(ident["phone"]) if ident.get("phone") else 0)
+        elif a.action == "t3-tell":
+            import sbtell
+            out = sbtell.receive(sys.stdin, sb.boxes(CFG))
         elif a.action == "t3-chat":  # agent chat in Telegram (sbboxchat.py; JSON on stdin)
             try:
                 req = json.loads(sys.stdin.read(200000) or "{}")
@@ -539,8 +543,10 @@ def cmd_portal(a):
             out = t3_app_fleet()
         elif a.action == "login-start" and a.key in PORTAL_LOGINS:
             if a.key == "claude" and a.arg == "local":  # an older machine explicitly requested a private login
-                claude_own(True)
-            out = portal_login_start(a.key, console=a.arg == "console")
+                error = claude_own(True)
+            else:
+                error = ""
+            out = {"ok": False, "error": error} if error else portal_login_start(a.key, console=a.arg == "console")
         elif a.action == "login-fix" and a.key == "claude":
             out = claude_use_machines()
         elif a.action == "logout" and a.key in ACCOUNT_KEYS:
@@ -641,16 +647,34 @@ def cmd_portal(a):
                 req = {}
             out = account_put(req)
         elif a.action == "claude-group-set" and a.key and (a.key == "-" or GROUP_RE.fullmatch(a.key)):
-            set_claude_group("" if a.key == "-" else a.key)  # an older machine's request
-            out = {"ok": True}
+            error = set_claude_group("" if a.key == "-" else a.key)  # an older machine's request
+            out = {"ok": not error, "error": error}
         elif a.action == "account-group-set" and a.key in ACCOUNT_FILES and a.arg \
                 and (a.arg == "-" or GROUP_RE.fullmatch(a.arg)):
-            set_account_group(a.key, "" if a.arg == "-" else a.arg)  # another machine's account_share
-            out = {"ok": True}
+            error = set_account_group(a.key, "" if a.arg == "-" else a.arg)  # another machine's account_share
+            out = {"ok": not error, "error": error}
         elif a.action == "account-push" and a.key in ACCOUNT_FILES:  # this machine has the group's newest sign-in
-            notes = []
-            account_push(sorted(fed_peers()), notes, keys=(a.key,))
+            notes, peers = [], fed_peers()     # arg: only the machine that asks (an older treehouse sends to all)
+            account_push([a.arg] if a.arg in peers else sorted(peers), notes, keys=(a.key,))
             out = {"ok": True, "notes": notes}
+        elif a.action == "account-changed" and a.key == "codex":  # its file changed (the unit from codex_watch)
+            codex_changed()
+            out = {"ok": True}
+        elif a.action == "account-fresh" and a.key == "codex":  # codex's launcher, when this machine's copy is old
+            codex_start()
+            out = {"ok": True}
+        elif a.action == "account-noted" and a.key == "codex":  # codex's launcher, before a sign-out
+            codex_observe()
+            out = {"ok": True}
+        elif a.action == "account-renew" and a.key == "codex":  # the unit that renews (codex_watch writes it)
+            codex_pass()
+            out = {"ok": True}
+        elif a.action == "account-renew-ok" and a.key == "codex":  # another machine asks before it renews
+            try:
+                req = json.loads(sys.stdin.read(4096) or "{}")
+            except ValueError:
+                req = {}
+            out = codex_promise(req)
         elif a.action == "claude-push":
             notes = []
             claude_push(sorted(fed_peers()), notes)
@@ -671,6 +695,9 @@ def cmd_portal(a):
             except ValueError:
                 req = None
             out = portal_team(req) if isinstance(req, dict) else {"ok": False, "error": "bad request"}
+        elif a.action == "team-work":  # the dashboard's Team work card: a summary of the boards this account is on
+            import sbteamview
+            out = sbteamview.answer(CFG, ME.pw_name, ME.pw_uid, HOME, time.time())
         elif a.action == "history":  # the dashboard's History tab: only reads ~/me (JSON on stdin)
             import sbhistory
             try:
@@ -711,7 +738,8 @@ def cmd_login(a):
         groups = account_groups(a.key) if a.key and len(sb.boxes(CFG)) > 1 else {}
         if a.json:
             print(json.dumps({"ok": True, "logins": rows,
-                              "machines": {m: {"group": v["group"], "signed_in": v["signed_in"], "state": v.get("state")}
+                              "machines": {m: {"group": v["group"], "signed_in": v["signed_in"], "state": v.get("state"),
+                                               "waits_for": v.get("waits") or []}
                                            for m, v in groups.items()}}))
         else:
             for k, r in rows.items():
@@ -728,6 +756,12 @@ def cmd_login(a):
                     print(f"  {g or 'shared'}: " + ", ".join(
                         m + (" (saved, not verified)" if groups[m].get("state") == "saved" else
                              "" if groups[m]["signed_in"] else " (not signed in)") for m in ms))
+                off = sorted({w for v in groups.values() for w in v.get("waits") or []})
+                if off:
+                    print(f"{', '.join(off)} {'has' if len(off) == 1 else 'have'} been off since the update. Turn {'it' if len(off) == 1 else 'them'} on "
+                          "once, so the machines can check who shares with whom.\n"
+                          "  If they should all share, don't wait: " + ", then ".join(
+                              f"box login {a.key} --share-with all --on {m}" for m, v in sorted(groups.items()) if v.get("waits")))
                 print(f"Move one: box login {a.key} --share-with all|none|MACHINE [--on MACHINE]")
             print("Linked machines share AI subscriptions by default. For a private sign-in: box login KEY --share-with none --on MACHINE")
         return

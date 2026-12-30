@@ -52,11 +52,21 @@ import subprocess
 import sys
 import time
 
+import sbteamattempt
+import sbteammerge
+import sbteamplan
+import sbteamreview
+
+# What the board can do beyond tasks, claims and locks, one module each (the contract: docs/team-work.md). Each one has
+# TYPES (its events), fold(state, ev), check(state, ev), arguments(sub, commands) and run(a, ctx); none imports this one.
+PARTS = (sbteamplan, sbteamattempt, sbteammerge, sbteamreview)
+
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
 BOARD, NOTES, STATUS, REPO = "board.jsonl", "NOTES.md", "STATUS.md", "repo.git"
-TYPES = ("msg", "task", "claim", "progress", "done", "release", "blocked", "lock", "unlock", "decision", "brief")
+TYPES = ("msg", "task", "claim", "progress", "done", "release", "blocked", "lock", "unlock", "decision", "brief",
+         *(t for part in PARTS for t in part.TYPES))
 MAX_TEXT = 4000
 CREW_DIR = os.path.join(os.environ.get("SHAREDBOX_SHARE", "/usr/share/sharedbox"), "team", "crew")
 ROLES = ("foreman", "comms", "platform-engineer")
@@ -132,17 +142,43 @@ def resolve(name=None, cfg=None):
 
 # ---------- the board ----------
 
+MAX_EVENT_ID = 2**53
+# Allow holes from damaged lines, but a stray huge id must not exhaust the board.
+MAX_EVENT_GAP = 65536
+
+
+def _event_id(ev):
+    n = ev.get("id") if isinstance(ev, dict) else None
+    return n if type(n) is int and 1 <= n <= MAX_EVENT_ID else 0
+
+
 def _parse(line):
     try:
         ev = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
-    return ev if isinstance(ev, dict) and isinstance(ev.get("id"), int) else None
+    return ev if _event_id(ev) else None
+
+
+def _entries(data, since=0):
+    """On disk the log only advances. Ignore duplicates and lines behind its high water mark."""
+    for line in data.splitlines():
+        ev = _parse(line)
+        if _usable(ev) and since < ev["id"] <= since + MAX_EVENT_GAP:
+            since = ev["id"]
+            yield ev
+
+
+def _usable(ev):
+    """Can everybody who reads the board work with this line? Members can write anything into the file."""
+    return (_event_id(ev) > 0
+            and all(isinstance(ev.get(f, ""), str) for f in ("by", "as"))
+            and all(ev.get(f) is None or isinstance(ev[f], str) for f in ("text", "to"))
+            and type(ev.get("ts", 0)) in (int, float) and 0 <= ev.get("ts", 0) < 2**53)
 
 
 def read_events(tdir, since=0, offset=0):
     """(events with id > since, new byte offset). Pass the returned offset back to read only what's new."""
-    out = []
     try:
         with open(os.path.join(tdir, BOARD), "rb") as f:
             f.seek(offset)
@@ -150,27 +186,42 @@ def read_events(tdir, since=0, offset=0):
     except FileNotFoundError:
         return [], offset
     end = data.rfind(b"\n") + 1  # a line still being written (never, under flock; but be safe) waits
-    for line in data[:end].splitlines():
-        ev = _parse(line)
-        if ev and ev["id"] > since:
-            out.append(ev)
+    out = [ev for ev in _entries(data[:end], since if offset else 0) if ev["id"] > since]
+    sbteammerge.confirm(tdir, out)
     return out, offset + end
 
 
 def fold(events):
-    """Current state: tasks, locks, last activity per identity, decisions."""
+    """Current state: tasks, locks, last activity per identity, decisions. The ids are the order, whatever order the events
+    come in: this is the one place that sorts them."""
     tasks, locks, seen, decisions, briefs = {}, {}, {}, [], []
-    for ev in events:
+    now = 0
+    state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs,
+             "freeze": None}
+    last = 0
+    for ev in sorted(filter(_usable, events), key=lambda e: e["id"]):
+        if not last < ev["id"] <= last + MAX_EVENT_GAP:
+            continue   # an id counts once, the first line that has it
+        last, now = ev["id"], ev.get("ts", 0)  # The latest board write wins, including after a clock correction.
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
         seen[who] = ev.get("ts", 0)
         if t == "task":
-            tasks[ev["id"]] = {"id": ev["id"], "title": ev.get("text", ""), "for": ev.get("to"), "by": who,
+            tasks[ev["id"]] = {"id": ev["id"], "title": ev.get("text") or "", "for": ev.get("to"), "by": who,
                                "state": "open", "owner": None, "ts": ev.get("ts"), "result": None,
                                "last": ev.get("ts")}
-        elif t in ("claim", "progress", "done", "release", "blocked") and ev.get("task") in tasks:
+        elif (t in ("claim", "progress", "done", "release", "blocked")
+              and type(ev.get("task")) is int and ev["task"] in tasks):
             k = tasks[ev["task"]]
+            # A managed completion must pass the queue and review gates on replay too.
+            guards = (sbteamattempt,) if k.get("attempts") else ()
+            if t == "done":
+                guards = PARTS if "resolution" in ev else (*guards, sbteammerge)
+            if _ended(k) and t != "progress" or any(part.check(state, ev) for part in guards):
+                state.setdefault("conflicts", []).append(ev)
+                continue
             k["last"] = ev.get("ts")
             if t == "claim":
+                sbteamplan.starting(state, ev)
                 k.update(state="claimed", owner=who)
             elif t == "progress":
                 k["note"] = ev.get("text")
@@ -180,15 +231,31 @@ def fold(events):
                 k.update(state="open", owner=None)
             elif t == "blocked":
                 k.update(state="blocked", note=ev.get("text"))
-        elif t == "lock":
+        elif t == "lock" and isinstance(ev.get("path"), str):
             locks[ev.get("path")] = {"by": who, "why": ev.get("text"), "ts": ev.get("ts"), "id": ev["id"]}
-        elif t == "unlock":
+        elif t == "unlock" and isinstance(ev.get("path"), str):
             locks.pop(ev.get("path"), None)
         elif t == "decision":
             decisions.append(ev)
         elif t == "brief":
             briefs.append(ev)
-    return {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs}
+        for part in PARTS:
+            part.fold(state, ev)
+    sbteamattempt.expire(state, now)
+    return state
+
+
+def _ended(k):
+    """Finished with its result found on the target, or cancelled for good. A line that comes late changes nothing about that."""
+    return k["state"] == "done" and bool(k.get("accepted") or k.get("resolution"))
+
+
+def _happened(state, ev, ids):
+    """Did a line do to one of these tasks what it says? Anybody can write one that the board doesn't count."""
+    if sbteammerge.landed(ev):
+        return any((k := state["tasks"].get(i)) and k["state"] == "done" and k.get("accepted") == ev["commit"]
+                   for i in sbteammerge.finished(ev) if i in ids)
+    return ev.get("type") not in ("done", "blocked", "release", "claim") or all(e["id"] != ev["id"] for e in state.get("conflicts", ()))
 
 
 def _check(state, ev):
@@ -198,6 +265,8 @@ def _check(state, ev):
         k = state["tasks"].get(ev.get("task"))
         if not k:
             return f"no task #{ev.get('task')}"
+        if _ended(k) and t != "progress":
+            return f"task #{k['id']} is already done"
         if t == "claim":
             if k["state"] == "done":
                 return f"task #{k['id']} is already done"
@@ -212,10 +281,10 @@ def _check(state, ev):
         cur = state["locks"].get(ev.get("path"))
         if cur and cur["by"] != who and not ev.get("steal"):
             return f"{ev.get('path')} is being edited by {cur['by']} ({cur.get('why') or 'no reason given'})"
-    return None
+    return next((err for part in PARTS if (err := part.check(state, ev))), None)
 
 
-def append(tdir, ev, check=True):
+def append(tdir, ev, check=True, *, project=None):
     """Append one event under an exclusive flock; returns the stored event (with id/ts) or raises ValueError."""
     if ev.get("type") not in TYPES:
         raise ValueError(f"unknown event type {ev.get('type')!r}")
@@ -230,20 +299,37 @@ def append(tdir, ev, check=True):
         fcntl.flock(fd, fcntl.LOCK_EX)
         with open(path, "rb") as f:
             data = f.read()
-        events = [e for e in map(_parse, data.splitlines()) if e]
+        events = list(_entries(data))
         if check:
-            err = _check(fold(events), ev)
+            state = fold(events)
+            now = round(time.time(), 3)
+            sbteamattempt.expire(state, now)
+            replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), now, project)
+            if replay is not None:
+                original = next(e for e in events if e["id"] == replay)
+                if ev["type"] == "attempt" and ev.get("op") in ("start", "takeover"):
+                    return dict(original, replayed=True)
+                return original
+            err = _check(state, ev)
             if err:
                 raise ValueError(err)
         if ev.pop("steal", None) and ev.get("type") == "claim":
             prev = (fold(events)["tasks"].get(ev.get("task")) or {}).get("owner")
             if prev and prev != ident(ev.get("by"), ev.get("as", "")):
                 ev["stolen_from"] = prev   # stored, so the one it was taken from hears about it
-        stored = {"id": (events[-1]["id"] if events else 0) + 1, "ts": round(time.time(), 3), **ev}
+        next_id = (events[-1]["id"] if events else 0) + 1
+        if next_id > MAX_EVENT_ID:
+            raise ValueError("The board has reached its last event number. No changes were made.")
+        stored = {"ts": round(time.time(), 3), **ev, "id": next_id}
         line = json.dumps(stored, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
         if data and not data.endswith(b"\n"):
             line = b"\n" + line  # a torn line from a killed writer never glues onto ours
         os.write(fd, line)
+        if check and ev.get("type") == "handoff" and ev.get("op") == "receive":
+            # Return the exact reply acknowledged under this lock, including its author.
+            return next(e for e in events if e["id"] == ev["reply"])
+        if ev.get("type") == "attempt" and ev.get("late"):
+            raise ValueError(sbteamattempt.late_error(ev))
         return stored
     finally:
         os.close(fd)  # releases the lock
@@ -261,10 +347,15 @@ def relevant(ev, user, label="", mode="me", my_tasks=()):
     t = ev.get("type")
     if mode == "any":
         return True
+    if sbteammerge.landed(ev):
+        done = sbteammerge.finished(ev)
+        return bool(set(done) & set(my_tasks)) if mode == "me" else mode[5:] in map(str, done)
     if mode.startswith("task:"):
         return t in ("done", "blocked", "release") and str(ev.get("task")) == mode[5:]
     to = ev.get("to")
     mine = to in (user, ident(user, label)) if to else False
+    if t == "review":
+        return mine
     if t in ("msg", "task"):
         return mine or (not to and t == "task") or (to in ("all", "everyone") and t == "msg")
     if t in ("done", "blocked", "release"):
@@ -335,21 +426,32 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
     w = Watch(tdir)  # before reading, so nothing slips in between
     try:
         events, off = read_events(tdir)
+        cursor = events[-1]["id"] if events else 0
         if since is None:
-            since = events[-1]["id"] if events else 0
+            since = cursor
         mine = tasks_by(events, user, label)
         deadline = time.monotonic() + timeout
         pending = [e for e in events if e["id"] > since]
+        late = []        # landings the remote hasn't confirmed: looked up again, a repository can be busy for a moment
         while True:
             hits = [e for e in pending if relevant(e, user, label, mode, mine)]
+            if hits and mode != "any":
+                state = fold(events)
+                hits = [e for e in hits if _happened(state, e, {int(mode[5:])} if mode.startswith("task:") else mine)]
             if hits:
                 return hits
             mine |= tasks_by(pending, user, label)
             left = deadline - time.monotonic()
             if left <= 0:
                 return []
-            w.wait(left)
-            pending, off = read_events(tdir, since, off)
+            late = [e for e in late + pending if sbteammerge.landed(e) and not sbteammerge.confirmed(e)][-20:]
+            w.wait(min(left, 15) if late else left)
+            new, off = read_events(tdir, cursor, off)
+            events += new
+            sbteammerge.confirm(tdir, late)
+            if new:
+                cursor = new[-1]["id"]
+            pending = [e for e in late if sbteammerge.confirmed(e)] + [e for e in new if e["id"] > since]
     finally:
         w.close()
 
@@ -357,16 +459,19 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
 # ---------- reading for humans/agents ----------
 
 def ago(ts, now=None):
-    s = int((now or time.time()) - (ts or 0))
+    if type(ts) not in (float, int) or not 0 <= ts < 2**53:
+        return "unknown"
+    s = int((now or time.time()) - ts)
     return f"{s}s" if s < 90 else f"{s // 60}m" if s < 5400 else f"{s // 3600}h"
 
 
 def fmt_event(ev, now=None):
     who = ident(ev.get("by", "?"), ev.get("as", ""))
-    t, txt = ev.get("type"), (ev.get("text") or "").replace("\n", " ")
+    t, txt = ev.get("type"), ev.get("text")
+    txt = txt.replace("\n", " ") if isinstance(txt, str) else ""
     to = f" -> {ev['to']}" if ev.get("to") else ""
     ref = f" #{ev['task']}" if ev.get("task") else f" {ev['path']}" if ev.get("path") else ""
-    return f"[{ev['id']}] {ago(ev.get('ts'), now)} {who}{to} {t}{ref}: {txt}"[:400]
+    return f"[{ev['id']}] {ago(ev.get('ts'), now)} {who}{to} {t}{ref}{sbteammerge.note(ev)}: {txt}"[:400]
 
 
 def summary(name, cfg=None, recent=15):
@@ -374,6 +479,7 @@ def summary(name, cfg=None, recent=15):
     d = os.path.join(teams_dir(cfg), name)
     events, _ = read_events(d)
     st = fold(events)
+    sbteamattempt.expire(st, time.time())
     meta = {}
     try:
         with open(meta_path(name)) as f:
@@ -401,22 +507,36 @@ def board_text(name, tdir, since=0, recent=12):
     events, _ = read_events(tdir)
     st, now = fold(events), time.time()
     out = [f"team {name} — {len(events)} events (box team wait --for me to block for the next one)"]
+    preview = sbteamplan.plan(st, now)
+    rows, fr = {r["id"]: r for r in preview["rows"]}, st["freeze"]
     act = [k for k in st["tasks"].values() if k["state"] in ("claimed", "blocked")]
     opn = [k for k in st["tasks"].values() if k["state"] == "open"]
+    if fr:
+        out.append(f"{'NEW WORK IS PAUSED' if fr['mode'] == 'freeze' else 'DEADLINE, BROAD NEW WORK WAITS'} by {fr['by']}: "
+                   f"{fr['why'] or 'no reason given'}")
+    # With everything paused the line above says it once. Suggestions switched off: needs hold nothing back.
+    wait = [k for k in opn if rows[k["id"]]["state"] in ("blocked", "clarify", "draft")
+            and preview["suggestions"] and not (fr and fr["mode"] == "freeze")]
+    waiting = {k["id"] for k in wait}
+    opn = [k for k in opn if k["id"] not in waiting]
     if act:
         out.append("IN PROGRESS:")
         out += [f"  #{k['id']} {k['title'][:90]} — {k['owner']}"
                 + (f" BLOCKED: {k.get('note')}" if k["state"] == "blocked" else "")
-                + f" (last update {ago(k['last'], now)} ago)" for k in act]
+                + f" (last update {ago(k['last'], now)} ago)"
+                + (f"\n      {rows[k['id']]['why']}" if rows[k["id"]]["state"] == "clarify" else "") for k in act]
     if opn:
-        out.append("OPEN (claim before working):")
+        out.append("OPEN (paused, don't claim yet):" if fr and fr["mode"] == "freeze" else "OPEN (claim before working):")
         out += [f"  #{k['id']} {k['title'][:90]}" + (f" (for {k['for']})" if k["for"] else "") for k in opn]
+    if wait:
+        out.append("NOT READY YET (box team plan says more):")
+        out += [f"  #{k['id']} {k['title'][:90]} — {rows[k['id']]['why']}" for k in wait]
     if st["locks"]:
         out.append("BEING EDITED (don't touch):")
         out += [f"  {p} — {v['by']}: {v.get('why') or ''}" for p, v in st["locks"].items()]
     if st["decisions"]:
         out.append("DECISIONS:")
-        out += [f"  [{e['id']}] {e.get('text', '')[:160]}" for e in st["decisions"][-5:]]
+        out += [f"  [{e['id']}] {(e.get('text') or '')[:160]}" for e in st["decisions"][-5:]]
     tail = [e for e in events if e["id"] > since][-recent:] if since else events[-recent:]
     if tail:
         out.append("RECENT:" if not since else f"SINCE #{since}:")
@@ -1052,8 +1172,10 @@ def run_relay(name, tdir, send=None, once=False):
         allev, _ = read_events(tdir)
         events = [e for e in allev if e["id"] > since]
         mine = tasks_by(allev, user, "") | {i for lab in routes for i in tasks_by(allev, user, lab)}
-        by_thread = {}
+        by_thread, state = {}, fold(allev)
         for e in events:
+            if not _happened(state, e, mine):
+                continue
             if e.get("type") == "brief":
                 for thread in briefs:
                     by_thread.setdefault(thread, []).append(e)
@@ -1105,7 +1227,7 @@ def crew_triggers(role, events, since_id, now=None):
         why += [f"{w} posted the same message {n} times (looping?)" for (w, _), n in last.items() if n >= 3]
         why += [f"task #{e['task']} is blocked: {e.get('text', '')}" for e in new if e.get("type") == "blocked"]
     elif role == "comms":
-        n = [e for e in new if e.get("type") in ("done", "decision", "blocked")]
+        n = [e for e in new if e.get("type") in ("done", "decision", "blocked") or sbteammerge.finished(e)]
         if n:
             why.append(f"{len(n)} finished tasks/decisions/blockers since the last brief")
     elif role == "platform-engineer":
@@ -1202,6 +1324,44 @@ def split_names(s):
     return [m for m in re.split(r"[\s,]+", s) if m]
 
 
+class Context:
+    """What a part's run() gets: the team, who asks, and the board. Parts use this and never import sbteam."""
+
+    def __init__(self, name, tdir, user, label, cfg, out):
+        self.name, self.tdir, self.user, self.label, self.cfg, self.out = name, tdir, user, label, cfg, out
+        self.who = ident(user, label)
+        self.repo = os.path.join(tdir, REPO)
+
+    def events(self):
+        return read_events(self.tdir)[0]
+
+    def state(self, through=None):
+        events = self.events()
+        return fold(events if through is None else (e for e in events if e["id"] <= through))
+
+    def append(self, ev, *, repo=None):
+        """One event as this caller, under the board's lock. ValueError when a check refuses it."""
+        event = {"by": self.user, "as": self.label, **ev}
+        if repo is None:
+            return append(self.tdir, event)
+        # Fetch before locking the board. Only the branch and verified revisions go on it.
+        if not repo:
+            raise ValueError("Name the project checkout or remote.")
+        try:
+            mirror = sbteammerge.Mirror(self, *sbteammerge.where_is(repo, self))
+            event["target"] = ev.get("target") or mirror.default_target()
+            project = (mirror.git_dir, mirror.fetch(event["target"]))
+        except (sbteammerge.Stop, sbteammerge.GitError) as ex:
+            raise ValueError(str(ex)) from None
+        return append(self.tdir, event, project=project)
+
+    def private(self, *parts):
+        """A path in this account's own folder for the team: thread ids, paths, anything teammates have no use for."""
+        d = os.path.join(_state_dir(), self.name)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return os.path.join(d, *parts)
+
+
 def main(argv, cfg, request=None):
     p = argparse.ArgumentParser(prog="box team", description="Team mode: a shared board for a team's agents (handy at a hackathon or on any group project).")
     p.add_argument("--team", "-t", help="team name (default: $BOX_TEAM, the folder you're in, or your only team)")
@@ -1215,8 +1375,8 @@ def main(argv, cfg, request=None):
     s.add_parser("rm")
     s.add_parser("ls")
     x = s.add_parser("post"); x.add_argument("text"); x.add_argument("--to")
-    x = s.add_parser("task"); x.add_argument("text"); x.add_argument("--for", dest="to")
-    x = s.add_parser("claim"); x.add_argument("id", type=int); x.add_argument("--steal", action="store_true")
+    x = task = s.add_parser("task"); x.add_argument("text"); x.add_argument("--for", dest="to")
+    x = claim = s.add_parser("claim"); x.add_argument("id", type=int); x.add_argument("--steal", action="store_true")
     for c in ("progress", "done", "blocked"):
         x = s.add_parser(c); x.add_argument("id", type=int); x.add_argument("text", nargs="?", default="")
     x = s.add_parser("release"); x.add_argument("id", type=int)
@@ -1241,6 +1401,8 @@ def main(argv, cfg, request=None):
     x = s.add_parser("_relay"); x.add_argument("name")
     x = s.add_parser("_crew"); x.add_argument("name"); x.add_argument("role", choices=ROLES)
     x.add_argument("--agent", default="claude"); x.add_argument("--model")
+    for part in PARTS:
+        part.arguments(s, {"task": task, "claim": claim})
     a = p.parse_args(argv)
     user, label = me(), a.label if a.label is not None else default_label()
     if a.label and not LABEL_RE.match(a.label):
@@ -1287,9 +1449,17 @@ def main(argv, cfg, request=None):
                     "members": split_names(getattr(a, "members", ""))})
         out(res, res["message"])
         return 0
+    ctx = Context(name, tdir, user, label, cfg, out)
+    ctx.events()       # what landed counts once this account has seen it on the remote: before anything is decided
+    for part in PARTS:
+        code = part.run(a, ctx)
+        if code is not None:
+            return code
     event_type = {"post": "msg", "decide": "decision"}.get(a.cmd, a.cmd)  # the others are named after their event
     if event_type in TYPES:
         ev = {"type": event_type, "by": user, "as": label}
+        for part in PARTS:
+            ev.update(part.fields(a, ctx))
         for k in ("text", "to", "path"):
             if getattr(a, k, None):
                 ev[k] = getattr(a, k)
@@ -1326,11 +1496,13 @@ def main(argv, cfg, request=None):
         mode = f"task:{a.task}" if a.task else a.mode
         if a.task:
             evs, _ = read_events(tdir)
-            k = fold(evs)["tasks"].get(a.task)
+            state = fold(evs)
+            k = state["tasks"].get(a.task)
             if not k:
                 sys.exit(f"no task #{a.task}")
             if k["state"] in ("done", "blocked"):  # already happened: no need to block
-                hit = [e for e in evs if e.get("task") == a.task and e["type"] in ("done", "blocked")][-1:]
+                hit = [e for e in evs if (e.get("task") == a.task and e["type"] in ("done", "blocked") or sbteammerge.landed(e))
+                       and _happened(state, e, {a.task})][-1:]
                 out({"ok": True, "events": hit}, "\n".join(fmt_event(e) for e in hit))
                 return 0
         t0 = time.monotonic()

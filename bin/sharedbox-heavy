@@ -9,14 +9,22 @@
 # need this machine's databases or servers).
 # Defaults: -m a quarter of the RAM (at least 4G), -w 50. Output, exit code and Ctrl-C behave as if CMD ran directly;
 # a job that was stopped for its memory says so in one more line, with the -m that gives it more.
+LIB=${SHAREDBOX_LIB:-/usr/lib/sharedbox}
 mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo); g=$(( mem_kb / 4194304 )); [ "$g" -lt 4 ] && g=4
 MEM=${HEAVY_MEM:-${g}G}; W=${HEAVY_WEIGHT:-50}; ANY=
 while [ $# -gt 0 ]; do case "$1" in
+  --queue) shift; exec python3 -I "$LIB/sbcheckq.py" summary "$@" ;;
+  --frees|--priority)
+    [ "$#" -ge 2 ] || { echo "Supply a value for $1." >&2; exit 2; }
+    if [ "$1" = --frees ]; then export TREEHOUSE_FREES="$2"; else export TREEHOUSE_PRIORITY="$2"; fi
+    shift 2 ;;
   -m) MEM=$2; shift 2 ;; -w) W=$2; shift 2 ;; -a|--anywhere) ANY=1; shift ;; --) shift; break ;;
-  -h|--help) sed -n 2,10p "$0"; exit 0 ;; *) break ;;
+  -h|--help) sed -n 2,10p "$0"
+    echo "Use --queue for the machine’s totals and your waiting checks."
+    echo "Within your turn, use --frees N for checks that unblock N tasks and --priority low|normal|high|urgent."
+    exit 0 ;; *) break ;;
 esac; done
 [ $# -eq 0 ] && { sed -n 5,10p "$0" >&2; exit 2; }
-LIB=${SHAREDBOX_LIB:-/usr/lib/sharedbox}
 # a check that is known to give the same result sooner on another machine goes there before it takes a slot here
 if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}${TREEHOUSE_ROUTED:-}${TREEHOUSE_HEAVY_ASKED:-}$ANY" ] && [ "${TREEHOUSE_ROUTE:-}" != local ] \
    && [ ! -t 1 ] && [ -x "$LIB/sharedbox-route" ]; then
@@ -26,8 +34,14 @@ unset TREEHOUSE_HEAVY_ASKED
 # another machine, when this one's queue is full and the command may move (never from the far side of a box run)
 if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}" ] && [ -f "$LIB/sbcheckq.py" ] && command -v box >/dev/null; then
   k=$(python3 -I "$LIB/sbcheckq.py" kind "$@" 2>/dev/null)
-  if { { [ "$k" = pure ] && [ -z "${TREEHOUSE_ROUTED:-}" ]; } || [ "$k$ANY" = test1 ]; } && { [ -n "$ANY" ] || python3 -I "$LIB/sbcheckq.py" full; }; then
-    TREEHOUSE_HEAVY_HERE=1 TREEHOUSE_CHECKQ=off exec box run --anywhere -- "$@"
+  if { [ "$k" = pure ] && [ -z "${TREEHOUSE_ROUTED:-}" ]; } || [ "$k$ANY" = test1 ]; then
+    dest=--anywhere
+    [ -n "$ANY" ] || dest=$(python3 -I "$LIB/sbcheckq.py" overflow "$@" 2>/dev/null)
+    case "$dest" in
+      "") ;;
+      --anywhere) TREEHOUSE_HEAVY_HERE=1 TREEHOUSE_CHECKQ=off exec box run --anywhere -- "$@" ;;
+      *) TREEHOUSE_HEAVY_HERE=1 TREEHOUSE_CHECKQ=off exec box run --on "$dest" -- "$@" ;;
+    esac
   fi
 fi
 # the check queue counts this process (every exec below keeps its number), not what it starts and what detaches from it

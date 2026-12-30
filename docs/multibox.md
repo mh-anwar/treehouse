@@ -251,10 +251,51 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
   (`fed/known_hosts`, `fed/owner-accounts.json`); while a machine hasn't confirmed who it is, nothing is sent.
 - What is copied, and why it holds up: for Claude, the one-year token from `claude setup-token`, which doesn't
   rotate (not `~/.claude/.credentials.json`, whose rotating refresh token would break the other copies at the
-  first refresh). For Codex, `~/.codex/auth.json`: its refresh token does rotate, so the machine that refreshes
-  first gets the new one and the tick spreads it to the rest of the group (Codex re-reads the file when it
-  changes, for the same account only). For Antigravity, its token file. Each copy is the person's own file, in
-  their own home, moved over their own SSH.
+  first refresh). For Codex, `~/.codex/auth.json`: its refresh token does rotate, see the next point. For
+  Antigravity, its token file. Each copy is the person's own file, in their own home, moved over their own SSH.
+- One ChatGPT sign-in on several machines. What Codex does (read in its source and tried against a made-up server, version
+  0.180.0): it renews in the last 5 minutes before its access token ends, or when ChatGPT answers 401. Just before, it
+  reads `auth.json` again and uses a newer one of the same account instead. The refresh token works once; a second machine
+  that sends it is told "already used", saves nothing, and takes a newer file at its next request without a restart. All
+  copies end at the same moment, so without help busy machines renew in the same few minutes. What treehouse does, and
+  whenever one of these isn't certain it does nothing and Codex renews by itself:
+  - Who gets it: only machines of the same group. Up to 3.1 a machine's own group was named after it, and only a machine that
+    joined it knows. So when birchbox and ashbox both say that they share with everyone, a third one's answer can still
+    change that: it may be in a private group with one of them. One answer is enough for good, also from a machine that is
+    off now. While one never answered, two machines go on exchanging a sign-in they already share (one has a copy of what
+    the other has or had, or both come from the same sign-in); only a machine without one, or signed in there by itself, waits.
+    `box login codex --machines` says for whom, and `box login codex --share-with all --on MACHINE` settles it by choice.
+  - A machine with another account keeps it: sign out there to make way for the group's. `--share-with` says so in its answer.
+  - A sign-in that a machine brings along into a group gives way to the group's own. When nobody else there has one, it is the
+    group's from then on; when several brought theirs, the first name's is.
+  - Newer means issued later by ChatGPT, as the token itself says; never by a machine's clock or a file's date. Equal or
+    unknown: nothing is replaced. An older treehouse can't say, so it only gets one when it has none, or has one this
+    machine had before.
+  - Before: a day ahead (or a quarter of its life, when that is shorter) the first machine by name has Codex renew it. Only
+    when every linked machine answered, all in the group have this version, and each with this account said that it doesn't
+    renew meanwhile. One machine that is off or older switches this off for as long as it is.
+  - The renewal is a systemd unit of the account. Nobody's time limit ends it, and Codex is never killed: it may be saving.
+  - At once: another unit notices that `auth.json` changed and copies it to the group. The tick still does that too.
+  - A group change, a sign-out and a renewal wait for each other, up to the last delivery. Leaving the group first makes
+    sure that another machine has this very copy or a later one, then compares the file again with Codex's own lock held and
+    removes it before letting go; if none can be reached, it says so and changes nothing. A machine that has none yet
+    gets it too, unless it signed out on purpose. A sign-in that never was
+    on another machine of the group holds nobody up.
+  - With an old copy (a machine that slept): `codex` starts through treehouse's launcher, which compares the time with
+    `~/.sharedbox/codex-due`. With less than 10 minutes left the group's newer one gets 2 seconds to arrive (3 at most in
+    all). It is never renewed then: Codex does that itself as it starts.
+  - Refused: before a sign-in is called signed out, the machine asks its group for a newer one and checks again.
+  - Copies are put in place under Codex's own lock (`auth.json.lock`).
+  - Signed out with `codex logout`: the launcher notes which sign-in it was, and only one issued later is taken there again. Codex
+    also ends the sign-in at ChatGPT then, for every machine (`codex login` does the same to the one before). To sign out
+    one machine only: `box login codex --logout`.
+  - What stays possible: two machines whose copies run out while they can't reach each other, or that start Codex in the same
+    moment then, both renew, and one is refused until the other's arrives. A machine that leaves a group keeps its copy until it signs out; whichever
+    of the two renews first ends the other's. After `codex logout` on one machine the
+    others' copies are dead, which shows only when one is used; until then a machine that joins still takes it. A Codex
+    that crashes between renewing and saving loses the sign-in. Codex doesn't show that it is renewing: signing out in
+    those
+    seconds loses the renewed one for the group.
 - A machine that isn't signed in yet: `box boxes setup` lists what's missing, and `box login claude --on
   oakbox` runs the same device login the dashboard uses over the user's SSH and prints the link (for Claude it
   takes the code back with `--code`). The human clicks a link; the agent does the rest.
@@ -375,7 +416,7 @@ says why it couldn't. A copy cloned from the folder on this machine counts as th
 fetches its commit from here, because "origin" means something else there. A provider that isn't signed in there rules the machine out.
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
-hook has 12 seconds (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
+hook has 5.5 seconds, and ends within 7 whatever hangs (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
 runs the call unchanged; what it was waiting for is then read in the background for the next start. T3's links, which take
 seconds to read, are used for up to a day and read again in the background. If a moved start fails, the same call again
 runs here, and that machine gets no new ones for 10 minutes. Claude Code's transcript says whether the first call failed, so
@@ -385,6 +426,87 @@ doesn't, is only balanced where nobody is asked: approvals off, or a T3 thread w
 **Seeing and stopping it.** `box balance` shows each machine's room and the latest starts with the reason and how long
 the decision took (`~/.sharedbox/placements.jsonl`), and the last 7 days in numbers: starts, moved, kept here although another
 machine had more room, and the commonest reasons for that. `box balance off|on` is per account, `BALANCE=0` per machine.
+
+**What a task needs** (lib/sbcapable.py). T3's tools have no field for it, so an agent writes it into the task (or the message
+of a launch). A task without the block is placed as described above.
+
+    ```treehouse-needs
+    project: github.com/ada/shop
+    commit: 0123456789abcdef0123456789abcdef01234567
+    tools: node >=22 <25, ffmpeg
+    isolation: worktree
+    provider: codex
+    model: some-model
+    ```
+
+Every line is optional. The project is the repository's address and the commit is complete, because a folder name or a branch
+proves nothing. The call still decides what starts: where it contradicts the block (another project, model or provider, no
+checkout of its own) it is refused once with what to correct.
+
+*Filtered first, scored after.* Each machine answers `box _route-check` over SSH, and says only what was asked: whether its T3 has this
+one project, whether it has the commit, the named programs and their versions, and for the sign-ins that could do the work numbers, yes and
+no. No paths, labels or names of anything else. What comes back is rebuilt from the parts that have the right form (`clean_answer`), and the
+rest counts as not said. Each check is yes, no or unknown:
+
+| Check | Yes | No | Unknown |
+|---|---|---|---|
+| Project | its T3 has that repository | a copy couldn't be made | it can get a copy; made in the background for a later start |
+| Commit | it is there, on the project's origin, or fetchable from this machine | nowhere to fetch it from | this machine doesn't know the commit either |
+| Tool | installed, in that version | missing or another version | the version can't be read |
+| Program, sign-in | installed; saved | not installed; not saved | it didn't say |
+| Choice | | the plan is set to get no new work (`never`), unless the call names it | |
+| Provider | T3 confirmed the sign-in and lists the model, within 6 hours | not accepted, or the model was refused in the last 10 minutes | no recent check, or the model isn't listed |
+| Allowance | | used up (lib/sbpause.py), or it would use a paid key | |
+
+One "no" refuses a machine, one "unknown" leaves it out for now, and only the rest are scored. This machine is judged as well: when it
+lacks something, the task goes to one that doesn't, however much room there is here. It may still take a task when something is
+only unknown. No model is called to find any of this out. When no machine qualifies, the call is refused once with
+each machine's reasons; the same call again starts here.
+
+*One allowance counts once.* Two sign-ins on different machines are one allowance when their ids agree (a hash, `sbpause.allowance`), and two
+when they differ. Where one has no id it is a guess: the same reset times, else the same name. Sign-ins are always compared two by two, so an
+unnamed one that may be the same as two known ones doesn't join those. Each sees the agents, starts, refusals and pauses of all that may be
+its own. A pause ends early only when the same allowance worked after it, and is remembered until
+the machine that reported it says otherwise in a later answer. A nearly used up plan is taken only when no other is left. With the
+router on, another sign-in of the same company may take the task, never one other than the call or the block names (`provider:` with a sign-in's own name).
+
+*At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen machine right before its
+start, this one too, unless it answered within 15 seconds. When it refuses then, or doesn't answer, one other is tried, then none. A
+machine without room, or one that refused this very start, gets nothing.
+
+*Never twice* (lib/sbstarts.py). A call with a block or a `clientRequestId` is reserved in a ledger (`~/.sharedbox/route-starts.json`), and there is
+one way to that: `reserve` in lib/sbplace.py, under the ledger's lock, as the last thing before the hook answers, wherever the start goes:
+moved, kept here, sent to a machine the caller chose, or insisted on. Without the reservation a call with a block is refused, also when time runs
+out, something fails, or the ledger can't be read or written. The new session's text carries the start's id. The same work is the same session with the same
+request id, or with the same text when one of the two calls had a block; another title, model, machine or start method doesn't make it other work.
+It is held until it is known what became of the first:
+- T3 said in the transcript that it started: the same request id is held, one more without it is a wish.
+- T3 refused it in its own form, with a code it only uses before it starts anything: one other machine is tried.
+- Anything else, a cut-off transcript or none (Codex) included: the first machine is asked for a thread with that id. There is one: the
+  call is refused and names it. It can't be told, or the start is less than two minutes old: refused until it is known.
+
+A call with a request id and no block that only ever went to this machine's T3 is T3's own matter: T3 answers a repeated id with the first result.
+Its text gets no id, its repeats go there as they came and are never refused, and no other machine is asked. A repeat that names another machine is
+tracked like any other start, because that T3 doesn't know the id. When the ledger can't be used in time,
+it starts here too, unless the ledger, the state file or the log says that this id was moved.
+
+Every refusal says how to go on. A higher `attempt: 2` in the block is a new wish; attempts of one piece of work only go up, and a call without a
+block belongs to the last one. A call with neither block nor request id is never held, unless it repeats the text of one that had a block: that is
+also the way on when the ledger can't be read. A start counts for a day, and a damaged ledger is left as it is for a day.
+Limits: T3 offers no way to withdraw a request, so one that arrives more than two minutes after it was sent, once another start was allowed, would
+still run. A thread launched without a first message can't say what it needs. `create_threads` ignores the block; the launches it is turned into
+don't.
+
+*Seeing it.* `box balance --explain` (with `--json`) says which machines can run a task, which can't and which aren't known, with
+reasons and nothing about who else works there: `--needs FILE` reads a task, or `--project`, `--commit`, `--tool "node >=22"`,
+`--provider`, `--model`. `--shell` is for a command: it needs no sign-in and no T3 there, and `box run --on NAME` runs it. `box balance --dry-run on`
+leaves every start where it goes today, the block read as plain text, and logs beside it where its needs would have sent it; for a task without the block those are
+its project, commit and model. The second opinion is worked out after the hook has answered. `box balance` counts for the last 7 days how
+long choosing took, starts refused before they began, and those that then started elsewhere. The comparison's log line holds
+machines, reasons and names of tools: no title, task text, project or commit.
+
+**Used-up plans** (lib/sbpause.py). For every start, a machine whose sign-in is known to be used up for that model isn't chosen, and the
+answer to the caller says when T3 may hold the new session, or when an earlier delegate restarts by itself.
 
 **Struggling** (`box pick`, lib/sbbalance.py) = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5
 per core >= BALANCE_LOAD_PER_CORE (1.5; load1 jumps with every test run), free memory < BALANCE_MIN_FREE_GB (auto: 10% of

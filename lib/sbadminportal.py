@@ -86,6 +86,7 @@ OWNER_PORTAL_ACTIONS += ("serve-describe", "shared-describe", "running-ok", "pro
 
 OWNER_PORTAL_ACTIONS += OWNER_FRIEND_ACTIONS
 OWNER_PORTAL_ACTIONS += ("history",)  # the History tab: the owner account's old chats (box me chats|prompts|show)
+OWNER_PORTAL_ACTIONS += ("team-work",)  # Home's Team work card (box team board)
 OWNER_PORTAL_ACTIONS += ("power",)  # the Machines tab's Turn on / Turn off (lib/sbpower.py)
 OWNER_PORTAL_ACTIONS += ("backup-password",)  # Home's "Needs you": the backup drive's password (lib/sbbackupauto.py)
 OWNER_PORTAL_ACTIONS += ("machines",)  # the Machines tab's Add a machine, Cancel and Remove (lib/sbadminjoin.py)
@@ -262,7 +263,7 @@ def handle_portal(cfg, rid, req):
     if action == "add-key":
         key, err = sb.validate_pubkey(str(req.get("sshkey", "")))
         return {"ok": False, "error": err} if err else box_portal(pw, ["add-key"], input_text=key + "\n")
-    if action in ("serve-ls", "shared-ls"):
+    if action in ("serve-ls", "shared-ls", "team-work"):
         return box_portal(pw, [action])
     if action == "running-stop":  # `box _portal` matches the key against this account's live list again
         if not isinstance(key, str) or not sbrunning.KEY_RE.match(key):

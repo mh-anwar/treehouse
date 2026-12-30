@@ -557,6 +557,18 @@ def shim_text(cfg, name, binary):
                ' && [ -r "$t" ]; then\n'
                '    read -r CLAUDE_CODE_OAUTH_TOKEN < "$t" && export CLAUDE_CODE_OAUTH_TOKEN\n'
                'fi\n')
+    if binary == "codex":
+        # a shared ChatGPT sign-in that is about to run out: give the newer one from the person's other machines a moment to
+        # arrive (lib/sbboxaccounts.py writes when that is due). Before a sign-out: remember which one was ended, so a copy
+        # doesn't bring it back. Both only ask, so `timeout` cuts nothing off. A profile folder of its own isn't shared.
+        pre = ('d=$HOME/.sharedbox/codex-due\n'
+               'if [ -z "$TREEHOUSE_CODEX_CHECKED" ] && { [ -z "$CODEX_HOME" ] || [ "${CODEX_HOME%/}" = "$HOME/.codex" ]; }; then\n'
+               '    case " $* " in\n'
+               '    *" logout "*|*" login "*) timeout -k 1 2 box _portal account-noted codex </dev/null >/dev/null 2>&1 ;;\n'
+               '    *) [ -r "$d" ] && read -r t < "$d" && [ "$(date +%s)" -ge "$t" ] 2>/dev/null'
+               ' && timeout -k 1 3 box _portal account-fresh codex </dev/null >/dev/null 2>&1 ;;\n'
+               '    esac\n'
+               'fi\n')
     target = f"node_modules/.bin/{binary}"
     off = "DISABLE_AUTOUPDATER=1 OPENCODE_DISABLE_AUTOUPDATE=1"
     if name in MANIFEST:  # one binary under every name; its self-updater can't write /opt, so it must not try
