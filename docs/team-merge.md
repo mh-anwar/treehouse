@@ -121,7 +121,8 @@ older version of what it needs has to be brought up to date.
 - **The target fails the check too:** nothing is returned, and the check is written down for the target's files. Nothing lands on a
   target with these files any more, not even what never needed the check, until the check passes there, which every command tries first, or the target has
   other files. Whoever looks after the target has to repair it: by hand, or with a change that passes the check itself. `box team merge land ID`
-  lands just that one. What failed before stays with the files it failed on.
+  lands just that one. What fails meanwhile is written down for its files like any other failure, and whatever is built on these files
+  has to pass that check too, also after the trouble is over.
 - **The target moved during the checks:** nothing is returned for what it did to the old one. Everything starts over.
 - **The check that failed is gone from the project's list:** held, since nothing can show now that the files are right. Put the check back, or
   publish the change with other files.
@@ -182,6 +183,9 @@ project leave `land` out: `check` tests the changes together, and people or agen
 
 ## Limits
 
+- That at least one test passed is there to notice a check that ran nothing at all. It doesn't judge how well a project's own command
+  chooses its tests. With a filter in it, a test can count although all that was in it was left out: in Go a parent whose parts the filter
+  doesn't match, in pytest one whose only subtests were skipped. Don't put filters into required checks.
 - Checks run code from teammates as the account that calls `check` or `land`, like running their branch by hand. Working copies
   keep accidents apart; they are no wall against a teammate who means harm.
 - Submodules aren't fetched into the working copy.
