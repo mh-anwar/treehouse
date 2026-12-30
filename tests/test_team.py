@@ -3,8 +3,6 @@
 Run: python3 -m unittest tests/test_team.py   (no root; uses a temp dir as the team folder)
 """
 
-import contextlib
-import io
 import multiprocessing
 import os
 import shutil
@@ -77,16 +75,6 @@ class TeamTest(unittest.TestCase):
             self.assertEqual(sbteam.default_label(), "worker")
             os.environ.update(BOX_TEAM_AS="", T3CODE_THREAD_ID="12345678-abcd-4321-1234-123456789abc")
             self.assertEqual(sbteam.default_label(), "t3:12345678")
-
-    def test_the_merge_queue_is_not_released(self):
-        """It says what to do instead and leaves the board alone."""
-        self.post(type="task", text="api")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, TREEHOUSE_MERGE_QUEUE=""):
-            for op in ("submit", "land", "check", "status"):
-                self.assertEqual(sbteam.main(["--team", "alpha", "--json", "merge", op, *(["1"] if op == "submit" else [])], {}), 1)
-        self.assertEqual(out.getvalue().count("isn't ready for use yet"), 4)
-        self.assertEqual(sbteam.last_id(self.tdir), 1)
 
     def test_claim_conflict(self):
         self.post(type="task", text="api", **{"as": "a1"})
