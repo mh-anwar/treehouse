@@ -1773,9 +1773,10 @@ def note_local(home, work, now, wait=0.2):
     """The state file's own note of a start here, when the ledger takes none. False when the same work was noted as gone elsewhere: both notes are made
     under this file's lock, so of two calls at once one sees the other. As quick as the hook needs it: a lock that isn't free is left."""
     import fcntl
+    import sbcommon as sb
     path, end = os.path.join(home, STATE_REL), time.monotonic() + wait
     with contextlib.suppress(OSError):
-        with open(path + ".lock", "a") as lock:
+        with os.fdopen(sb.open_lock(path + ".lock"), "w") as lock:
             while True:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2641,7 +2642,7 @@ def add_parsers(s, sb, cfg, user, home, remote):
     x.add_argument("--dry-run", choices=("on", "off"), help="also log where each start would have gone by what its task needs, "
                    "without changing where it goes")
     x.add_argument("--explain", action="store_true", help="which machines can run a task with these needs now, and why the others can't "
-                   "(a task says the same in a ```treehouse-needs block)")
+                   "(a task says the same in a treehouse-needs block)")
     x.add_argument("--needs", metavar="FILE", help="read the needs from a task with that block (- for stdin)")
     x.add_argument("--project", default="", help="the repository's address (default: the one of this folder)")
     x.add_argument("--commit", default="", help="the full commit id it starts from")
