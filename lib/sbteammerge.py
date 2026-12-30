@@ -173,8 +173,9 @@ def fold(state, ev):
                           "check": _text(ev.get("check"), 40), "commit": _text(ev.get("commit"), 64), "ts": ts,
                           "tries": ev["tries"][:4] if isinstance(ev.get("tries"), list) else []})
         del q["runs"][:-50]
-        if _sha(ev.get("excused")):     # the target fails without the change as well: that said nothing about the change
-            q["failed"].get(f"{ev['repo']} {ev['excused']}", {}).pop(ev.get("check"), None)
+        # The target fails without the change as well, so that said nothing about it. These files still need this check.
+        if _sha(ev.get("excused")) and (rows := q["failed"].get(f"{ev['repo']} {ev['excused']}", {}).get(_text(ev.get("check")))):
+            rows.clear()
         for m in _members(ev.get("members")) or ():
             if (e := here(m)) and e["state"] == WAITING:
                 e["why"] = "" if ev.get("outcome") == "passed" else why
@@ -401,7 +402,8 @@ def under_way(state, i):
     return next((p for p in queue(state)["pushes"].values() if p["state"] == "sent" and i in [m[0] for m in p["members"]]), None)
 
 
-# Candidates this very process built: {commit: (commits it brings, the ground() it was judged on)}. A push of any other is refused.
+# Candidates this very process built and saw pass: {commit: (commits it brings, the ground() it was judged on, its files as `failed`
+# knows them, the checks that passed, does a failure hold)}. A push of any other is refused.
 JUDGED = {}
 
 
@@ -431,9 +433,12 @@ def check(state, ev):
         judged = JUDGED.get(ev["commit"])
         if not judged:
             return "only the run that built and checked a candidate may push it"
-        if other := strangers(state, {m[0] for m in ev["members"]}, judged[0]):
+        included, before, files, green, hold = judged
+        if other := strangers(state, {m[0] for m in ev["members"]}, included):
             return f"the work of task {numbers(other[:3])} came to be in what was checked, and {'it isn' if len(other) == 1 else 'they aren'}'t part of it"
-        if ground(state, ev["members"]) != judged[1]:
+        if any(name not in green or rows and hold for name, rows in queue(state)["failed"].get(files, {}).items()):
+            return f"the files of {numbers(m[0] for m in ev['members'])} failed a check somewhere else while they were being checked"
+        if ground(state, ev["members"]) != before:
             return f"what {numbers(m[0] for m in ev['members'])} build on changed while it was being checked"
     return None
 
@@ -1160,17 +1165,19 @@ class Work:
         if bad := self.unusable(c):
             return {**out, "outcome": "failed", "check": bad[0], "why": bad[1]}
         # What failed on these files before isn't forgotten: whatever is selected now, whoever asks, and on whatever they stand.
-        known = queue(state)["failed"].get(f"{self.m.key} {c['tree']}", {})
+        # Asked of the board now: the other half of a batch may have been the very same files.
+        known = queue(self.ctx.state())["failed"].get(f"{self.m.key} {c['tree']}", {})
         for name, rows in known.items():
             steady = all(x[0] != "passed" for x in rows)
-            if steady or self.conf["flaky"] == "hold":
+            if rows and (steady or self.conf["flaky"] == "hold"):
                 return {**out, "outcome": "failed" if steady else "flaky", "check": name, "why": rows[0][1]}
         if self.spent >= (self.asked_budget or self.conf["budget"]):
             return {**out, "outcome": "budget"}
         self.spent += 1
         copy = self.copy(c["commit"])
         try:
-            for name in dict.fromkeys([*known, *sel["checks"]]):
+            c["green"] = list(dict.fromkeys([*known, *sel["checks"]]))
+            for name in c["green"]:
                 said, runs = self.ask(name, copy, c["commit"], c["tree"])
                 if said == "flaky" and self.conf["flaky"] == "allow":
                     self.notes.append(f"The check {name} failed, then passed on the same files. The project allows that.")
@@ -1297,7 +1304,7 @@ class Work:
         if self.m.fetch(self.target) != c["base"]:
             return self.moved(f"{self.target} moved during the checks")
         included = self.m.new_commits(c["base"], c["commit"])
-        JUDGED[c["commit"]] = included, ground(state, c["members"])
+        JUDGED[c["commit"]] = (included, ground(state, c["members"]), f"{self.m.key} {c['tree']}", c["green"], self.conf["flaky"] == "hold")
         try:
             self.tell("push", commit=c["commit"], base=c["base"], members=c["members"],
                       text=f"pushing {numbers(c['order'])} to {self.target}")
@@ -1426,8 +1433,7 @@ def opted_in(m, tip):
 # ---------- commands ----------
 
 def ready():
-    """The queue is built but not released: reviews still found rare ways for a failed check to be forgotten (docs/team-merge.md). Its
-    tests, and whoever works on it, turn it on for themselves."""
+    """The queue is built but not released (docs/team-merge.md). Its tests, and whoever works on it, turn it on for themselves."""
     return os.environ.get("TREEHOUSE_MERGE_QUEUE") == "try"
 
 

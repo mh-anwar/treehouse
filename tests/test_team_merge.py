@@ -1220,6 +1220,23 @@ class OneTaskPerCommit(Base):
         r = self.box("land")[1]
         self.assertEqual((r["landed"], [x["task"] for x in r["back"]], self.ran("suite")), ([], [a], 0))
 
+    def test_the_other_half_of_a_batch_was_the_same_files(self):
+        sha = self.worker({"docs/api-fails": "1"})
+        a = self.task(commit=sha, plan={"paths": ["docs/**"]})
+        self.task(commit=self.worker({}, on=sha), plan={"needs": [a], "paths": ["ui/**"]})        # adds nothing, and asks for every check
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], [b["task"] for b in r["back"]], self.on_main("docs/api-fails")), ([], [a], False), r)
+
+    def test_a_check_that_failed_on_the_target_too_is_still_needed(self):
+        start = self.main()
+        self.advance({"docs/api-fails": "1"})
+        a = self.task({"docs/a": "1"}, plan={"paths": ["ui/**"]})
+        self.assertIn("main itself fails the check api", self.box("land")[1]["stopped"])
+        self.plan(a, paths=["docs/**"])
+        git("update-ref", "refs/heads/main", start, cwd=self.repo)
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], [b["task"] for b in r["back"]]), ([], [a]), r)
+
     def test_a_target_that_failed_too_is_no_mark_against_the_change(self):
         broken = os.path.join(self.tmp, "broken")
         with open(os.path.join(self.tmp, "bin", "fake-check"), "a") as f:
@@ -1385,6 +1402,23 @@ class ItsOwnRun(Base):
 
 class TwoTargets(Base):
     conf = MAP.replace('["main"]', '["main", "next"]')
+
+    def test_the_same_files_fail_for_the_other_target_meanwhile(self):
+        a = self.task({"docs/a": "1"})
+
+        def elsewhere():
+            ev = {"type": "merge", "repo": "team:alpha", "target": "next", "run": "e" * 12}
+            sbteam.append(self.tdir, {**ev, "op": "claim"})
+            sbteam.append(self.tdir, {**ev, "op": "tried", "tree": self.tree, "check": "api", "outcome": "failed", "why": "exit code 1"})
+        examine = merge.Work.examine
+
+        def look(w, c, *args):
+            self.tree = c["tree"]
+            return examine(w, c, *args)
+        with during(elsewhere), mock.patch.object(merge.Work, "examine", look), mock.patch.object(merge.Work, "target_fails", return_value=False):
+            r = self.box("land")[1]
+        self.assertEqual((r["landed"], [b["task"] for b in r["back"]], self.on_main("docs/a")), ([], [a], False), r)
+        self.assertIn("failed a check somewhere else", " ".join(r["notes"]))
 
     def test_the_same_commit_on_its_way_to_both(self):
         first = self.worker({"docs/a": "1"})
@@ -1711,7 +1745,7 @@ class AnyOrder(Base):
         else:
             git("update-ref", "refs/heads/next", self.tip(), cwd=self.repo)
 
-    def act(self, what=None, i=None):
+    def act(self, what=None, i=None, target=None):
         """What the board refuses is fine: then it doesn't happen."""
         rnd, state = self.rnd, self.state()
         ids = [j for j, k in state["tasks"].items() if k["state"] != "done"]
@@ -1735,7 +1769,7 @@ class AnyOrder(Base):
             elif what == "replace":
                 self.publish(i, self.change()[0])
             elif what == "submit":
-                self.box("submit", i, "--target", rnd.choice(["main", "main", "next"]))
+                self.box("submit", i, "--target", target or rnd.choice(["main", "main", "next"]))
             elif what == "withdraw":
                 self.box("withdraw", i)
             elif what == "tests":
@@ -1752,6 +1786,36 @@ class AnyOrder(Base):
             elif what == "cancel":
                 sbteam.append(self.tdir, {"type": "done", "task": i, "stage": "build", "gen": 1, "as": "worker", "resolution": "cancelled",
                                           "reason": "No need."})
+
+    def habit(self):
+        """What people do in one go, in between everything else."""
+        rnd = self.rnd
+        if rnd.random() < 0.5:          # work on top of somebody's push, which is taken back while it is checked
+            self.move("main", "push")
+            sha, path = self.change()
+            self.act("submit", self.task(commit=sha, submit=False, plan={"paths": [path]}), "main")
+            self.take_back = True
+            self.command("land", "main", 12)
+        else:                            # one commit on its way to both targets, and an answer that gets lost
+            first = self.change()[0]
+            sha = self.change(first)[0]
+            a = self.task(commit=first, submit=False)
+            self.task(commit=sha, submit=False, plan={"needs": [a]})
+            c = self.task(commit=self.change(sha, True)[0], submit=False)
+            for t in ("main", "next"):
+                git("update-ref", f"refs/heads/{t}", sbteamattempt.published(self.state()["tasks"][c]), cwd=self.repo)
+            for i, t in ((a, "next"), (c, "main")):
+                self.act("submit", i, t)
+            self.lose = True
+            for t in ("main", "next", "main"):
+                self.command("land", t, 12)
+
+    def command(self, op, target, budget):
+        home = os.environ["HOME"]
+        os.environ["HOME"], self.lost, self.target = self.rnd.choice(self.homes), False, target
+        self.box(op, "--target", target, "--budget", budget)
+        self.tidy(target)
+        os.environ["HOME"] = home
 
     # -- what has to hold --
 
@@ -1786,8 +1850,10 @@ class AnyOrder(Base):
             need = {"suite", "api", "ui"}
         tree, me = git("rev-parse", commit + "^{tree}", cwd=where), os.environ["HOME"]
         bad = {r["name"] for r in self.notes if r["tree"] == tree and r["why"] == "candidate" and not r["ok"]}
+        # Where the target failed as well, a failure is no verdict. The check still has to be green now.
+        excused = {e["check"] for e in sbteam.read_events(self.tdir)[0] if e.get("excused") == tree}
         if not self.allow:
-            self.assertEqual(bad, set(), "HOLD: these files failed before")
+            self.assertEqual(bad - excused, set(), "HOLD: these files failed before")
         for name in need | bad:
             mine = [r["ok"] for r in self.notes if (r["name"], r["commit"], r["who"]) == (name, commit, me)]
             self.assertTrue(mine, f"UNCHECKED: {name} never ran for who lands this")
@@ -1815,7 +1881,8 @@ class AnyOrder(Base):
         self.tips.append(self.tip())
         git("branch", "next", "main", cwd=self.repo)
         git("clone", "-q", self.repo, self.work)
-        homes = [os.environ["HOME"], os.path.join(self.tmp, "home-of-bob")]
+        self.lose, self.take_back, self.target = False, False, "main"
+        homes = self.homes = [os.environ["HOME"], os.path.join(self.tmp, "home-of-bob")]
         os.makedirs(homes[1])
         shutil.copy(os.path.join(homes[0], ".gitconfig"), homes[1])
         real, once, examine, append, init = merge.Mirror.git, set(), merge.Work.examine, sbteam.append, merge.Mirror.__init__
@@ -1844,7 +1911,10 @@ class AnyOrder(Base):
             once.update(first[:1])                  # fails the first time, for each account
             self.notes.append({"name": name, "commit": sha, "tree": files, "why": "target" if files == self.now else "candidate", "who": os.environ["HOME"], "ok": ok})
             if self.rnd.random() < 0.25:
-                self.rnd.choice([self.act, self.act, self.move, lambda: self.move(target, "back"), lambda: self.move(target, "back")])()
+                self.rnd.choice([self.act, self.act, self.move, lambda: self.move(self.target, "back"), lambda: self.move(self.target, "back")])()
+            if self.take_back:
+                self.take_back = False
+                git("update-ref", "refs/heads/main", self.tips[-2], cwd=self.repo)
             open(kw.get("log") or args[0], "w").close()
             return {"check": name, "outcome": "passed" if ok else "failed", "why": "" if ok else "exit code 1", "code": 0 if ok else 1, "secs": 0.1}
 
@@ -1860,8 +1930,8 @@ class AnyOrder(Base):
                 if ev["op"] == "push":
                     pushes.append(ev["commit"])
                     self.allowed(self.mirror, ev["commit"], ev["target"])
-                    if self.rnd.random() < 0.35:
-                        self.lost = "soon"
+                    if self.lose or self.rnd.random() < 0.35:
+                        self.lost, self.lose = "soon", False
                 elif self.rnd.random() < 0.1:
                     self.rnd.choice([self.act, self.move])()
                 busy.clear()
@@ -1871,8 +1941,8 @@ class AnyOrder(Base):
             target = "main"
             for _ in range(16):
                 step = self.rnd.random()
-                if step < 0.05:
-                    self.move("main", "push")
+                if step < 0.08:
+                    self.habit()
                 elif step < 0.4:
                     self.act()
                 elif step < 0.9:
@@ -1880,10 +1950,7 @@ class AnyOrder(Base):
                         self.rnd.choice([lambda: self.act("paths"), lambda: self.act("paths"), lambda: self.act("withdraw"), lambda: None])()
                     else:
                         target = self.rnd.choice(["main", "main", "next"])
-                    os.environ["HOME"], self.lost = self.rnd.choice(homes), False
-                    self.box(self.rnd.choice(["land", "land", "check"]), "--target", target, "--budget", self.rnd.choice([1, 1, 2, 12]))
-                    self.tidy(target)
-                    os.environ["HOME"] = homes[0]
+                    self.command(self.rnd.choice(["land", "land", "check"]), target, self.rnd.choice([1, 1, 2, 12]))
                 else:
                     self.move()
                 state = self.state()
@@ -1897,7 +1964,7 @@ class AnyOrder(Base):
 
 
 def _seeds():
-    for part in os.environ.get("MERGE_SEEDS", "8,14,32,43").split(","):       # these find a lost hold, failure or need
+    for part in os.environ.get("MERGE_SEEDS", "1,11,23,47,149").split(","):       # each of these found another fault once
         first, _, last = part.partition("-")
         yield from range(int(first), int(last or first) + 1)
 
