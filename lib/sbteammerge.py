@@ -426,9 +426,9 @@ def overtaken(state, members, where, judged):
         return why
     if other := strangers(state, {m[0] for m in members}, included):
         return f"the work of task {numbers(other[:3])} came to be in what was checked, and {'it isn' if len(other) == 1 else 'they aren'}'t part of it"
-    if hold and queue(state)["failed"].get(files) or queue(state)["failed"].get(files, {}).keys() - green:
+    if green is not None and (hold and queue(state)["failed"].get(files) or queue(state)["failed"].get(files, {}).keys() - green):
         return f"the files of {numbers(m[0] for m in members)} failed a check somewhere else while they were being checked"
-    if new := queue(state)["broken"].get(under, {}).keys() - green:
+    if green is not None and (new := queue(state)["broken"].get(under, {}).keys() - green):
         return f"the target turned out to fail the check {min(new)} itself while {numbers(m[0] for m in members)} were being checked"
     if ground(state, members) != before:
         return f"what {numbers(m[0] for m in members)} build on changed while it was being checked"
@@ -441,7 +441,8 @@ def under_way(state, i):
 
 
 # Candidates this very process built and saw pass: {commit: (commits it brings, the ground() it was judged on, its files as `failed`
-# knows them, those of its base as `broken` does, the checks that passed, does a failure hold)}. A push of any other is refused.
+# knows them, those of its base as `broken` does, the checks that passed (None: it isn't
+# about landing), does a failure hold)}. A push of any other is refused.
 JUDGED = {}
 
 
@@ -1125,7 +1126,7 @@ class Work:
             order = [j for j in order if j not in gone]
         return None, clashes, dropped
 
-    def selection(self, c, state):
+    def selection(self, c, state, also=()):
         """What this candidate needs: all that each change in it needs by itself, and what they come to together."""
         paths, wide = dict(self.m.changes(c["base"], c["commit"])), []
         for i, *pins, _ in c["members"]:
@@ -1142,7 +1143,7 @@ class Work:
             if not own:
                 wide.append(f"task #{i} is on the target already, so nothing shows what it changed")
             paths |= {p: kind for p, kind in own.items() if kind or p not in paths}
-        return checks.select(self.conf, sorted(paths.items()), wide)
+        return checks.select(self.conf, sorted(paths.items()), wide, also)
 
     # -- checking --
 
@@ -1191,8 +1192,7 @@ class Work:
     def examine(self, c, state, split=False, also=()):
         """Run everything the candidate needs, and `also`, now. {"outcome": passed, failed, flaky, stopped, budget or gone (failed a check
         that isn't in the list any more), "why", "check", ...}."""
-        sel, began = self.selection(c, state), time.monotonic()
-        c["selection"], out = sel, {"outcome": "passed", "why": "", "check": "", "tries": []}
+        began, out = time.monotonic(), {"outcome": "passed", "why": "", "check": "", "tries": []}
         if bad := self.unusable(c):
             return {**out, "outcome": "failed", "check": bad[0], "why": bad[1]}
         # What failed on these files before isn't forgotten: whatever is selected now, whoever asks, and on whatever they stand.
@@ -1209,8 +1209,9 @@ class Work:
         self.spent += 1
         copy = self.copy(c["commit"])
         try:
-            c["green"] = list(dict.fromkeys([*known, *also, *sel["checks"]]))
-            for name in c["green"]:
+            sel = c["selection"] = self.selection(c, state, [*known, *also])
+            c["green"] = sel["covers"]
+            for name in sel["checks"]:
                 said, runs = self.ask(name, copy, c["commit"], c["tree"])
                 if said == "flaky" and self.conf["flaky"] == "allow":
                     self.notes.append(f"The check {name} failed, then passed on the same files. The project allows that.")
@@ -1246,9 +1247,15 @@ class Work:
         return True
 
     def once(self, name, commit):
+        """One check on the target itself, after the project's first steps like everywhere else."""
         copy = self.copy(commit)
         try:
-            return self.one(name, copy, commit)
+            for step in checks.in_order(self.conf, {*self.conf["first"], name}):
+                r = self.one(step, copy, commit)
+                if step == name:
+                    return r
+                if r["outcome"] != "passed":
+                    return {**r, "why": f"its step {step} fails: {r['why']}"}
         finally:
             self.m.drop(copy[0])
 
@@ -1455,7 +1462,7 @@ class Work:
                     continue
                 if not self.as_judged(c, state):
                     continue
-                self.passed.append({"commit": c["commit"], "base": base, "members": c["members"], "tasks": c["order"], "checks": c["green"],
+                self.passed.append({"commit": c["commit"], "base": base, "members": c["members"], "tasks": c["order"], "checks": c["selection"]["checks"],
                                     "widened": [say(w) for w in c["selection"]["wide"]]})
                 self.sure[c["commit"]] = c["judged"]
                 return
@@ -1758,7 +1765,7 @@ def focused(a, ctx):
             r = w.one(n, copy, c["commit"])
             rows.append({x: r[x] for x in ("check", "outcome", "why", "code", "secs")}
                         | ({} if r["outcome"] == "passed" else {"output": tail(r["log"], (copy[0], w.dir))}))
-    c["green"] = [r["check"] for r in rows]
+    c["green"] = None         # what landing needs besides, such as a check that failed here before, isn't its business
     ok = all(r["outcome"] == "passed" for r in rows) and not missing
     if ok and not w.as_judged(c, state):
         raise Stop(f"{w.notes[-1].rstrip('.')}. Ask again")

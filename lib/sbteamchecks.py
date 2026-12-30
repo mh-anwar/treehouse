@@ -208,9 +208,16 @@ def parse(data):
 
 # ---------- choosing ----------
 
-def select(conf, changes, wide=()):
-    """The checks a change needs: {"checks": names in the order they run, "why": {name: reason}, "wide": reasons for checking
-    more than the paths ask for}. changes: [(path, kind)], kind "link" and "module" for a symbolic link and a submodule.
+def in_order(conf, names):
+    """These checks in the project's own order, the only one there is: its first steps, the others as its file lists them, and
+    what every change needs last. A later one may rest on what an earlier one made."""
+    every = [*conf["first"], *(n for n in conf["checks"] if n not in conf["required"]), *conf["required"]]
+    return [n for n in dict.fromkeys(every) if n in names]
+
+
+def select(conf, changes, wide=(), also=()):
+    """The checks a change needs: {"checks": names in the order they run, "why": {name: reason}, "covers": the names they stand for,
+    "wide": reasons for checking more than the paths ask for}. also: checks that have to be among them, not where. changes: [(path, kind)], kind "link" and "module" for a symbolic link and a submodule.
     wide: reasons known beforehand."""
     wide, need = list(wide), {}
     if not changes:
@@ -238,19 +245,17 @@ def select(conf, changes, wide=()):
         why.setdefault(n, "checked widely")
     for n in conf["required"]:
         why[n] = "required for every change"
-    late = set(conf["required"]) - set(conf["first"])
-    order = [*(n for n in why if n not in late), *(n for n in why if n in late)]
-    same = {}
-    for n in order:
+    for n in also:
+        why.setdefault(n, "it failed before, on these files or on the target's")
+    same, order = {}, []
+    for n in in_order(conf, why):
         c = conf["checks"][n]
         same.setdefault(json.dumps([c["run"], c["dir"], c["runner"]]), []).append(n)
-    for names in same.values():       # one command under several names runs once, as the required one if one is
+    for names in same.values():       # one command under several names runs once, in the earliest of their places
         keep = next((n for n in names if n in conf["required"]), names[0])
-        for n in names:
-            if n != keep:
-                order.remove(n)
-                why[keep] += f"; also as {n}"
-    return {"checks": order, "why": {n: why[n] for n in order}, "wide": wide}
+        order.append(keep)
+        why[keep] += "".join(f"; also as {n}" for n in names if n != keep)
+    return {"checks": order, "why": {n: why[n] for n in order}, "covers": sorted(why), "wide": wide}
 
 
 def _sum(obj):

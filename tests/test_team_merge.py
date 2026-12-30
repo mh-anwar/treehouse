@@ -144,6 +144,16 @@ class TheMap(unittest.TestCase):
         self.assertIn("shared", self.pick("api/types/a.py", text=shared)["wide"][0])
         self.assertTrue(self.pick("docs/a", wide=["because"])["wide"])
 
+    def test_the_project_s_order_is_the_only_one(self):
+        conf = checks.parse((MAP.replace("version = 1", 'version = 1\nfirst = ["build"]') .replace("[checks.suite]", '[checks.build]\nrun = ["make"]\nrunner = '
+                                                                                                  '"exit-code"\n[checks.suite]')).encode())
+        for paths in (["ui/a.js", "api/a"], ["api/a", "ui/a.js"]):
+            self.assertEqual(checks.select(conf, [(p, "") for p in paths])["checks"], ["build", "ui", "api", "suite"])
+        self.assertEqual(checks.select(conf, [("docs/a", "")], (), ["api"])["checks"], ["build", "api", "suite"])
+        conf["checks"]["suite"]["run"] = ["make"]              # the same command as the first step: it keeps the first place
+        s = checks.select(conf, [("api/a", "")])
+        self.assertEqual((s["checks"], s["covers"]), (["suite", "api"], ["api", "build", "suite"]))
+
     def test_the_same_command_runs_once(self):
         same = MAP.replace('["fake-check", "ui"]', '["fake-check", "suite"]')
         s = self.pick("ui/app.js", text=same)
@@ -1680,6 +1690,56 @@ class WhoIsToBlame(Base):
             self.assertEqual(self.box("check", a, "--focused")[0], 1)
 
 
+class OneOrder(Base):
+    """The project's first step makes something the suite rests on. Without it the suite passes, and means nothing."""
+    conf = MAP.replace("version = 1", 'version = 1\nfirst = ["build"]') + "\n"
+    conf = conf.replace("[checks.suite]", '[checks.build]\nrun = ["sh", "-c", "echo build >> $RUNLOG; mkdir -p docs; echo out > .git-out"]\n'
+                        'runner = "exit-code"\n[checks.suite]')
+
+    def watch(self, api_fails):
+        """The suite fails after the build where docs/release is; the api check fails while the list has something in it."""
+        run, built = checks.run, set()
+
+        def look(name, check, tree, *args, **kw):
+            r = run(name, check, tree, *args, **kw)
+            built.update([tree] if name == "build" else [])
+            files = {f for _, _, fs in os.walk(tree) for f in fs}
+            bad = name == "api" and api_fails or name == "suite" and "release" in files and tree in built
+            self.order.append((os.path.basename(tree), name))
+            return {**r, "outcome": "failed" if bad else r["outcome"], "why": "exit code 1" if bad else r["why"]}
+        self.order = []
+        return mock.patch.object(checks, "run", look)
+
+    def test_what_failed_before_adds_to_what_runs_and_not_to_when(self):
+        sick = [1]
+        with self.watch(sick):
+            self.box("land", self.task({"api/a": "1"}))         # the target fails that check, too
+            sick.clear()
+            a = self.task({"docs/release": "1"})
+            r = self.box("land", a)[1]
+        self.assertEqual((r["landed"], [x["task"] for x in r["back"]], self.on_main("docs/release")), ([], [a], False), r)
+        first = {}
+        for tree, name in self.order:
+            first.setdefault(tree, name)
+        self.assertEqual(set(first.values()), {"build"}, self.order)      # in every working copy, the target's own too
+
+    def test_a_first_step_that_fails_on_the_target(self):
+        a, run = self.task({"api/a": "1"}), checks.run
+        with mock.patch.object(checks, "run", lambda name, check, *args, **kw: run(name, {**check, "run": ["false"]}, *args, **kw)):
+            r = self.box("land", a)[1]
+        self.assertEqual((r["landed"], r["back"]), ([], []))
+        self.assertIn("main itself fails the check build", r["stopped"])
+
+    def test_a_focused_check_after_an_outage(self):
+        """It asks about this change, not about landing."""
+        sick = [1]
+        with self.watch(sick):
+            self.box("land", self.task({"api/a": "1"}))
+            sick.clear()
+            code, r = self.box("check", self.task({"ui/a.js": "1"}), "--focused")
+        self.assertEqual((code, [x["check"] for x in r["checks"]]), (0, ["build", "ui"]), r)
+
+
 class ItsOwnRun(Base):
     conf = MAP.replace("version = 1", 'version = 1\nflaky = "allow"')
 
@@ -2033,7 +2093,8 @@ class AnyOrder(Base):
     It keeps its own notes of every check that ran, and judges by those and the board, never by what the queue thinks.
     MERGE_SEEDS=0-99 tries more sequences."""
 
-    conf = MAP.replace('["main"]', '["main", "next"]')
+    conf = MAP.replace('["main"]', '["main", "next"]').replace("version = 1", 'version = 1\nfirst = ["build"]').replace(
+        "[checks.suite]", '[checks.build]\nrun = ["fake-check", "build"]\nrunner = "exit-code"\n[checks.suite]')
     KINDS = ["docs/f", "docs/f", "docs/f", "api/f", "ui/f.js", "docs/bad", "docs/once", "docs/once", "docs/api-fails", "docs/api-fails", "docs/api-first",
              "docs/quiet", "shared.txt"]
     ACTS = ["new"] * 6 + ["stack"] * 3 + ["submit"] * 4 + ["paths"] * 4 + ["empty"] * 2 + ["same", "replace", "withdraw", "tests", "publish tests",
@@ -2224,10 +2285,10 @@ class AnyOrder(Base):
         for i, k in state["tasks"].items():
             theirs = {a["commit"] for a in k.get("attempts", ())} & brings
             self.assertTrue(i in [m[0] for m in members] or not theirs or k.get("resolution"), "STRANGER: work of another task")
-        need = {"suite"} | {"api" for p in changed if p.startswith("api/")} | {"ui" for p in changed if p.startswith("ui/")}
+        need = {"build", "suite"} | {"api" for p in changed if p.startswith("api/")} | {"ui" for p in changed if p.startswith("ui/")}
         there = set(checks.parse(git("show", f"{base}:{checks.FILE}", cwd=where).encode())["checks"])
         if wide or any(not p.startswith(("api/", "ui/", "docs/")) for p in changed):
-            need = {"suite", "api", "ui"}
+            need = {"build", "suite", "api", "ui"}
         need &= there
         tree, me = git("rev-parse", commit + "^{tree}", cwd=where), os.environ["HOME"]
         there_now, last = git("rev-parse", base + "^{tree}", cwd=where), {}
@@ -2273,7 +2334,7 @@ class AnyOrder(Base):
         os.makedirs(homes[1])
         shutil.copy(os.path.join(homes[0], ".gitconfig"), homes[1])
         real, once, examine, append, init = merge.Mirror.git, set(), merge.Work.examine, sbteam.append, merge.Mirror.__init__
-        pushes, busy, done = [], [], set()
+        pushes, busy, done, built = [], [], set(), set()
 
         def git_(m, *args, **kw):
             if args[0] == "fetch" and self.lost == "soon":
@@ -2297,6 +2358,8 @@ class AnyOrder(Base):
             """The made-up check, without a program: thousands of these run."""
             sha, files = git("rev-parse", "HEAD", "HEAD^{tree}", cwd=tree).split()
             here = [os.path.basename(f) for f in git("ls-files", cwd=tree).splitlines()]
+            built.update([tree] if name == "build" else [])
+            self.assertIn(tree, built, f"ORDER: {name} ran before the step it rests on")
             first = [(f, os.environ["HOME"]) for f in here if f.startswith("once-api" if name == "api" else "once")
                      and (name == "api" or not f.startswith("once-api")) and (f, os.environ["HOME"]) not in once]
             fails = f"{name}-fails" in here and f"{name}-fixed" not in here or f"{name}-first" in here
