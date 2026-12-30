@@ -348,10 +348,13 @@ class Renewing(Fleet):
         self.assertTrue(self.ash.box.portal_logout("codex")["ok"])   # birchbox has it since
 
     def test_a_renewal_saved_in_the_last_moment_is_handed_over_too(self):
-        for way, now in (("out", 0), ("move", 0), ("out", int(time.time()))):    # the last: issued in the same second as the old one
-            with self.subTest(way=way, now=now):
+        for way, same_second in (("out", False), ("move", False), ("out", True)):    # the last: issued in the same second as the old one
+            with self.subTest(way=way, same_second=same_second):
                 self.setUp()
-                self.ready(sign_in("rt-0", 0 if now else DAY))
+                now = int(time.time())
+                clock = mock.patch.object(time, "time", return_value=now) if same_second else contextlib.nullcontext()
+                with clock:         # the first sign-in too: a second that ends between the two made the renewal the older one
+                    self.ready(sign_in("rt-0", 0 if same_second else DAY))
                 real, left = self.ash.box._codex_file, [1]
 
                 def saving():
@@ -359,7 +362,6 @@ class Renewing(Fleet):
                         left.clear()
                         self.ash.renew()
                     return real()
-                clock = mock.patch.object(time, "time", return_value=now) if now else contextlib.nullcontext()
                 with mock.patch.object(self.ash.box, "_codex_file", saving), clock:
                     if way == "out":
                         said = self.ash.box.portal_logout("codex").get("error")
