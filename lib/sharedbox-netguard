@@ -144,7 +144,7 @@ def wifiguard():
         try:
             import importlib.machinery
             import importlib.util
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharedbox-wifi-guard")
+            path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sharedbox-wifi-guard")
             loader = importlib.machinery.SourceFileLoader("sbwifiguard", path)
             mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbwifiguard", loader))
             loader.exec_module(mod)
@@ -747,7 +747,7 @@ def act(name, obs):
     elif name == "reboot":
         # remote recovery: never restart into a startup that won't come back (sharedbox-recovery repairs what it can;
         # exit 75 = it would still hang, so the machine stays up and reachable on whatever link works)
-        gate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharedbox-recovery")
+        gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sharedbox-recovery")
         if os.path.exists(gate) and run([gate, "check", "--repair", "--quiet", "--why", "net-guard"], 1800)[0] == 75:
             journal_notice("net-guard: not restarting: the startup chain wouldn't come back (sharedbox-recovery status)")
             return

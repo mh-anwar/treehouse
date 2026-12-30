@@ -48,6 +48,22 @@ def write(path, text):
         f.write(text)
 
 
+class LinkedCommand(unittest.TestCase):
+    def test_helpers_are_next_to_real_program(self):
+        with tempfile.TemporaryDirectory() as d:
+            link = os.path.join(d, "netguard")
+            os.symlink(os.path.join(LIB, "sharedbox-netguard"), link)
+            linked = load("linked_netguard", link)
+            self.assertIsNotNone(linked.wifiguard())
+            with (mock.patch.object(linked, "run", return_value=(75, "")) as run,
+                  mock.patch.object(linked, "networkd_active", return_value=False),
+                  mock.patch.object(linked, "journal_notice"),
+                  mock.patch.object(linked, "systemctl") as ctl):
+                linked.act("reboot", {"links": {}})
+                self.assertEqual(run.call_args.args[0][0], os.path.join(LIB, "sharedbox-recovery"))
+                ctl.assert_not_called()
+
+
 class Decide(unittest.TestCase):
     def run_outage(self, seconds, o=None, st=None, start=10_000):
         """Ticks every 30 s from `start` for `seconds` with the network down; returns [(t, actions)], state."""
