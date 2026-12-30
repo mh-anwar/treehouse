@@ -173,6 +173,10 @@ def parse(data):
             raise BadMap(f"the check {name!r} needs a `timeout` from 1 to 86400 seconds")
         checks[name] = {"run": run, "runner": runner,
                         "dir": os.path.normpath(folder), "timeout": timeout}
+    names_of = {}
+    for name, c in checks.items():
+        if (other := names_of.setdefault(json.dumps([c["run"], c["dir"]]), name)) != name:
+            raise BadMap(f"the checks {other!r} and {name!r} stand for the same command: keep one of the two names")
     land = d.get("land", False)
     if land is not False and land != "push":
         raise BadMap('`land` must be "push" or false')
@@ -216,8 +220,8 @@ def in_order(conf, names):
 
 
 def select(conf, changes, wide=(), also=()):
-    """The checks a change needs: {"checks": names in the order they run, "why": {name: reason}, "covers": the names they stand for,
-    "wide": reasons for checking more than the paths ask for}. also: checks that have to be among them, not where. changes: [(path, kind)], kind "link" and "module" for a symbolic link and a submodule.
+    """The checks a change needs: {"checks": names in the order they run, "why": {name: reason}, "wide": reasons for
+    checking more than the paths ask for}. also: checks that have to be among them, not where. changes: [(path, kind)], kind "link" and "module" for a symbolic link and a submodule.
     wide: reasons known beforehand."""
     wide, need = list(wide), {}
     if not changes:
@@ -247,15 +251,8 @@ def select(conf, changes, wide=(), also=()):
         why[n] = "required for every change"
     for n in also:
         why.setdefault(n, "it failed before, on these files or on the target's")
-    same, order = {}, []
-    for n in in_order(conf, why):
-        c = conf["checks"][n]
-        same.setdefault(json.dumps([c["run"], c["dir"], c["runner"]]), []).append(n)
-    for names in same.values():       # one command under several names runs once, in the earliest of their places
-        keep = next((n for n in names if n in conf["required"]), names[0])
-        order.append(keep)
-        why[keep] += "".join(f"; also as {n}" for n in names if n != keep)
-    return {"checks": order, "why": {n: why[n] for n in order}, "covers": sorted(why), "wide": wide}
+    order = in_order(conf, why)
+    return {"checks": order, "why": {n: why[n] for n in order}, "wide": wide}
 
 
 def _sum(obj):
