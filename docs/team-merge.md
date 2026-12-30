@@ -1,8 +1,5 @@
 # The merge queue (`box team merge`)
 
-**Built, not released.** `box team merge` answers that it isn't ready. `TREEHOUSE_MERGE_QUEUE=try` turns it on for whoever works on it, and
-for its tests. Until it is released: merge as the project does, then `box team attempt finish`.
-
 Several agents finish changes at the same time. The queue puts them together in a private copy, runs the project's checks once on
 the result and lands exactly that commit. It is off until a project turns it on. The contract with the other parts of team work
 is [team-work.md](team-work.md); the code is `lib/sbteammerge.py`, and `lib/sbteamchecks.py` for choosing and running checks.
@@ -63,6 +60,7 @@ Also possible: `wide` (what "checked widely" runs; default: every check), `batch
 - It is read strictly: an unknown key, a check that isn't there or an unclear pattern means nothing can be checked, and the
   command says why. An unreadable list is never an empty one.
 - Patterns are exact. `*` stays in one folder, `**` is any number of folders: `ui/*.js` is not `ui/logo.svg`.
+- Every command has one name. Two checks with the same command in the same folder make the file invalid.
 - Commands are lists, run without a shell. Nothing from the board is ever run.
 
 ## What gets checked

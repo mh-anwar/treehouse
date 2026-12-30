@@ -635,7 +635,9 @@ repository. For one person's agents alone it works too.
   `box team update`). `box team freeze "why"` pauses new work until `box team unfreeze`; started work goes on.
 - `box team attempt` records who works on a task and what came out, so interrupted work is found again (`box team recover`).
   `box team review` adds independent tests and a two-step review to a task that needs them. All are optional;
-  `box team plan -h` and the like explain each. Merge finished work as the project does it, then `box team attempt finish`.
+  `box team plan -h` and the like explain each.
+- `box team merge` puts finished work together, runs the project's checks once on the result and lands exactly that, for projects that
+  turned it on with a file `.treehouse/checks.toml`. In others merge as the project does it, then `box team attempt finish`.
 - With more than one team, say which: `box team --team NAME ...`. `box team --team NAME rm` removes one you started.
 
 @@ machines
