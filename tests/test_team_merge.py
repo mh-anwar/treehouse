@@ -1502,8 +1502,47 @@ class WhoIsToBlame(Base):
             sick.append(1)                           # trouble of the machine, and it passes
             self.assertIn("main itself fails", self.box("land", c)[1]["stopped"])
             self.assertEqual(self.box("land", d)[1]["landed"], [])
+            sick.clear()                             # what failed meanwhile stays failed, like anywhere else
+            self.assertEqual([x["task"] for x in self.box("land", d)[1]["back"]], [d])
+            e = self.task({"docs/e": "1"})
+            self.assertEqual(self.box("land", e)[1]["landed"][0]["tasks"], [e])
+
+    def test_a_change_that_breaks_a_check_while_the_target_fails_it(self):
+        """It is seen to fail during the outage, and nothing of that is forgotten afterwards. What was fine then has to show it, too."""
+        a = self.task({"api/a": "1"})
+        sick = [1]
+        with self.by_files(lambda name, files: "failed" if name == "api" and (sick or "breaks" in files) else "passed"):
+            self.box("land", a)
+            b = self.task({"docs/breaks": "1"})
+            self.assertIn("main itself fails", self.box("land", b)[1]["stopped"])
             sick.clear()
-            self.assertEqual(self.box("land", d)[1]["landed"][0]["tasks"], [d])
+            c = self.task({"docs/breaks": "2"})                 # never tried during the outage
+            for i in (b, c):
+                r = self.box("land", i)[1]
+                self.assertEqual((r["landed"], [x["task"] for x in r["back"]]), ([], [i]), r)
+        self.assertFalse(self.on_main("docs/breaks"))
+
+    def test_two_checks_the_target_fails(self):
+        self.advance({"docs/broken": "1"})
+        with self.by_files(lambda name, files: "failed" if name != "suite" and "broken" in files else "passed"):
+            for path in ("api/a", "ui/a.js"):
+                self.box("land", self.task({path: "1"}))
+                self.advance({f"docs/{path[:2]}": "1"})
+        r = self.box("status")[1]["broken"]
+        self.assertEqual({(x["repo"], x["target"], x["check"]) for x in r}, {("team:alpha", "main", "api"), ("team:alpha", "main", "ui")})
+
+    def test_a_plan_that_changes_right_before_the_answer(self):
+        a = self.task({"docs/api-fails": "1"}, plan={"paths": ["docs/**"]})
+        real = merge.Work.as_judged
+
+        def then_it_announces_less(w, c, state):
+            ok = real(w, c, state)
+            self.plan(a, paths=["ui/**"])
+            return ok
+        with mock.patch.object(merge.Work, "as_judged", then_it_announces_less):
+            code, r = self.box("check", a)
+        self.assertEqual((code, r["passed"]), (1, []), r)
+        self.assertEqual(self.box("check", a)[1]["back"][0]["task"], a)
 
     def test_a_target_that_moves_away_while_it_is_asked_and_comes_back(self):
         self.advance({"docs/broken": "1"})
@@ -1661,6 +1700,20 @@ class ItsOwnRun(Base):
 
 class TwoTargets(Base):
     conf = MAP.replace('["main"]', '["main", "next"]')
+
+    def test_the_other_target_with_the_same_files_turns_out_broken(self):
+        """While one is being checked, another run finds that these very files fail a check by themselves."""
+        a, tree = self.task({"docs/a": "1"}), git("rev-parse", "main^{tree}", cwd=self.repo)
+
+        def elsewhere():
+            ev = {"type": "merge", "repo": "team:alpha", "target": "next", "run": "e" * 12}
+            sbteam.append(self.tdir, {**ev, "op": "claim"})
+            sbteam.append(self.tdir, {**ev, "op": "broken", "tree": tree, "commit": self.main(), "check": "api", "why": "exit code 1"})
+        with during(elsewhere):
+            r = self.box("land")[1]
+        self.assertIn("turned out to fail the check api itself", " ".join(r["notes"]))
+        self.assertEqual(r["landed"][0]["tasks"], [a])             # started over, with that check as well
+        self.assertEqual((self.ran("suite"), self.ran("api")), (2, 2))
 
     def test_one_commit_twice_to_the_same_target(self):
         """The second time for a task whose work came along with the first. Another account finds out about both."""

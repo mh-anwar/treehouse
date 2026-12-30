@@ -58,7 +58,7 @@ def queue(state):
     """The folded queue: entries (task id: its place), claims (who merges into a target now), pushes (by push_of), runs
     (the last candidates and how they went), revisions (every commit a task ever published), failed (by repository and
     tree: the checks that failed on these files), broken (by repository
-    and tree: the checks a target failed with these files itself) and counts."""
+    and tree: the checks a target failed with these files itself, "now" while it still does) and counts."""
     return state.setdefault("merge", {"entries": {}, "claims": {}, "pushes": {}, "runs": [], "revisions": {}, "failed": {}, "broken": {}, "counts": {
         "runs": 0, "split_runs": 0, "split_secs": 0, "landed": 0, "batches": 0, "waited": 0, "waited_most": 0}})
 
@@ -187,9 +187,10 @@ def fold(state, ev):
     elif op == "tried":
         q["failed"].setdefault(f"{ev['repo']} {ev['tree']}", {}).setdefault(ev["check"], []).append([ev["outcome"], _text(ev.get("why"))])
     elif op == "broken":
-        q["broken"].setdefault(f"{ev['repo']} {ev['tree']}", {})[ev["check"]] = {"target": ev["target"], "at": _text(ev.get("commit"), 64), "why": _text(ev.get("why"))}
+        q["broken"].setdefault(f"{ev['repo']} {ev['tree']}", {})[ev["check"]] = {"target": ev["target"], "at": _text(ev.get("commit"), 64), "now": True, "why": _text(ev.get("why"))}
     elif op == "mended":
-        q["broken"].get(f"{ev['repo']} {ev['tree']}", {}).pop(ev["check"], None)
+        if x := q["broken"].get(f"{ev['repo']} {ev['tree']}", {}).get(ev["check"]):
+            x["now"] = False        # and it stays necessary for what is built on these files
     elif op == "back":
         here(ev["members"][0]).update(state=BACK, why=_text(ev.get("why")), kind=_text(ev.get("kind"), 20), check=_text(ev.get("check"), 40),
                                       out=_text(ev.get("out"), BOARD_OUTPUT), told=False)
@@ -418,13 +419,17 @@ def altered(state, members, where):
     return ""
 
 
-def overtaken(state, members, judged):
-    """Why what these submissions were judged on isn't so any more, or ""."""
-    included, before, files, green, hold = judged
+def overtaken(state, members, where, judged):
+    """Why these submissions, or what they were judged on, aren't so any more, or "". Asked before every push and every report."""
+    included, before, files, under, green, hold = judged
+    if why := altered(state, members, where):
+        return why
     if other := strangers(state, {m[0] for m in members}, included):
         return f"the work of task {numbers(other[:3])} came to be in what was checked, and {'it isn' if len(other) == 1 else 'they aren'}'t part of it"
     if hold and queue(state)["failed"].get(files) or queue(state)["failed"].get(files, {}).keys() - green:
         return f"the files of {numbers(m[0] for m in members)} failed a check somewhere else while they were being checked"
+    if new := queue(state)["broken"].get(under, {}).keys() - green:
+        return f"the target turned out to fail the check {min(new)} itself while {numbers(m[0] for m in members)} were being checked"
     if ground(state, members) != before:
         return f"what {numbers(m[0] for m in members)} build on changed while it was being checked"
     return ""
@@ -436,7 +441,7 @@ def under_way(state, i):
 
 
 # Candidates this very process built and saw pass: {commit: (commits it brings, the ground() it was judged on, its files as `failed`
-# knows them, the checks that passed, does a failure hold)}. A push of any other is refused.
+# knows them, those of its base as `broken` does, the checks that passed, does a failure hold)}. A push of any other is refused.
 JUDGED = {}
 
 
@@ -466,7 +471,7 @@ def check(state, ev):
         judged = JUDGED.get(ev["commit"])
         if not judged:
             return "only the run that built and checked a candidate may push it"
-        return overtaken(state, ev["members"], judged) or None
+        return overtaken(state, ev["members"], place(ev["repo"], ev["target"]), judged) or None
     return None
 
 
@@ -1023,6 +1028,7 @@ class Work:
         self.dir, self.lock, self.n = os.path.join(m.runs, self.run), None, 0
         self.spent = self.changes = 0
         self.landed, self.passed, self.back, self.notes = [], [], [], []
+        self.sure = {}          # {commit: what a candidate was judged on} of those that passed
         self.plan, self.conf, self.tip, self.who = None, None, "", m.identity()
 
     def tell(self, op, **ev):
@@ -1182,8 +1188,8 @@ class Work:
             return "files as stored", f"{say(path, 80)} goes through a filter (such as Git LFS), so what is tested wouldn't be what lands"
         return None
 
-    def examine(self, c, state, split=False):
-        """Run everything the candidate needs, now. {"outcome": passed, failed, flaky, stopped, budget or gone (failed a check
+    def examine(self, c, state, split=False, also=()):
+        """Run everything the candidate needs, and `also`, now. {"outcome": passed, failed, flaky, stopped, budget or gone (failed a check
         that isn't in the list any more), "why", "check", ...}."""
         sel, began = self.selection(c, state), time.monotonic()
         c["selection"], out = sel, {"outcome": "passed", "why": "", "check": "", "tries": []}
@@ -1203,7 +1209,7 @@ class Work:
         self.spent += 1
         copy = self.copy(c["commit"])
         try:
-            c["green"] = list(dict.fromkeys([*known, *sel["checks"]]))
+            c["green"] = list(dict.fromkeys([*known, *also, *sel["checks"]]))
             for name in c["green"]:
                 said, runs = self.ask(name, copy, c["commit"], c["tree"])
                 if said == "flaky" and self.conf["flaky"] == "allow":
@@ -1252,14 +1258,14 @@ class Work:
                 "nobody's change is returned for it")
 
     def ailing(self, base):
-        """{check: why} of what a target is known to fail with these very files, and still does."""
+        """{check: why it still fails, or ""} of what a target was ever seen to fail with these very files."""
         tree = self.m.tree(base)
         known = queue(self.ctx.state())["broken"].get(f"{self.m.key} {tree}", {})
-        rows = {name: x["why"] for name, x in known.items() if name in self.conf["checks"]}
-        for name in list(rows):
+        rows = {name: x["why"] if x["now"] else "" for name, x in known.items() if name in self.conf["checks"]}
+        for name in [n for n in rows if rows[n]]:
             if self.once(name, base)["outcome"] == "passed":
                 self.tell("mended", tree=tree, commit=base, check=name, text=f"{self.target} passes the check {name} now")
-                del rows[name]
+                rows[name] = ""
         return rows
 
     def still(self, base):
@@ -1354,15 +1360,16 @@ class Work:
         self.notes += [f"Task #{m[0]} isn't done: {entries[m[0]]['why']}." for m in members if m[0] in entries and m[0] not in done]
 
     def judged(self, c, state):
-        return (self.m.new_commits(c["base"], c["commit"]), ground(state, c["members"]), f"{self.m.key} {c['tree']}", c["green"],
+        return (self.m.new_commits(c["base"], c["commit"]), ground(state, c["members"]), f"{self.m.key} {c['tree']}",
+                f"{self.m.key} {self.m.tree(c['base'])}", c["green"],
                 self.conf["flaky"] == "hold")
 
     def as_judged(self, c, state):
         """Asked once more before saying that it passes: is all of it still so?"""
         if not self.still(c["base"]):
             return False
-        now = self.ctx.state()
-        if why := altered(now, c["members"], self.where) or overtaken(now, c["members"], self.judged(c, state)):
+        c["judged"] = self.judged(c, state)
+        if why := overtaken(self.ctx.state(), c["members"], self.where, c["judged"]):
             self.moved(why)
         return not why
 
@@ -1434,10 +1441,9 @@ class Work:
                                        paths=[say(f) for f in files[:20]])
                     elif not split:
                         self.notes.append(f"Task #{i}: it conflicts with a change that goes first, in {names}. Its turn comes once that landed.")
-                # On a target that fails a check itself only what passes that check may land. Failing it there is no mark on a change.
-                if name := next((n for n in ailing if c and self.once(n, c["commit"])["outcome"] != "passed"), None):
-                    raise Stop(self.repair(name, ailing[name]))
-                r = self.examine(c, state, split) if c else {"outcome": ""}
+                r = self.examine(c, state, split, ailing) if c else {"outcome": ""}
+                if r["outcome"] == "failed" and ailing.get(r["check"]):       # only what passes it may land here, and nobody is returned
+                    raise Stop(self.repair(r["check"], ailing[r["check"]]))
                 if r["outcome"] != "failed" or len(c["order"]) == 1:
                     break
                 order, split = c["order"][:len(c["order"]) // 2], True       # the first half by itself; the rest has its turn after it
@@ -1449,8 +1455,9 @@ class Work:
                     continue
                 if not self.as_judged(c, state):
                     continue
-                self.passed.append({"commit": c["commit"], "base": base, "members": c["members"], "tasks": c["order"], "checks": c["selection"]["checks"],
+                self.passed.append({"commit": c["commit"], "base": base, "members": c["members"], "tasks": c["order"], "checks": c["green"],
                                     "widened": [say(w) for w in c["selection"]["wide"]]})
+                self.sure[c["commit"]] = c["judged"]
                 return
             stay, name = f"{numbers(c['order'])} stay in the queue: ", r["check"]
             if r["outcome"] == "budget":
@@ -1478,7 +1485,7 @@ class Work:
                 tip = self.m.fetch(self.target)
         state = self.ctx.state()
         q, plan = queue(state), self.plan or {}
-        old = [r for r in self.passed if r["base"] != tip or altered(state, r["members"], self.where)]
+        old = [r for r in self.passed if r["base"] != tip or overtaken(state, r["members"], self.where, self.sure[r["commit"]])]
         self.passed = [r for r in self.passed if r not in old]
         self.notes += [f"{numbers(r['tasks'])} passed, but {self.target} or the queue changed since. Ask again." for r in old]
         gone = {t for r in self.landed for t in r["tasks"]} | {t for r in self.passed for t in r["tasks"]} | {b["task"] for b in self.back}
@@ -1801,15 +1808,16 @@ def cmd_status(a, ctx):
     claims = [{"where": w, "by": x["by"], "since": x["since"]} for w, x in q["claims"].items() if _live(x, now)]
     words = {WAITING: "waiting", PUSHING: "being pushed", LANDED: "landed", BACK: "back to its builder"}
     lines = [f"{say(x['by'])} is merging into {x['where'].split(' ')[-1]}, for {int(now - x['since']) // 60} min" for x in claims]
-    last = {x["target"]: (x["at"][:12], n, x["why"]) for b in q["broken"].values() for n, x in b.items()}
-    lines += [f"{t} itself failed the check {n} at {at} ({say(why)}). Unless it moved, that has to be repaired first" for t, (at, n, why) in last.items()]
+    broken = {(files.split(" ")[0], x["target"], n): x for files, b in q["broken"].items() for n, x in b.items() if x["now"]}
+    lines += [f"{t} itself failed the check {n} at {x['at'][:12]} ({say(x['why'])}). Unless it moved, that has to be repaired first"
+              for (_, t, n), x in broken.items()]
     lines += [f"#{r['task']} {r['title']}: {words[r['state']]}" + (f", {say(r['why'])}" if r["why"] else "") for r in rows
               if r["state"] != LANDED or a.ids]
     lines = lines or ["Nothing is in the merge queue."]
     if c["runs"]:
         lines.append(f"This team so far: {c['landed']} landed, with {c['runs']} test runs ({counts['runs_avoided']} fewer than one each), "
                      f"{c['split_runs']} of them to find out what failed. A change waited {counts['wait_average_secs'] // 60} min on average.")
-    ctx.out({"ok": True, "entries": rows, "claims": claims, "broken": [{"target": t, "commit": at, "check": n, "why": why} for t, (at, n, why) in last.items()], "runs": q["runs"][-20:], "counts": counts}, "\n".join(lines))
+    ctx.out({"ok": True, "entries": rows, "claims": claims, "broken": [{"repo": r, "target": t, "check": n, "commit": x["at"], "why": x["why"]} for (r, t, n), x in broken.items()], "runs": q["runs"][-20:], "counts": counts}, "\n".join(lines))
     return 0
 
 
