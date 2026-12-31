@@ -546,7 +546,9 @@ class Place(unittest.TestCase):
         read = "(elsewhere `ssh birchbox cat /data/brief`)"
         for action in ("Save the output", "Run the build", "Leave results"):
             self.stays("names birchbox", task=f"{action} on birchbox {read}, under /data/out")
-        for rule in ("Do not run elsewhere.", "Don't run it elsewhere.", "Never start this elsewhere."):
+        for rule in ("Do not run elsewhere.", "Don't run it elsewhere.", "Never start this elsewhere.",
+                     "Never run the build elsewhere.", "Run only here.", "Only run the tests here.",
+                     "Don't send these results anywhere else.", "Keep this job here."):
             self.state.clear()
             self.stays("this machine", task=f"Read first, on birchbox {read}. {rule}")
 

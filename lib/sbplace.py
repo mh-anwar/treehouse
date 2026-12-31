@@ -120,8 +120,10 @@ class Late(BaseException):
 # ---------- what ties work to this machine (pure, except file lookups) ----------
 
 HERE_RE = re.compile(r"\b(?:(?:this|the current|the local|the same) (?:machine|computer|box|host|laptop)"
-                     r"|(?:run|keep|stay)(?: it| this| them)? here|start (?:it|this|them) here"
-                     r"|(?:don't|do not|never) (?:run|start|move|send|delegate)(?: it| this| them)? elsewhere"
+                     r"|(?:run|keep|stay|build|test)(?: [\w-]+){0,5} here"
+                     r"|start(?: [\w-]+){1,5} here"
+                     r"|(?:don['’]t|do not|never) (?:run|start|move|send|delegate|build|test)"
+                     r"(?: [\w-]+){0,5} (?:elsewhere|anywhere else)"
                      r"|(?:don't|do not|never|not) [^.\n]{0,40}\b(?:another|other|different)"
                      r" (?:machines?|computers?|box(?:es)?|hosts?))\b", re.I)
 LOCAL = r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])"
