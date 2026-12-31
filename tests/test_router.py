@@ -376,6 +376,10 @@ class ThreadSuccessorProtocol(unittest.TestCase):
         now = sbroutermoves._iso_ts("2026-12-22T20:05:00Z")
         for billing, message, other in (("proxy", "Usage limit reached", "ok"),
                                         ("subscription", "Usage limit reached", "out"),
+                                        ("subscription", "Opus account usage limit reached", "out"),
+                                        ("subscription", "Claude Opus: weekly limit reached for all models", "out"),
+                                        ("subscription", "You've hit your Opus usage limit", "ok"),
+                                        ("subscription", "Sonnet 4.6 limit reached", "ok"),
                                         ("subscription", "All credentials for model claude-opus-4 are cooling down", "ok")):
             with self.subTest(billing=billing, message=message), tempfile.TemporaryDirectory() as home, \
                     unittest.mock.patch.dict(os.environ, T3CODE_HOME=os.path.join(home, ".t3")):

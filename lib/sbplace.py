@@ -121,10 +121,12 @@ class Late(BaseException):
 
 HERE_RE = re.compile(r"\b(?:(?:this|the current|the local|the same) (?:machine|computer|box|host|laptop)"
                      r"|(?:run|keep|stay)(?: it| this| them)? here|start (?:it|this|them) here"
+                     r"|(?:don't|do not|never) (?:run|start|move|send|delegate)(?: it| this| them)? elsewhere"
                      r"|(?:don't|do not|never|not) [^.\n]{0,40}\b(?:another|other|different)"
                      r" (?:machines?|computers?|box(?:es)?|hosts?))\b", re.I)
 LOCAL = r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])"
-PORT_RE = re.compile(rf"(?<![\w.-]){LOCAL}:\d{{2,5}}\b|\b[a-z][\w+.-]*://(?:[^\s/@]*@)?{LOCAL}(?::\d+)?(?![\w.-])"
+PORT_RE = re.compile(rf"(?<![\w.-]){LOCAL}:\d{{2,5}}\b"
+                     rf"|\b[a-z][\w+.-]*://(?:[^\s/@]*@)?(?P<endpoint>{LOCAL}(?::\d+)?)(?![\w.-])"
                      rf"|\b(?:on|at|to|from) {LOCAL}(?![\w.-]*\w)", re.I)
 PATH_RE = re.compile(r"(?<![\w./~@-])(~/|/)([\w.@+~-][\w.@+~/-]*)")
 QUOTED_RE = re.compile(r"([\"'`])(~/|/)([^\"'`\n]* [^\"'`\n]*)\1")     # a path with spaces
@@ -141,7 +143,8 @@ def read_far(names):
     host = "(?:" + "|".join(map(re.escape, names)) + ")"
     read = r"(?:cat|head|tail|ls|grep|rg)(?: (?!-)[\w.@+~/-]{1,120}){1,4}`"
     return re.compile(
-        rf"\bon (?P<source>{host}) \(elsewhere `ssh (?P=source) {read}\)(?:,? (?:under|in|at) (?:~/|/)[\w.@+~/-]+)?"
+        rf"\bread(?: first)?,? on (?P<source>{host}) \(elsewhere `ssh (?P=source) {read}\)"
+        rf"(?:,? (?:under|in|at) (?:~/|/)[\w.@+~/-]+)?"
         rf"|\b(?:elsewhere|from another (?:machine|computer|host))[:,]? (?:read (?:it |them )?with )?`ssh {host} {read}", re.I)
 
 
@@ -156,6 +159,9 @@ def text_ties(text, names, home, own=(), exists=os.path.lexists):
     if HERE_RE.search(text):
         return "the task is about this machine"
     if m := PORT_RE.search(text):
+        # Placement reasons are logged. Only copy the local address from a URL.
+        if m["endpoint"]:
+            return f"the task uses a service on {m['endpoint']}"
         return f"the task uses {m.group(0)}"
     # A path that rewrite() would make relative to the new checkout would break the remote command.
     text = read_far(names).sub(lambda m: m[0] if localize(m[0], own, home) != m[0] else " ", text)
@@ -1010,6 +1016,20 @@ def sent(home):
         return []
 
 
+def without_urls(text):
+    """Keep credentials, query strings and fragments out of placement history."""
+    return re.sub(r"\b[a-z][\w+.-]*://\S*", "[URL]", text, flags=re.I)
+
+
+def log_title(inp):
+    return without_urls(str(inp.get("title") or ""))[:80]
+
+
+def log_entry(entry):
+    # Also cover reasons from older releases when displaying or rotating the log.
+    return {k: without_urls(v) if k in ("title", "why") and isinstance(v, str) else v for k, v in entry.items()}
+
+
 def read_log(home, n=LOG_KEEP):
     try:
         with open(os.path.join(home, LOG_REL)) as f:
@@ -1023,7 +1043,7 @@ def read_log(home, n=LOG_KEEP):
         except ValueError:
             continue
         if isinstance(e, dict) and isinstance(e.get("ts"), (int, float)):
-            out.append(e)
+            out.append(log_entry(e))
     return out
 
 
@@ -1031,7 +1051,7 @@ def write_log(home, entry):
     path = os.path.join(home, LOG_REL)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
-        f.write(json.dumps(entry) + "\n")
+        f.write(json.dumps(log_entry(entry)) + "\n")
     if os.path.getsize(path) > 400 * LOG_KEEP * 2:
         keep = read_log(home)
         tmp = f"{path}.tmp-{os.getpid()}"
@@ -1676,7 +1696,7 @@ def place(event, w, store, now):
     said = said_in(tool, inp, tool != "create_threads" and w.dry_run())
     work, here, book, settled = work_of(event, tool, inp, said), w.here(), w.ledger(), {"seen": set(), "marks": {}, "refused": [], "held": None}
     w.work = work if work["request"] or work["block"] else None
-    plain = {"ts": now, "tool": tool, "title": str(inp.get("title") or "")[:80], "from": here, "to": "", "session": str(event.get("session_id") or "")[:40]}
+    plain = {"ts": now, "tool": tool, "title": log_title(inp), "from": here, "to": "", "session": str(event.get("session_id") or "")[:40]}
 
     if work["request"]:
         plain["request"] = work["request"]       # may_run_here looks for it in the log
@@ -1883,7 +1903,7 @@ def _place(event, w, store, now, said):
     very task that were refused."""
     tool, inp, codex = call_of(event)
     here = w.here()
-    entry = {"ts": now, "tool": tool, "title": str(inp.get("title") or "")[:80], "from": here, "to": here,
+    entry = {"ts": now, "tool": tool, "title": log_title(inp), "from": here, "to": here,
              "session": str(event.get("session_id") or "")[:40]}
     if tool == "create_threads" and isinstance(inp.get("threads"), list):
         entry["n"] = len(inp["threads"])
@@ -2428,7 +2448,7 @@ def run_hook(sb, cfg, user, home, stdin, leave=os._exit):
         inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
         said = "took too long" if isinstance(ex, Late) else f"after an error ({type(ex).__name__})"
         entry = {"ts": now, "tool": str(event.get("tool_name") or "").rsplit("__", 1)[-1][-40:], "from": "", "to": "",
-                 "title": str(inp.get("title") or "")[:80],
+                 "title": log_title(inp),
                  "why": sbstarts.NO_TIME[0] if out else "took too long, started here" if isinstance(ex, Late) else f"started here {said}"}
         if out:
             entry["duplicate"] = True

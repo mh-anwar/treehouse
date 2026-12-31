@@ -49,7 +49,10 @@ DEAD_PHRASES = ("plan has ended", "payment is past due", "past due", "subscripti
 QUOTA_PHRASES = ("usage limit", "quota for this period", "reached your", "rate limit exceeded",
                  "weekly limit", "5-hour", "5 hour", "out of usage", "resource_exhausted", "quota_exceeded")
 MODEL_SCOPED_PHRASES = ("third-party", "switch to gemini", "model_quota_exceeded")
-MODEL_LIMIT = re.compile(r"\b(?:opus|sonnet|haiku|fable)\b[^.\n]{0,20}\blimit|credentials for model ", re.I)
+# A provider may prefix an account-wide refusal with the selected model.
+# Narrow only when the limit itself names the model.
+MODEL_LIMIT = re.compile(r"\b(?:opus|sonnet|haiku|fable)(?:[ -]\d+(?:[.-]\d+)*)? (?:usage |rate )?limit\b"
+                         r"|\bcredentials for model ", re.I)
 
 
 def _iso_ts(v):

@@ -542,6 +542,14 @@ class Place(unittest.TestCase):
             self.assertIn(why, p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", exists=lambda path: True), text)
         self.assertIn("names birchbox", p.text_ties("Elsewhere `ssh birchbox cat ~/shop/a`", ["birchbox"], "/home/ada", [ROOT]))
 
+    def test_ssh_read_cannot_override_an_explicit_destination(self):
+        read = "(elsewhere `ssh birchbox cat /data/brief`)"
+        for action in ("Save the output", "Run the build", "Leave results"):
+            self.stays("names birchbox", task=f"{action} on birchbox {read}, under /data/out")
+        for rule in ("Do not run elsewhere.", "Don't run it elsewhere.", "Never start this elsewhere."):
+            self.state.clear()
+            self.stays("this machine", task=f"Read first, on birchbox {read}. {rule}")
+
     def test_nobody_is_asked_without_a_reason_to(self):
         self.stays("this machine", task="Run it on this machine")                 # it has room itself
         w = self.full(links={})
@@ -661,8 +669,8 @@ class Place(unittest.TestCase):
                           ("Look at /tmp/shot.png", "/tmp/shot.png"), ("Load $HOME/data/big.csv", "~/data/big.csv"),
                           ("Load ${HOME}/data/big.csv", "big.csv"), ("open file:///home/ada/data/big.csv", "big.csv"),
                           ("csv:/home/ada/data/big.csv", "big.csv"), ("cat '/home/ada/my notes.txt'", "my notes.txt"),
-                          ("DB_URL=postgres://u:p@localhost/shop", "postgres://u:p@localhost"),
-                          ("curl http://localhost/cart", "http://localhost"), ("Port 3000 on localhost.", "on localhost"),
+                          ("DB_URL=postgres://u:p@localhost/shop", "localhost"),
+                          ("curl http://localhost/cart", "localhost"), ("Port 3000 on localhost.", "on localhost"),
                           ("Redis is at [::1]", "at [::1]"), ("Keep it on the same machine", "this machine"),
                           ("Don't move this to another machine", "this machine"), ("Run it here.", "this machine")):
             self.assertIn(why, p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", exists=have.__contains__), text)
@@ -673,6 +681,21 @@ class Place(unittest.TestCase):
         self.stays("names elmbox", task="Deploy to elmbox")
         self.stays("isn't committed", task=f"Follow {TREE}/notes.md")
         self.stays("isn't committed", task="Follow ~/shop/notes.md")
+
+    def test_local_url_secrets_are_absent_from_placement_reasons_and_logs(self):
+        for address in ("localhost", "127.0.0.1:4000", "[::1]:5432"):
+            task = f"Test postgres://sample-user:sample-pass@{address}/sample-db?key=sample-key#sample-link"
+            self.stays(address, self.full(), title=task, task=task)
+            self.assertNotIn("sample-", json.dumps(self.log))
+        with tempfile.TemporaryDirectory(dir=sbtestenv.TMP) as home:
+            row = {"ts": 1, "title": task, "why": f"the task uses {task}"}
+            p.write_log(home, row)
+            with open(os.path.join(home, p.LOG_REL), "r+") as f:
+                self.assertNotIn("sample-", f.read())
+                f.write(json.dumps(row) + "\n")  # an older, unredacted entry
+            rows = p.read_log(home)
+            self.assertEqual(len(rows), 2)
+            self.assertNotIn("sample-", json.dumps(rows))
 
     def test_localize(self):
         self.assertEqual(p.localize(f"cd {TREE} && cat ~/shop/a/b.py; ls {ROOT}. {ROOT}-old/x", [TREE, ROOT], "/home/ada"),
