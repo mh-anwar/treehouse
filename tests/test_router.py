@@ -328,6 +328,7 @@ class ThreadSuccessorProtocol(unittest.TestCase):
         os.makedirs(ud, exist_ok=True)
         con = sqlite3.connect(os.path.join(ud, "statev2.sqlite"))
         con.executescript("""
+            BEGIN;
             CREATE TABLE effect_sql_migrations (migration_id INTEGER, created_at TEXT, name TEXT);
             INSERT INTO effect_sql_migrations VALUES (164, '2026-12-22', 'v164');
             CREATE TABLE orchestration_v2_projection_threads (
