@@ -40,6 +40,7 @@ the account's own fed SSH login) so one agents.db holds every machine. Stdlib on
 """
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -1042,11 +1043,11 @@ def ingest_t3(con, home, box, h, deadline=None, known=None):
         was[sid.split(":", 2)[-1]] = b
     try:
         t3 = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-        rows = _t3_rows(t3, since)
     except sqlite3.Error as e:
         print(f"me t3: {e!r}", file=sys.stderr)
         return rep
     try:
+        rows = _t3_rows(t3, since)
         for tid, title, prov, created, updated, archived, deleted, cwd, native in rows:
             if not _left(deadline):
                 rep["partial"] = True
@@ -1196,13 +1197,13 @@ def export_since(home, since, box=None):
     """JSON lines of this machine's sessions updated after `since` (with messages incl. thinking, tool calls and their
     full compressed input/output as base64 "input_z"/"output_z"), for `box me pull`. Opens read-write so an
     agents.db from before this version gets its new tables first."""
-    con = connect(db_path(home))
-    con.row_factory = sqlite3.Row
-    box = box or socket.gethostname()
-    h = hider(home)
-    ids = [i for i, in con.execute("SELECT id FROM sessions WHERE box=? AND updated>? ORDER BY updated", (box, since))]
-    for sid in ids:
-        yield json.dumps(_outgoing(con, h, sid), ensure_ascii=False)
+    with contextlib.closing(connect(db_path(home))) as con:
+        con.row_factory = sqlite3.Row
+        box = box or socket.gethostname()
+        h = hider(home)
+        ids = [i for i, in con.execute("SELECT id FROM sessions WHERE box=? AND updated>? ORDER BY updated", (box, since))]
+        for sid in ids:
+            yield json.dumps(_outgoing(con, h, sid), ensure_ascii=False)
 
 
 SESSION_COLS = ["id", "box", "agent", "session", "parent", "path", "cwd", "title", "model", "started", "ended",
@@ -1248,29 +1249,28 @@ def _blocks(con, sid):
 
 
 def export_parts(home, since, box, inp, out):
-    con = connect(db_path(home))
-    con.row_factory = sqlite3.Row
-    # one snapshot for the hashes and the rows: an indexing pass in between can't mix two versions of a session
-    con.execute("BEGIN")
-    ids = [r[0] for r in con.execute("SELECT id FROM sessions WHERE box=? AND updated>? ORDER BY updated",
-                                     (box or socket.gethostname(), since))]
-    for sid in ids:
-        out.write(json.dumps([sid, _blocks(con, sid)]) + "\n")
-    out.write("\n")
-    out.flush()
-    want = json.loads(inp.readline() or "{}")
-    h = hider(home)
-    for sid in ids:
-        d = _outgoing(con, h, sid) if want.get(sid) else dict(con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
-        msgs, tools = d.pop("messages", []), d.pop("tools", [])
-        d["title"], d["cwd"], d["path"] = h.hide(d["title"]), h.hide(d["cwd"]), h.hide(d["path"])
-        d["blocks"] = {}
-        for k in want.get(sid) or []:
-            d["blocks"][k] = {"messages": [m for m in msgs if m["seq"] // BLOCK == int(k)],
-                              "tools": [t for t in tools if t["seq"] // BLOCK == int(k)]}
-        out.write(json.dumps(d, ensure_ascii=False) + "\n")
-    out.flush()
-    con.close()
+    with contextlib.closing(connect(db_path(home))) as con:
+        con.row_factory = sqlite3.Row
+        # one snapshot for the hashes and the rows: an indexing pass in between can't mix two versions of a session
+        con.execute("BEGIN")
+        ids = [r[0] for r in con.execute("SELECT id FROM sessions WHERE box=? AND updated>? ORDER BY updated",
+                                         (box or socket.gethostname(), since))]
+        for sid in ids:
+            out.write(json.dumps([sid, _blocks(con, sid)]) + "\n")
+        out.write("\n")
+        out.flush()
+        want = json.loads(inp.readline() or "{}")
+        h = hider(home)
+        for sid in ids:
+            d = _outgoing(con, h, sid) if want.get(sid) else dict(con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+            msgs, tools = d.pop("messages", []), d.pop("tools", [])
+            d["title"], d["cwd"], d["path"] = h.hide(d["title"]), h.hide(d["cwd"]), h.hide(d["path"])
+            d["blocks"] = {}
+            for k in want.get(sid) or []:
+                d["blocks"][k] = {"messages": [m for m in msgs if m["seq"] // BLOCK == int(k)],
+                                  "tools": [t for t in tools if t["seq"] // BLOCK == int(k)]}
+            out.write(json.dumps(d, ensure_ascii=False) + "\n")
+        out.flush()
 
 
 def import_parts(con, src, reply, h):
@@ -1336,8 +1336,15 @@ def _pull_one(con, h, dest, since, ssh_opts):
         p.wait()
     if p.returncode == 2:      # an older treehouse there doesn't know --parts: whole sessions
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        n = import_lines(con, p.stdout, h)
-        p.wait()
+        try:
+            with contextlib.closing(p.stdout):
+                n = import_lines(con, p.stdout, h)
+        finally:
+            try:
+                p.wait(30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
     if p.returncode:
         raise ValueError(f"exit {p.returncode}")
     if isinstance(n, Exception):
