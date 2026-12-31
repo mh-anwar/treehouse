@@ -331,7 +331,7 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     except ValueError as e:
         return fail(st, now, str(e))
     m = REST_URL_RE.fullmatch(repo)
-    if m and not reachable(m["ip"], m["port"]):
+    if m and not reachable_soon(m["ip"], m["port"]):
         # fail fast: restic itself would keep retrying a closed port for minutes
         return fail(st, now, f"{where(repo)} isn't answering at {m["ip"]}:{m["port"]}; trying again next hour "
                              f"(if its address changed: box backup to {where(repo)} again)")
@@ -1658,6 +1658,29 @@ def reachable(host, port, timeout=5):
         return True
     except OSError:
         return False
+
+
+BOOT_GRACE = 300  # seconds after startup a keeper that isn't answering is waited for: Wi-Fi and Tailscale come up late
+
+
+def uptime(path="/proc/uptime"):
+    try:
+        with open(path) as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return BOOT_GRACE  # unknown: as if the machine had been up a while
+
+
+def reachable_soon(host, port, up=None, sleep=None, every=10):
+    """reachable(), but right after startup (a backup the timer missed runs then) it waits until BOOT_GRACE for this
+    machine's network: before Wi-Fi and Tailscale are up every keeper looks down. Later it answers at once."""
+    up, sleep = up or uptime, sleep or time.sleep
+    while True:
+        if reachable(host, port):
+            return True
+        if up() >= BOOT_GRACE:
+            return False
+        sleep(every)
 
 
 def parse_key(line):

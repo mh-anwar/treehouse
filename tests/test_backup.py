@@ -266,7 +266,8 @@ class Base(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         names = ("PASS_FILE", "STATE", "EXTRA_EXCLUDES", "REMOTE_FILE", "SERVE_ETC", "SERVE_DROPIN", "SERVE_STATE",
                  "REST_SERVER", "SERVE_LIB", "SERVE_CACHE", "SEEN_FILE", "SERVE_LOCK", "HTPASSWD", "SERVE_DROPINS",
-                 "same_drive_as_system", "check_serve_dir", "serve_ids", "reachable", "this_machine", "own_tree")
+                 "same_drive_as_system", "check_serve_dir", "serve_ids", "reachable", "this_machine", "own_tree",
+                 "uptime")
         self.saved = {n: getattr(bk, n) for n in names}
         self.saved_sb = (sb.log_event, sb.CONF_PATH, sb.tailscale_ip4, bk.shutil.which)
         for n in names[:12]:
@@ -281,6 +282,7 @@ class Base(unittest.TestCase):
         bk.serve_ids = lambda run=None: (os.getuid(), os.getgid())
         self.up = True
         bk.reachable = lambda host, port, timeout=5: self.up
+        bk.uptime = lambda: 86400.0  # up a day: a keeper that isn't answering fails at once
         self.me = "oakbox"
         bk.this_machine = lambda: self.me
         bk.shutil.which = lambda x: "/usr/bin/restic"
@@ -327,9 +329,31 @@ class RemoteSource(Base):
     def test_rest_fails_fast_when_the_keeper_is_down(self):
         self.remote()
         self.up = False
+        clock = [60.0]                                          # right after startup: waits, then gives up
+        bk.uptime = lambda: clock[0]
+        with mock.patch.object(bk.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            self.assertEqual(self.go(self.URL), 1)
+        self.assertEqual(clock[0], bk.BOOT_GRACE)
+        bk.uptime = lambda: 86400.0
         self.assertEqual(self.go(self.URL), 1)
         self.assertEqual(self.run.calls, [])                    # restic never started (it would retry for minutes)
         self.assertIn("isn't answering", json.loads(rd(bk.STATE))["error"])
+
+    def test_right_after_startup_it_waits_for_the_network(self):
+        """A backup the timer missed runs at startup, before Wi-Fi and Tailscale are up: every keeper looked down."""
+        clock, answers = [40.0], iter([False, False, True])
+
+        def wait(s):
+            clock[0] += s
+        bk.reachable = lambda host, port, timeout=5: next(answers)
+        self.assertTrue(bk.reachable_soon("100.64.0.2", 8484, up=lambda: clock[0], sleep=wait))
+        self.assertEqual(clock[0], 60.0)                       # two waits, then it answered
+        bk.reachable = lambda host, port, timeout=5: False
+        self.assertFalse(bk.reachable_soon("100.64.0.2", 8484, up=lambda: clock[0], sleep=wait))
+        self.assertEqual(clock[0], bk.BOOT_GRACE)              # gave up when the startup grace ended
+        waited = []
+        self.assertFalse(bk.reachable_soon("100.64.0.2", 8484, up=lambda: 86400.0, sleep=waited.append))
+        self.assertEqual(waited, [])                            # up a day: no wait at all
 
     def test_a_keepers_prune_lock_is_recorded_so_the_alert_waits_it_out(self):
         self.remote()
