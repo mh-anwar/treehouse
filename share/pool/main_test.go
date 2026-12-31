@@ -174,3 +174,38 @@ func TestAllRateLimitedWithHold(t *testing.T) {
 		}
 	}
 }
+
+func TestCompleteEventBeforeCommit(t *testing.T) {
+	pad := strings.Repeat("x", 9000)
+	success := "event: message_start\r\ndata: {\"type\":\"message_start\",\"text\":\"" + pad + "\"}\r\n\r\n"
+	failure := "event:error\ndata: {}\n\n"
+	for _, tc := range []struct {
+		name, input, prefix string
+	}{
+		{"long comment and error", ":" + pad + "\n\n" + failure, ""},
+		{"long error", "data: {\"detail\":\"" + pad + "\",\"type\":\"error\"}\n\n", ""},
+		{"ping field", "data: {}\nevent: ping\n\n" + failure, ""},
+		{"split error", "data: {\r\ndata: \"type\": \"error\"}\r\n\r\n", ""},
+		{"no delimiter", "data: {\"type\":\"message_start\"}\n", ""},
+		{"too large", ":" + strings.Repeat("x", 1<<20) + "\n\n" + success, ""},
+		{"message then error", success + failure, success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &http.Response{Body: io.NopCloser(strings.NewReader(tc.input)), Header: http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}}}
+			prefix, tail, err := firstResponse(res)
+			if tc.prefix == "" {
+				if err == nil || len(prefix) > 0 {
+					t.Fatalf("committed %d bytes before a complete message", len(prefix))
+				}
+				return
+			}
+			if err != nil || string(prefix) != tc.prefix {
+				t.Fatalf("wrong boundary at %d bytes: %v", len(prefix), err)
+			}
+			rest, err := io.ReadAll(tail)
+			if err != nil || string(prefix)+string(rest) != tc.input {
+				t.Fatal("lost streaming bytes")
+			}
+		})
+	}
+}

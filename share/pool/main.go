@@ -264,34 +264,55 @@ func (p *pool) messages(w http.ResponseWriter, r *http.Request) {
 // headers. Once a message starts, never replay the request.
 func firstResponse(r *http.Response) ([]byte, io.Reader, error) {
 	br := bufio.NewReader(r.Body)
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "text/event-stream") {
+	if !strings.EqualFold(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]), "text/event-stream") {
 		_, err := br.Peek(1)
 		return nil, br, err
 	}
-	var prefix bytes.Buffer
-	for prefix.Len() < 1<<20 {
-		line, err := br.ReadSlice('\n')
-		prefix.Write(line)
-		if errors.Is(err, bufio.ErrBufferFull) {
-			return prefix.Bytes(), br, nil
+	const maxPrefix = 1 << 20
+	var prefix, data bytes.Buffer
+	var event string
+	for prefix.Len() < maxPrefix {
+		// ReadSlice may split a line, including a comment, in the middle of
+		// a field. Retain the original bytes and parse only complete lines.
+		start := prefix.Len()
+		for {
+			part, err := br.ReadSlice('\n')
+			if len(part) > maxPrefix-prefix.Len() {
+				return nil, nil, errors.New("initial event too large")
+			}
+			prefix.Write(part)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, bufio.ErrBufferFull) {
+				return nil, nil, err
+			}
 		}
-		if err != nil {
-			return nil, nil, err
+		line := bytes.TrimSuffix(bytes.TrimSuffix(prefix.Bytes()[start:], []byte("\n")), []byte("\r"))
+		if len(line) > 0 {
+			field, value, _ := bytes.Cut(line, []byte(":"))
+			value = bytes.TrimPrefix(value, []byte(" "))
+			switch string(field) {
+			case "event":
+				event = string(value)
+			case "data":
+				data.Write(value)
+				data.WriteByte('\n')
+			}
+			continue
 		}
-		s := strings.TrimSpace(string(line))
-		if s == "event: error" {
+		// A blank line ends the event. Its type can come after the data.
+		var e struct{ Type string }
+		body := bytes.TrimSpace(data.Bytes())
+		_ = json.Unmarshal(body, &e)
+		if event == "error" || e.Type == "error" {
 			return nil, nil, errors.New("stream error")
 		}
-		if strings.HasPrefix(s, "data:") {
-			var e struct{ Type string }
-			json.Unmarshal([]byte(strings.TrimSpace(s[5:])), &e)
-			if e.Type == "error" {
-				return nil, nil, errors.New("stream error")
-			}
-			if e.Type != "ping" {
-				return prefix.Bytes(), br, nil
-			}
+		if len(body) > 0 && event != "ping" && e.Type != "ping" {
+			return prefix.Bytes(), br, nil
 		}
+		data.Reset()
+		event = ""
 	}
 	return nil, nil, errors.New("no initial event")
 }
