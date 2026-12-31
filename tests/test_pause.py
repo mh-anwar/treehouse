@@ -140,6 +140,64 @@ class Base(unittest.TestCase):
         return FakeT3(d.name, **kw)
 
 
+class LimitLookup(Base):
+    def look(self, m):
+        queries, real = [], sbroutermoves._open_ro
+
+        def traced(path):
+            con = real(path)
+            con.set_trace_callback(queries.append)
+            return con
+        with unittest.mock.patch.object(sbroutermoves, "_open_ro", traced):
+            look = sbpause.Look(m.home, NOW)
+        return look, [q for q in queries if "projection_turn_items" in q]
+
+    def test_no_recent_failure_skips_items_but_a_direct_check_can_see_an_old_limit(self):
+        m = self.machine()
+        old = m.run("parent", at=NOW - sbpause.LOOK_BACK - H)
+        m.run("parent", "completed", n=2)
+        look, queries = self.look(m)
+        self.assertEqual(queries, [])
+        self.assertEqual(look.newest["parent"]["status"], "completed")
+        self.assertIn(old, sbpause.Look(m.home, NOW, "parent").limits)
+
+    def test_searches_by_failed_run_even_in_a_thread_with_a_long_history(self):
+        m = self.machine()
+        m.sql("""INSERT INTO orchestration_v2_projection_turn_items
+                 WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000)
+                 SELECT 'parent','old-'||x,1,'error','failed','{}' FROM n;""")
+        ids = {m.run("parent"), m.run("other'")}
+        for columns in ("run_id, ordinal", "thread_id, run_id, ordinal"):
+            with self.subTest(columns):
+                m.sql(f"DROP INDEX IF EXISTS by_run; CREATE INDEX by_run ON orchestration_v2_projection_turn_items ({columns})")
+                look, queries = self.look(m)
+                self.assertEqual(set(look.limits), ids)
+                self.assertEqual(len(queries), 1)
+                plan = m.one("EXPLAIN QUERY PLAN " + queries[0])[3]
+                self.assertIn("SEARCH", plan)
+                self.assertIn("run_id=?", plan)
+
+    def test_more_failed_runs_than_fit_in_one_query(self):
+        m = self.machine()
+        m.sql(f"""INSERT INTO orchestration_v2_projection_runs
+                  WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<501)
+                  SELECT 'r'||x,'parent',x,'failed','{iso(NOW)}','{iso(NOW)}','claudeAgent','{{}}' FROM n;
+                  INSERT INTO orchestration_v2_projection_turn_items
+                  SELECT thread_id,run_id,1,'error','failed','{{"failure":{{"class":"usage_limit"}}}}' FROM orchestration_v2_projection_runs;""")
+        look, queries = self.look(m)
+        self.assertEqual(len(look.limits), 501)
+        self.assertEqual(len(queries), 2)
+
+    def test_only_the_right_thread_and_root_count_without_an_index(self):
+        m = self.machine()
+        rid = m.run("parent", rootNodeId="root")
+        m.sql("UPDATE orchestration_v2_projection_turn_items SET thread_id = 'elsewhere'")
+        for payload in ("{oops", '{"nodeId":"child","failure":{"class":"usage_limit"}}', '{"failure":{"class":"other"}}'):
+            m.sql("INSERT INTO orchestration_v2_projection_turn_items VALUES ('parent',?,2,'error','failed',?)", rid, payload)
+        for thread in ("", "parent"):
+            self.assertEqual(sbpause.Look(m.home, NOW, thread).limits, {})
+
+
 class CallingOff(Base):
     def sweep(self, m, **kw):
         return sbpause.sweep(m.home, NOW, t3=m.t3, **kw)

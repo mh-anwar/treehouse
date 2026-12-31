@@ -116,6 +116,50 @@ class DbWork(unittest.TestCase):
         self.assertAlmostEqual(last_work, self.now - 3600, delta=2)
         self.assertAlmostEqual(last_client, self.now - 5400, delta=2)
 
+    def test_active_maintenance_does_not_read_history(self):
+        self.con.executescript("""
+            CREATE INDEX live_runs ON orchestration_v2_projection_runs(status,run_id)
+              WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting');
+            CREATE TABLE orchestration_v2_projection_provider_turns(status, started_at, completed_at);
+            CREATE INDEX live_turns ON orchestration_v2_projection_provider_turns(started_at)
+              WHERE status IN ('starting','running','waiting');
+            CREATE INDEX live_tools ON orchestration_v2_projection_turn_items(turn_item_id)
+              WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
+              AND status IN ('pending', 'running', 'waiting');
+        """)
+        for table, values in (
+            ("runs", "('r','queued',?,NULL)"),
+            ("provider_turns", "('running',?,NULL)"),
+            ("turn_items", "('i','dynamic_tool','running',?)"),
+        ):
+            with self.subTest(table=table):
+                self.con.execute(f"INSERT INTO orchestration_v2_projection_{table} VALUES {values}",
+                                 (iso(self.now - 60),))
+                self.con.commit()
+                observed = []
+                reader = sqlite3.connect(self.db)
+                reader.set_trace_callback(observed.append)
+                with mock.patch.object(sqlite3, "connect", return_value=reader):
+                    why, seen, _ = box.t3_db_work(self.db, self.now, first_busy=True)
+                self.assertTrue(why)
+                self.assertEqual(seen, self.now)
+                self.assertFalse(any("max(" in sql or "rowid IN" in sql for sql in observed))
+                self.assertTrue(all("USING" in self.con.execute("EXPLAIN QUERY PLAN " + sql).fetchone()[3]
+                                    for sql in observed if sql.startswith("SELECT")))
+                self.con.execute(f"DELETE FROM orchestration_v2_projection_{table} WHERE status IN ('running','queued')")
+
+    def test_unfamiliar_tool_state_is_still_busy_without_a_live_index_hit(self):
+        self.con.execute("CREATE INDEX tool_cover ON orchestration_v2_projection_turn_items(type,status)")
+        self.con.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('i','subagent','resuming',?)",
+                         (iso(self.now - 60),))
+        self.con.commit()
+        self.assertIn("a command, tool or subagent is running",
+                      box.t3_db_work(self.db, self.now, first_busy=True)[0])
+
+    def test_quiet_fallback_keeps_timestamps(self):
+        self.assertEqual(box.t3_db_work(self.db, self.now, first_busy=True),
+                         box.t3_db_work(self.db, self.now))
+
     def test_running_turn_subagent_and_due_task(self):
         self.con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('b', 'running', ?, NULL)",
                          (iso(self.now - 60),))
@@ -183,7 +227,7 @@ class Tick(unittest.TestCase):
         patches = {
             "shutil": box.shutil, "t3_ports": lambda: st["ports"], "is_t3_owner": lambda: st["owner"],
             "t3_env": lambda: ("100.64.0.5", 20000, {"T3CODE_PORT": "20099"}),
-            "t3_up": lambda h, e: st["up"], "t3_db_work": lambda now=None: (list(st["work"]), st["last_work"],
+            "t3_up": lambda h, e: st["up"], "t3_db_work": lambda now=None, first_busy=False: (list(st["work"]), st["last_work"],
                                                                            st["last_client"]),
             "t3_proc_work": lambda: list(st["proc"]), "t3_db_state": lambda: (False, st["scheduled"]),
             "t3_running_version": lambda: st["version"], "t3_write_units": lambda h, e: False,

@@ -661,11 +661,12 @@ class Busy(unittest.TestCase):
     def test_box_busy(self):
         box = sbtestenv.load_box()
         import sbboxt3tick
-        with mock.patch.object(sbboxt3tick, "t3_db_work", lambda: (["a subagent is running", "an agent is waiting for an answer",
-                                                                        "a scheduled task is due"], 0, 0)), \
+        with mock.patch.object(sbboxt3tick, "t3_db_work", return_value=(["a subagent is running", "an agent is waiting for an answer",
+                                                                        "a scheduled task is due"], 0, 0)) as work, \
                 mock.patch.object(sbboxt3tick, "t3_proc_work", lambda: ["a program is running in a T3 terminal"]), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             sbboxt3tick.cmd_busy(None)
+            work.assert_called_once_with(first_busy=True)
         self.assertEqual(out.getvalue().strip(), '["a subagent is running"]')
         self.assertTrue(box)
 
