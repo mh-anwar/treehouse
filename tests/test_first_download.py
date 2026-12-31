@@ -25,8 +25,10 @@ class Retry(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.note, self.done = os.path.join(d.name, "tools-retry"), os.path.join(d.name, "tools.json")
+        self.uv_install = mock.Mock()
         quiet = {"node_major": lambda c: "", "go_line": lambda c: "", "t3_policy": lambda c, d: None, "versions": dict,
                  "agent_status": dict, "npm_extras_install": lambda d: None, "rest_server_wanted": lambda c: False,
+                 "uv_install": self.uv_install,
                  "account_kinds": lambda c: [], "vuln_scan": lambda c: "", "TOOLS_RETRY": self.note, "TOOLS_JSON": self.done}
         for k, v in quiet.items():
             p = mock.patch.object(tools, k, v)
@@ -37,15 +39,32 @@ class Retry(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def run_it(self, fn, fails):
+    def run_it(self, fn, fails, cfg=CFG, uv_path=None):
         def sync(cfg, dry, errors):
             errors += ["claude: no network"] if fails else []
-        with mock.patch.object(tools, "sync_agents", sync):
+        with mock.patch.object(tools, "sync_agents", sync), mock.patch.object(tools.shutil, "which", return_value=uv_path):
             try:
-                fn(CFG, argparse.Namespace(dry_run=False))
+                fn(cfg, argparse.Namespace(dry_run=False))
                 return 0
             except SystemExit as e:
                 return e.code
+
+    def test_uv_install_and_nightly_update(self):
+        for setting, path, install, update in (
+            ("0", None, False, False),
+            ("0", "/usr/local/bin/uv", False, False),
+            ("1", None, True, False),
+            ("1", "/usr/local/bin/uv", False, True),
+            ("1", "/usr/bin/uv", False, False),
+        ):
+            for fn, expected in ((tools.cmd_install, install), (tools.cmd_update, update)):
+                with self.subTest(command=fn.__name__, setting=setting, path=path):
+                    self.uv_install.reset_mock()
+                    self.assertEqual(self.run_it(fn, False, {**CFG, "TOOLS_UV": setting}, path), 0)
+                    if expected:
+                        self.uv_install.assert_called_once_with(False)
+                    else:
+                        self.uv_install.assert_not_called()
 
     def test_failed_then_complete(self):
         self.assertEqual(self.run_it(tools.cmd_install, True), 1)

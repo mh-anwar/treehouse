@@ -1536,7 +1536,7 @@ def cmd_update(cfg, a):
         steps.insert(0, ("Node.js", lambda: print("    " + node_install(cfg, False))))
     if go_line(cfg):
         steps.append(("Go", lambda: print("    " + go_install(cfg, False))))
-    if shutil.which("uv") and os.path.dirname(shutil.which("uv")) == "/usr/local/bin":
+    if cfg.get("TOOLS_UV", "1") == "1" and shutil.which("uv") == "/usr/local/bin/uv":
         steps.append(("uv", lambda: uv_install(False)))
     if str(cfg.get("TOOLS_GH", "1")).strip().lower() not in ("0", "no", "off", ""):
         steps.append(("GitHub CLI (gh)", lambda: print("    " + gh_install(cfg, False))))
