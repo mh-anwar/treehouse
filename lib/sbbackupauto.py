@@ -755,7 +755,7 @@ def copy_t3(cfg, run=subprocess.run):
     return out
 
 
-def copy_db(src, dst):
+def copy_db(src, dst, *, yield_io=None):
     """As the account: src's content into dst with SQLite's online backup; nothing to do when src hasn't changed."""
     def changed(p):
         try:
@@ -779,7 +779,19 @@ def copy_db(src, dst):
     a = sqlite3.connect(f"file:{urllib.parse.quote(src)}?mode=ro", uri=True, timeout=30)
     b = sqlite3.connect(tmp)
     try:
-        a.backup(b)
+        if yield_io is None or a.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            a.backup(b)
+        else:
+            # Pin one read snapshot across backup steps. Without this, writes from
+            # an active chat can restart a stepped backup indefinitely. Never
+            # pause a rollback-journal reader that would block the writer.
+            a.execute("BEGIN")
+            a.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            pages = max(1, (4 << 20) // a.execute("PRAGMA page_size").fetchone()[0])
+            def progress(status, remaining, total):
+                if status == sqlite3.SQLITE_OK and remaining:
+                    yield_io()
+            a.backup(b, pages=pages, progress=progress)
     finally:
         b.close()
         a.close()

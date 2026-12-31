@@ -17,8 +17,44 @@ import sbbackupauto as backup  # noqa: E402
 import sbt3standby as standby  # noqa: E402
 
 
+class Priority(unittest.TestCase):
+    def test_priority_is_optional_and_never_promotes_idle_work(self):
+        with mock.patch.object(standby.subprocess, "run") as run:
+            run.return_value.stdout = b"idle"
+            standby._background_io()
+            self.assertEqual(run.call_count, 1)
+            run.return_value.stdout = b"none: prio 0"
+            standby._background_io()
+            self.assertEqual(run.call_args.args[0], ["ionice", "-c", "2", "-n", "7", "-p", str(os.getpid())])
+            run.side_effect = FileNotFoundError()
+            standby._background_io()
+
+    def test_no_delay_on_healthy_drives_and_bounded_delay_on_stalls(self):
+        step = standby._yield_on_stalls()
+        with mock.patch.object(standby.sb, "read_psi") as read, mock.patch.object(time, "sleep") as pause:
+            read.return_value = {"full": 24.9}
+            step()
+            pause.assert_not_called()
+            read.return_value = {"full": 25}
+            for _ in range(1600):
+                step()
+            read.assert_called_with("io", include_recent=True)
+            self.assertEqual(pause.call_count, 1500)
+            pause.assert_called_with(0.04)
+
+    def test_priority_targets_transfers_and_drills_only(self):
+        with mock.patch.object(standby, "_background_io") as lower, mock.patch.object(standby, "run"):
+            for op in ("check", "recover", "recover-previous", "recover-older"):
+                standby.command({}, op, "oak")
+            lower.assert_not_called()
+            for op in ("export", "fetch", "rehearse"):
+                standby.command({}, op, "oak")
+            self.assertEqual(lower.call_count, 3)
+
+
 class Standby(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(standby, "_background_io"))
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.folder = self.home / "standby"
         self.folder.mkdir()
@@ -40,6 +76,18 @@ class Standby(unittest.TestCase):
         out = io.BytesIO()
         standby.export({}, self.owner, "oak", out)
         self.wire = out.getvalue()
+
+    def test_writer_can_commit_during_yield_without_changing_the_snapshot(self):
+        dst = self.folder / "copy"
+        with contextlib.closing(sqlite3.connect(self.live, isolation_level=None, timeout=0)) as writer:
+            writer.executescript("CREATE TABLE body(data); INSERT INTO body VALUES (zeroblob(5000000));")
+            def write():
+                writer.execute("INSERT INTO body VALUES ('another commit')")
+            self.assertEqual(backup.copy_db(str(self.live), str(dst), yield_io=write), 0)
+            self.assertGreater(writer.execute("SELECT count(*) FROM body").fetchone()[0], 1)
+        with contextlib.closing(sqlite3.connect(dst)) as saved:
+            self.assertEqual(saved.execute("SELECT length(data) FROM body").fetchall(), [(5000000,)])
+            self.assertEqual(saved.execute("PRAGMA quick_check").fetchone(), ("ok",))
 
     def receive(self, wire, code=0):
         with mock.patch.object(standby.subprocess, "Popen") as popen:
