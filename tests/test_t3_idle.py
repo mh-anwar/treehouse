@@ -160,6 +160,50 @@ class DbWork(unittest.TestCase):
         self.assertEqual(box.t3_db_work(self.db, self.now, first_busy=True),
                          box.t3_db_work(self.db, self.now))
 
+    def test_slow_fallback_defers_maintenance_and_releases_snapshot(self):
+        self.assertEqual(self.con.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        self.con.execute("PRAGMA busy_timeout = 0")
+        self.con.executemany("INSERT INTO orchestration_v2_projection_runs VALUES (?, 'completed', ?, ?)",
+                             ((str(i), iso(self.now - 3600), iso(self.now - 1800)) for i in range(2048)))
+        self.con.commit()
+        observed = []
+        interrupted = []
+
+        class Reader(sqlite3.Connection):
+            def execute(self, *args):
+                try:
+                    return super().execute(*args)
+                except sqlite3.OperationalError as ex:
+                    if ex.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+                        interrupted.append(args[0])
+                    raise
+
+        reader = sqlite3.connect(self.db, factory=Reader)
+        reader.set_trace_callback(observed.append)
+
+        def clock():
+            return 100.0 if any("FROM orchestration_v2_projection_runs WHERE status NOT IN" in s
+                                for s in observed) else 1.0
+
+        with mock.patch.object(sqlite3, "connect", return_value=reader), mock.patch.object(time, "monotonic", clock):
+            work, seen, _ = box.t3_db_work(self.db, self.now, first_busy=True)
+        self.assertTrue(interrupted)
+        self.assertIn("idle check took too long", work)
+        self.assertEqual(seen, self.now)
+        self.assertEqual(self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+        self.assertFalse(box.t3_db_work(self.db, self.now)[0])
+
+    def test_timestamp_failure_cannot_authorize_maintenance(self):
+        for table in ("auth_sessions", "orchestration_v2_projection_runs"):
+            with self.subTest(table=table):
+                reader = sqlite3.connect(self.db)
+                reader.set_authorizer(lambda op, name, col, *_:
+                                      sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_READ and name == table
+                                      and col in ("last_connected_at", "requested_at") else sqlite3.SQLITE_OK)
+                with mock.patch.object(sqlite3, "connect", return_value=reader):
+                    reasons, _, _ = box.t3_db_work(self.db, self.now, first_busy=True)
+                self.assertTrue(any("can't verify the last" in reason for reason in reasons))
+
     def test_running_turn_subagent_and_due_task(self):
         self.con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('b', 'running', ?, NULL)",
                          (iso(self.now - 60),))
@@ -225,6 +269,7 @@ class Tick(unittest.TestCase):
                    "scheduled": False, "started": self.now - 70 * 3600, "owner": False, "ports": (20000, 20099)}
         st = self.st
         patches = {
+            "t3_connect_state": lambda: None,
             "shutil": box.shutil, "t3_ports": lambda: st["ports"], "is_t3_owner": lambda: st["owner"],
             "t3_env": lambda: ("100.64.0.5", 20000, {"T3CODE_PORT": "20099"}),
             "t3_up": lambda h, e: st["up"], "t3_db_work": lambda now=None, first_busy=False: (list(st["work"]), st["last_work"],
@@ -281,6 +326,18 @@ class Tick(unittest.TestCase):
         self.assertEqual(self.tick()["action"], "")
         self.assertEqual(self.tick(busy_cpu=True)["action"], "")
         self.assertEqual(self.acted("restart"), [])
+
+    def test_active_process_skips_the_database(self):
+        with mock.patch.object(box, "t3_db_work", side_effect=AssertionError("unneeded history read")):
+            self.assertIn("an agent is using the CPU", self.tick(busy_cpu=True)["busy"])
+            self.st["proc"] = ["commands an agent started are still running"]
+            self.assertEqual(self.tick()["busy"], self.st["proc"])
+        self.assertFalse(self.acted("restart"))
+
+    def test_command_started_during_database_read_defers_restart(self):
+        with mock.patch.object(box, "t3_proc_work", side_effect=[[], ["new command"]]):
+            self.assertEqual(self.tick()["busy"], ["new command"])
+        self.assertFalse(self.acted("restart"))
 
     def test_waits_for_the_quiet_stretch(self):
         self.st["last_work"] = self.now - 5 * 60  # a turn ended five minutes ago
@@ -546,7 +603,10 @@ class OwnerChange(unittest.TestCase):
 
     def test_a_friend_or_the_owner_is_never_retired(self):
         self.st["owner"] = True
-        self.assertNotEqual(self.tick()["action"], "retired")
+        with mock.patch.object(box.subprocess, "run", side_effect=AssertionError("unexpected external CLI")):
+            reply = self.tick()
+        self.assertNotEqual(reply["action"], "retired")
+        self.assertIsNone(reply["connect"])
         self.assertFalse(os.path.exists(box.T3_RETIRED_MARK))
 
 
