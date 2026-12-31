@@ -311,6 +311,13 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
         return fail(st, now, "restic isn't installed (re-run the treehouse installer)")
     if kind == "local" and same_drive_as_system(repo):
         return fail(st, now, f"{repo} is on the system drive (or the backup drive isn't mounted)")
+    # Ask for remote space only once the keeper is reachable. An offline answer
+    # is inconclusive and must not let a full destination pass after reconnection.
+    m = REST_URL_RE.fullmatch(repo)
+    if m and not reachable_soon(m["ip"], m["port"]):
+        # fail fast: restic itself would keep retrying a closed port for minutes
+        return fail(st, now, f"{where(repo)} isn't answering at {m["ip"]}:{m["port"]}; trying again next hour "
+                             f"(if its address changed: box backup to {where(repo)} again)")
     why = auto.no_room(this(), cfg, st, repo, kind, now)
     if why:
         return fail(st, now, why)
@@ -330,11 +337,6 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
         env = restic_env(repo)
     except ValueError as e:
         return fail(st, now, str(e))
-    m = REST_URL_RE.fullmatch(repo)
-    if m and not reachable_soon(m["ip"], m["port"]):
-        # fail fast: restic itself would keep retrying a closed port for minutes
-        return fail(st, now, f"{where(repo)} isn't answering at {m["ip"]}:{m["port"]}; trying again next hour "
-                             f"(if its address changed: box backup to {where(repo)} again)")
     if kind == "sftp" and st.get("made") != repo:
         # once per address: make the repository unless it's there (restic init refuses an existing one)
         r = run([restic, "cat", "config"], env=env, capture_output=True, text=True)
@@ -1678,9 +1680,10 @@ def reachable_soon(host, port, up=None, sleep=None, every=10):
     while True:
         if reachable(host, port):
             return True
-        if up() >= BOOT_GRACE:
+        remaining = BOOT_GRACE - up()
+        if remaining <= 0:
             return False
-        sleep(every)
+        sleep(min(every, remaining))
 
 
 def parse_key(line):

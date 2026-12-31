@@ -339,6 +339,20 @@ class RemoteSource(Base):
         self.assertEqual(self.run.calls, [])                    # restic never started (it would retry for minutes)
         self.assertIn("isn't answering", json.loads(rd(bk.STATE))["error"])
 
+    def test_space_is_checked_after_the_network_returns(self):
+        self.remote()
+        self.up = False
+        bk.uptime = lambda: 30
+        def room(*args, **kwargs):
+            return "no room after reconnect" if self.up else ""
+        with mock.patch.object(bk.time, "sleep", lambda seconds: setattr(self, "up", True)), \
+                mock.patch.object(bk.auto, "no_room", side_effect=room) as check:
+            self.assertEqual(self.go(self.URL), 1)
+            check.assert_called_once()
+        self.assertTrue(self.up)
+        self.assertIn("no room after reconnect", json.loads(rd(bk.STATE))["error"])
+        self.assertEqual(self.run.calls, [])
+
     def test_right_after_startup_it_waits_for_the_network(self):
         """A backup the timer missed runs at startup, before Wi-Fi and Tailscale are up: every keeper looked down."""
         clock, answers = [40.0], iter([False, False, True])
