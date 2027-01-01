@@ -468,6 +468,13 @@ SIGNER_REL = os.path.join(".config", "treehouse", "repair-signer.json")
 def signer_note(home):
     """For a thread treehouse starts itself: where this account's repair key is, when a maintainer set one up (docs/self-heal-merge.md).
     "" without one, or when others could read it. The key itself never goes into a message."""
+    import sbhealmerge
+    repo = sbhealmerge.repo(home)
+    if repo:
+        return (f"\n\nA finished fix in {repo} merges by itself: open the pull request ready for review (not a draft) once it is "
+                "complete and tested, with the title and the `Self-healed:` trailer the rules ask for. Treehouse keeps it up to "
+                "date with main and merges it when every check passed. Leave it a draft when a person must look first. You never "
+                "merge or deploy.")
     try:
         with open(os.path.join(home, SIGNER_REL)) as f:
             d = json.load(f)
