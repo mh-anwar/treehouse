@@ -18,6 +18,7 @@ STATE_DIR/records/:
   self.json         root 0600: this machine's full record (also in the regular backup)
   peers.json        root 0600: the other machines' full records as fetched ({name: {"sha", "record", "got"}})
   slow.json         root 0600: the slow facts (drive health, startup files), refreshed hourly or when they change
+  usb-wifi.json     root 0600: time and digest of an unchanged USB Wi-Fi sample between full-record updates
   heard.json        0644: when each machine was last heard from ({"ts", "machines": {name: ts}}), every 5 minutes
   view-<user>.json  0640 root:<user's group>: what that account may read, for every machine:
                     {"v", "here", "ts", "machines": {name: {"ts", "here", "record"}}}; rewritten only when a
@@ -46,6 +47,7 @@ import sbdistro
 V = 1
 REL = "records"
 SLOW_EVERY = 3600
+MAX_USB_WIFI = 12             # latest sightings per machine, in the full record only
 MAX_LAPTOPS = 4               # per account
 MAX_LAPTOP_BYTES = 16 << 10
 MAX_RECORD_BYTES = 96 << 10   # a roster is at most 256 KiB (sbfed.MAX_BYTES)
@@ -239,6 +241,89 @@ def interfaces(ip_json, sys_net="/sys/class/net"):
         out.append({"name": clean(n, 20), "kind": kind, "mac": clean(link.get("address"), 20).lower(),
                     "state": clean(link.get("operstate"), 12).lower(), "ipv4": v4[:4], "ipv6": v6[:2]})
     return out[:12]
+
+
+def _permanent_mac(mac):
+    """Only a globally assigned unicast card address can distinguish sticks of the same model."""
+    return (isinstance(mac, str) and re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac)
+            and mac != "00:00:00:00:00:00" and not int(mac[:2], 16) & 3)
+
+
+def usb_wifi(sys_net="/sys/class/net"):
+    """USB Wi-Fi models and permanent addresses, even when down. Never enumerate the USB bus."""
+    try:
+        names = sorted(os.listdir(sys_net))
+    except OSError:
+        return None
+    found = set()
+    for name in names:
+        path = os.path.join(sys_net, name)
+        if not any(os.path.isdir(os.path.join(path, d)) for d in ("wireless", "phy80211")):
+            continue
+        # Like sharedbox-netguard's usb_of: device points at a USB interface, one level below the stick.
+        dev = os.path.realpath(os.path.join(path, "device"))
+        if not re.search(r"/\d+-[\d.]+:\d+\.\d+$", dev):
+            continue
+        model = ":".join(_read(os.path.join(os.path.dirname(dev), k), 16).lower()
+                         for k in ("idVendor", "idProduct"))
+        if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", model):
+            continue
+        mac = _read(os.path.join(path, "phy80211", "macaddress"), 32).lower()
+        if not mac and _read(os.path.join(path, "addr_assign_type"), 8) == "0":
+            mac = _read(os.path.join(path, "address"), 32).lower()
+        found.add((model, mac if _permanent_mac(mac) else ""))
+        if len(found) == MAX_USB_WIFI:
+            break
+    return found
+
+
+def usb_wifi_history(saved, found=None, now=None):
+    """Bound and validate an old or peer record. Only local observations can advance the clock.
+    A new attachment is published at once. While unchanged, checkpoint hourly so every other
+    machine needn't fetch a full record on every sync. Missing hardware never gains a newer time."""
+    now = int(time.time() if now is None else now)
+    entries = {}
+    for row in saved[:MAX_USB_WIFI * 2] if isinstance(saved, list) else ():
+        if not isinstance(row, dict):
+            continue
+        model, mac, ts = row.get("usb"), row.get("mac", ""), row.get("last_seen")
+        if not isinstance(model, str) or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", model) or \
+                (mac != "" and not _permanent_mac(mac)) or type(ts) is not int or not 0 < ts <= now:
+            continue
+        key = (model, mac)
+        if ts > entries.get(key, {}).get("last_seen", 0):
+            entries[key] = {"usb": model, "mac": mac, "last_seen": ts, "in_sample": row.get("in_sample") is True}
+    if found is not None:
+        changed = found != {key for key, item in entries.items() if item["in_sample"]}
+        for key, item in entries.items():
+            if key not in found:
+                item["in_sample"] = False
+        for model, mac in found:
+            old = entries.get((model, mac))
+            if changed or not old or now - old["last_seen"] >= SLOW_EVERY:
+                entries[model, mac] = {"usb": model, "mac": mac, "last_seen": now, "in_sample": True}
+    return sorted(entries.values(), key=lambda x: (-x["last_seen"], x["usb"], x["mac"]))[:MAX_USB_WIFI]
+
+
+def usb_wifi_lines(doc, now, machine=None):
+    """Newest recorded sighting across machines, retaining ties and never matching by model alone."""
+    if doc.get("owner") is not True:
+        return []
+    sightings = {}
+    for name, m in sorted((doc.get("machines") or {}).items()):
+        if machine is not None and machine != name:
+            continue
+        for item in usb_wifi_history((m.get("record") or {}).get("usb_wifi"), now=now):
+            model, mac, ts = item["usb"], item["mac"], item["last_seen"]
+            key = (model, mac, "" if mac else name)
+            latest, names = sightings.get(key, (0, []))
+            if ts >= latest:
+                sightings[key] = (ts, names + [name] if ts == latest else [name])
+    lines = []
+    for (model, mac, _), (ts, names) in sorted(sightings.items(), key=lambda x: -x[1][0]):
+        card = f"card address {mac}" if mac else "individual adapter unknown"
+        lines.append(f"- USB Wi-Fi {model} ({card}) last seen on {', '.join(names)} at {when(ts)}")
+    return lines
 
 
 def gateway(route_json):
@@ -449,7 +534,7 @@ def clean_record(r, peer):
         return None
     out = {"v": V, "machine": peer}
     for k, x in r.items():
-        if k in ("v", "machine", "accounts") or not isinstance(k, str):
+        if k in ("v", "machine", "accounts", "usb_wifi") or not isinstance(k, str):
             continue
         y = _shape(x, _SHAPE[k]) if k in _SHAPE else _scalar(x)
         if y is not _DROP:
@@ -465,6 +550,9 @@ def clean_record(r, peer):
             a["laptops"] = laps[:MAX_LAPTOPS]
         accts[name] = a
     out["accounts"] = accts
+    wifi = usb_wifi_history(r.get("usb_wifi"))
+    if wifi:
+        out["usb_wifi"] = wifi
     return out
 
 
@@ -484,7 +572,7 @@ def view(rec, account, owner):
         i.pop("mac", None)
     net.pop("wifi_ssid", None)
     net.pop("wake_mac", None)
-    for k in ("fstab", "devices", "key"):
+    for k in ("fstab", "devices", "key", "usb_wifi"):
         r.pop(k, None)
     acc = r.get("access") or {}
     acc.pop("host_keys", None)
@@ -755,6 +843,7 @@ def render(doc, name, now=None, account=""):
             L.append(f"- Wi-Fi network: {net['wifi_ssid']}")
         if net.get("wake_mac"):
             L.append(f"- Wake-on-LAN: {net['wake_mac']}")
+    L.extend(usb_wifi_lines(doc, now, name))
     if acc:
         L += ["", "## Getting in", ""]
         if acc.get("owner"):
@@ -837,6 +926,7 @@ def summary(doc, now=None):
                  + (f", {(rec.get('about') or {}).get('tailscale_ip')}" if (rec.get('about') or {}).get('tailscale_ip') else ""))
     for lp in laptops_of(doc):
         L.append(f"- laptop {lp['name']} ({lp['account']}): reported {ago(lp.get('ts'), now)}")
+    L.extend(usb_wifi_lines(doc, now))
     return "\n".join(L)
 
 

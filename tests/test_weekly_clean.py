@@ -284,6 +284,124 @@ class JanitorBusy(unittest.TestCase):
         self.assertEqual(sorted(plans), ["ada", "bob"])
         self.assertTrue(all(p["only_mirrors"] and p["mirror_keep_days"] == sbweekly.MIRROR_LOW_DAYS for p in plans.values()))
 
+    def test_reserve_release_runs_janitor_without_forcing_a_weekly_clean(self):
+        unit = os.path.join(sbtestenv.LIB, "..", "systemd", "sharedbox-disk-freed.service")
+        with open(unit) as f:
+            commands = [line for line in f if line.startswith("ExecStart")]
+        self.assertTrue(any("start sharedbox-janitor.service" in line for line in commands))
+        self.assertFalse(any("weekly" in line for line in commands))
+
+    def test_du_requires_a_complete_successful_summary(self):
+        j = self.jan
+        done = j.subprocess.CompletedProcess
+        for result, expected in ((j.subprocess.TimeoutExpired("du", 600), None), (OSError(), None),
+                                 (done([], 1, b"123\t/home/test\n"), None),
+                                 (done([], 0, b"123\t/home/test"), None),
+                                 (done([], 0, b"0\t/home/test\n"), 0),
+                                 (done([], 0, b"123\t/home/test\n"), 123)):
+            with self.subTest(result=result), mock.patch.object(j.subprocess, "run", side_effect=[result]):
+                self.assertEqual(j.du("/home/test"), expected)
+
+    def test_missing_quota_keeps_grace_but_cannot_authorize_cleanup(self):
+        from types import SimpleNamespace
+        j = self.jan
+        cfg = dict(j.sb.DEFAULTS, DISK_BUDGET_GB="1", MEMORY_MAX="2G")
+        args = SimpleNamespace(user="ada", dry_run=False)
+        history = {"disk": 2 << 30, "disk_measured": 50, "over": True, "over_deadline": 100}
+        records = {j.STATE: {"ada": {"over_since": 1}}, j.sb.USAGE: {"users": {"ada": history}}}
+        reply = {"projects": [], "deleted": [], "freed": 4096}
+
+        def run(reading):
+            measure.return_value = reading
+            j.cmd_run(cfg, args)
+            return cleanup.call_args.args[1], records[j.sb.USAGE]["users"]["ada"]
+
+        with mock.patch.object(j.sb, "registry", return_value={}), \
+                mock.patch.object(j.sb, "friend_users", return_value={"ada": {}}), \
+                mock.patch.object(j.sb, "box_load", return_value={"disk_free": 1, "disk_total": 100}), \
+                mock.patch.object(j.sb, "read_json", side_effect=records.get), \
+                mock.patch.object(j.sb, "write_json", side_effect=lambda k, v, mode: records.update({k: v})), \
+                mock.patch.object(j, "owner_cache_passes"), mock.patch.object(j, "low_disk_copies"), \
+                mock.patch.object(j.sb, "log_event") as events, mock.patch.object(j.pwd, "getpwnam"), \
+                mock.patch.object(j, "du") as measure, mock.patch.object(j, "user_pass", return_value=reply) as cleanup:
+            plan, row = run(None)
+            self.assertIsNone(plan["usage"])
+            self.assertIsNone(plan["budget"])
+            self.assertFalse(plan["over_budget_delete"])
+            self.assertTrue(row["disk_stale"])
+            self.assertEqual((row["disk"], row["disk_measured"]), (2 << 30, 50))
+            self.assertIsNone(row["over"])
+            self.assertIsNone(row["over_deadline"])
+            self.assertEqual(records[j.STATE]["ada"]["over_since"], 1)
+
+            cleanup.side_effect = RuntimeError("offline")
+            with mock.patch("builtins.print"):
+                self.assertEqual(run(None)[1]["disk"], 2 << 30)
+                self.assertEqual(run(4 << 30)[1]["disk"], 4 << 30)
+            cleanup.side_effect = None
+            plan, row = run(3 << 30)
+            self.assertTrue(plan["over_budget_delete"])
+            self.assertFalse(row["disk_stale"])
+            self.assertEqual(row["disk"], (3 << 30) - 4096)
+            self.assertEqual(records[j.STATE]["ada"]["over_since"], 1)
+            self.assertEqual(run(0)[1]["disk"], 0)
+            self.assertNotIn("over_since", records[j.STATE]["ada"])
+
+            records.clear()
+            self.assertIsNone(run(None)[1]["disk"])
+            self.assertNotIn("over_since", records[j.STATE]["ada"])
+            self.assertNotIn("over_budget", [call.args[0] for call in events.call_args_list])
+
+    def test_pressure_never_defers_quota_or_two_consecutive_detail_passes(self):
+        from types import SimpleNamespace
+        j = self.jan
+        args = SimpleNamespace(user=None, dry_run=False)
+        records = {}
+        modes = []
+
+        def cleanup(pw, plan):
+            modes.append(plan["defer_project_details"])
+            return {"projects": [{"name": "busy", "details_deferred": modes[-1]}], "freed": 0, "deleted": []}
+
+        cfg = dict(j.sb.DEFAULTS, MEMORY_MAX="2G")
+        with mock.patch.multiple(j.sb, registry=lambda: {}, friend_users=lambda _: {"ada": {}},
+                                 read_json=records.get, write_json=lambda k, v, mode: records.update({k: v}),
+                                 box_load=lambda: {"disk_free": 75, "disk_total": 100},
+                                 read_psi=mock.DEFAULT, log_event=mock.DEFAULT) as stats, \
+                mock.patch.multiple(j, du=mock.DEFAULT, user_pass=cleanup, owner_cache_passes=mock.DEFAULT,
+                                    weekly_pass=mock.DEFAULT) as actions, mock.patch.object(j.pwd, "getpwnam"):
+            actions["du"].return_value = 1
+            for pressure in (25, 25, 24, 25):
+                stats["read_psi"].return_value = {"full": pressure}
+                j.cmd_run(cfg, args)
+            self.assertEqual(modes, [True, False, False, True])
+            self.assertEqual(actions["du"].call_count, 4)
+            self.assertFalse(records[j.sb.USAGE]["users"]["ada"]["disk_stale"])
+
+    def test_pressure_preserves_configured_retention_on_existing_and_new_machines(self):
+        from types import SimpleNamespace
+        j = self.jan
+        args = SimpleNamespace(user=None, dry_run=True)
+        reply = {"projects": [], "deleted": [], "freed": 0}
+        with mock.patch.object(j.sb, "registry", return_value={}), \
+                mock.patch.object(j.sb, "friend_users", return_value={"ada": {}}), \
+                mock.patch.object(j.sb, "admin_users", return_value=["bob"]), \
+                mock.patch.object(j.sb, "owner_account", return_value=None), \
+                mock.patch.object(j.sb, "box_load", return_value={"disk_free": 1, "disk_total": 100}), \
+                mock.patch.object(j.sb, "log_event"), mock.patch.object(j.pwd, "getpwnam"), \
+                mock.patch.object(j, "du", return_value=10), mock.patch.object(j, "low_disk_copies"), \
+                mock.patch.object(j, "user_pass", return_value=reply) as run, mock.patch("builtins.print"):
+            for extra, days in (({}, 7), ({"BOX_ROLE": "secondary", "WORKTREE_IDLE_DAYS": "12"}, 12),
+                                ({"WORKTREE_IDLE_DAYS": "0"}, 0)):
+                run.reset_mock()
+                j.cmd_run(dict(j.sb.DEFAULTS, **extra), args)
+                friend, owner = [call.args[1] for call in run.call_args_list]
+                self.assertEqual(owner["cache_ttl_days"], friend["cache_ttl_days"])
+                self.assertEqual(friend["worktree_idle_days"], days)
+                self.assertEqual(friend["project_ttl_days"], int(j.sb.DEFAULTS["PROJECT_TTL_DAYS"]))
+                self.assertTrue(friend.get("disk_pressure") and owner.get("disk_pressure"))
+                self.assertEqual(friend["cache_ttl_days"], int(j.sb.DEFAULTS["CACHE_TTL_DAYS"]))
+
     def test_tmp_leftovers_go_sooner_on_a_low_disk(self):
         """Owner accounts have a pass of their own: it follows the low disk too. A shorter TMP_TTL_DAYS stays."""
         from types import SimpleNamespace

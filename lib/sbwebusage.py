@@ -87,7 +87,9 @@ def api_state():
             r = dict(row)
             u = usage.get("users", {}).get(key)
             if u:
-                r["disk"], r["budget"], r["over"] = u.get("disk"), u.get("budget"), u.get("over")
+                r["disk"], r["budget"] = u.get("disk"), u.get("budget")
+                r["disk_stale"], r["disk_measured"] = bool(u.get("disk_stale")), u.get("disk_measured")
+                r["over"] = None if r["disk_stale"] or r["disk"] is None else u.get("over")
                 r["services"] = u.get("services", [])
                 r["pending_deletions"] = u.get("pending_deletions", [])
             if key in reg:
@@ -146,11 +148,18 @@ def you_strip(name, rec, st, btn, rng="24h", base=""):
              stat("Your CPU", e(fmt_cores(cpu_now or 0, ncpu)), f'<div class="sub">Everyone shares the machine\'s {ncpu} '
                   'cores equally</div>')]
     if disk is not None or budget:
-        stats.append(stat("Your disk", (e(size(disk)) if disk is not None else "<small>Counted soon</small>")
-                          + (f"<small> of {e(size(budget))}</small>" if budget and disk is not None else ""),
-                          bar(disk, budget) if budget and disk is not None else
-                          (f'<div class="sub">You can use {e(size(budget))}. Your use is counted every 6 hours.</div>'
-                           if budget else "")))
+        amount = e(sb.disk_usage_text(u, size))
+        if budget and disk is not None:
+            amount += f"<small> of {e(size(budget))}</small>"
+        if u.get("disk_stale"):
+            limit = f" You can use {e(size(budget))}." if disk is None and budget else ""
+            detail = f'<div class="sub">The last disk check could not finish.{limit}</div>'
+        elif budget and disk is not None:
+            detail = bar(disk, budget)
+        else:
+            detail = (f'<div class="sub">You can use {e(size(budget))}. Your use is counted every 6 hours.</div>'
+                      if budget else "")
+        stats.append(stat("Your disk", amount, detail))
     npj = int(u.get("projects") or 0)
     if npj:
         stats.append(stat("Your projects", str(npj), '<div class="sub">Git projects in your home folder</div>'))

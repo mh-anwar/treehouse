@@ -149,7 +149,7 @@ class Room(Base):
         during = []
 
         def run(cmd, code=1, **kw):
-            if "backup" in cmd:
+            if cmd[1:2] == ["backup"]:   # exclude the local help probe
                 during.append(auto.notes(cfg, bk.load(), now + 7300))
                 return subprocess.CompletedProcess(cmd, code, "", "")
             return self.run(cmd, **kw)
@@ -405,6 +405,7 @@ class T3Copy(unittest.TestCase):
 @unittest.skipUnless(shutil.which("restic"), "needs restic")
 class RestoreTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(auto, "free_total", return_value=(80 * GB, 100 * GB)))
         d = self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.repo, self.src = os.path.join(d, "repo"), os.path.join(d, "src")

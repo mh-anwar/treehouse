@@ -352,11 +352,11 @@ def access_add(cfg, email, user=None, by="root"):
 def cmd_list(cfg, a):
     users = sb.friend_users()
     usage = (sb.read_json(sb.USAGE, {}) or {}).get("users", {})
-    print(f"{'USER':<16}{'UID':<6}{'STATUS':<11}{'DISK':>8}  {'PORTS':<12} LOGIN")
+    print(f"{'USER':<16}{'UID':<6}{'STATUS':<11}{'DISK':>20}  {'PORTS':<12} LOGIN")
     for name, r in sorted(users.items()):
         lo, hi = sb.port_range(cfg, r["uid"])
-        d = usage.get(name, {}).get("disk")
-        print(f"{name:<16}{r['uid']:<6}{r.get('status', '?'):<11}{sb.human(d) if d else '-':>8}  "
+        disk = sb.disk_usage_text(usage.get(name) or {}, sb.human)
+        print(f"{name:<16}{r['uid']:<6}{r.get('status', '?'):<11}{disk:>20}  "
               f"{lo}-{hi:<6} {sb.printable(r.get('login') or '')}")
 
 

@@ -181,7 +181,8 @@ def handle_portal(cfg, rid, req):
                                      email=str(req.get("email") or "")[:300] or None)
             except InviteError as e:
                 return {"ok": False, "error": str(e)}
-            return {"ok": True, "invite_message": res.get("message", ""), "invite_user": res.get("username") or ""}
+            return {"ok": True, "invite_message": res.get("message", ""), "invite_user": res.get("username") or "",
+                    "invite_link": res.get("link", ""), "invite_email": res.get("email", "")}
         if req.get("action") == "power":  # the Machines tab's Turn on / Turn off
             return power_action(cfg, name, req)
         if req.get("action") == "machines":  # not `join`, `follow` or moving the main role: those are commands

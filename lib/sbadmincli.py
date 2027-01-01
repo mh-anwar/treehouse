@@ -124,7 +124,7 @@ def main():
     x.add_argument("--email", help="the friend's email (required with PUBLIC_MODE=cloudflare)")
     x.add_argument("--username", help="the new account's name (default: picked per AUTO_USERNAMES)")
     x.add_argument("--no-create", action="store_true",
-                   help="old style: an invite link and the friend picks a username on a signup form")
+                   help="make an expiring, one-use link so the friend can create the account later")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_invite)
     x = s.add_parser("public"); x.add_argument("what", choices=["status"]); x.set_defaults(fn=cmd_public)

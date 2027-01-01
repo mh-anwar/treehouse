@@ -93,7 +93,7 @@ class SameListsEverywhere(unittest.TestCase):
 
 class ProjectActivity(unittest.TestCase):
     def setUp(self):
-        self.home = tempfile.mkdtemp(prefix="sbagents-")
+        self.home = self.enterContext(tempfile.TemporaryDirectory(prefix="sbagents-"))
         self.now = time.time()
 
     def test_claude_transcripts(self):
@@ -106,13 +106,32 @@ class ProjectActivity(unittest.TestCase):
     def test_codex_sessions_by_their_working_directory(self):
         d = os.path.join(self.home, ".codex", "sessions", "2026", "12", "21")
         os.makedirs(d)
-        with open(os.path.join(d, "rollout-1.jsonl"), "w") as f:
-            f.write('{"type":"session_meta","payload":{"cwd":"/home/alice/shop-api","id":"x"}}\n{"x":1}\n')
-        self.assertGreater(a.last_project_activity(self.home, {"shop-api"}, self.now - 60, self.now), 0)
-        self.assertEqual(a.last_project_activity(self.home, {"blog"}, self.now - 60, self.now), 0)
+        path = os.path.join(d, "rollout-1.jsonl")
+        cache = {}
+
+        def active(project):
+            return a.last_project_activity(self.home, {project}, self.now - 60, self.now,
+                                           codex_cache=cache) > 0
+
+        with open(path, "w") as f:
+            f.write('{"type":"session_meta","payload":{"cwd":"/home/alice/shop-api","id":"x"}}\n'
+                    '{"cwd":"/home/alice/blog"}\n')
+        self.assertTrue(active("shop-api"))
+        self.assertFalse(active("blog"))
+        self.assertEqual(a.codex_write(self.home, {"shop-api"}, self.now - 60, os.getuid() + 1, cache=cache), 0)
+        # Another stack is checked later in the same tick. A replaced file
+        # can have the original length and modification time.
+        original = os.stat(path)
+        with open(path + ".new", "w") as f:
+            f.write('{"type":"session_meta","payload":{"cwd":"/home/alice/blog-api","id":"x"}}\n'
+                    '{"cwd":"/home/alice/blog"}\n')
+        os.utime(path + ".new", ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.replace(path + ".new", path)
+        self.assertTrue(active("blog-api"))
+        self.assertFalse(active("shop-api"))
         old = self.now - 10 * 3600
-        os.utime(os.path.join(d, "rollout-1.jsonl"), (old, old))
-        self.assertEqual(a.last_project_activity(self.home, {"shop-api"}, self.now - 60, self.now), 0)
+        os.utime(path, (old, old))
+        self.assertFalse(active("blog-api"))
 
     def test_codex_never_follows_links(self):
         d = os.path.join(self.home, ".codex", "sessions", "2026", "12", "21")

@@ -427,13 +427,11 @@ class Crash(BaseException):
 
 class TwoMachines(unittest.TestCase):
     """birchbox (main) hands the role to oakbox; both are faked in this process with their own state folders,
-    signing keys and config. Requests between them go through the real signed power requests and checks, with
-    the web server's wait for root's answer (WEB_WAIT); the package goes through sharedbox-web's real check; the
-    take-over job systemd-run would start runs when the test says (jobs)."""
+    signing keys and config. Requests go through the real signed power checks and the package goes through
+    sharedbox-web's check. The test controls when the take-over job runs and which replies are lost."""
 
     BOXES = "birchbox=100.64.0.1 oakbox=100.64.0.2 elmbox=100.64.0.3"
     IPS = {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"}
-    WEB_WAIT = 2.0   # sharedbox-web waits 60 s for root; the take-main answer must come well within it
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="sbhandover-")
@@ -464,6 +462,8 @@ class TwoMachines(unittest.TestCase):
                                     real_write(path, data, mode)),
                   mock.patch.object(adm, "_secure_dir", lambda path, mode, owner=0: os.makedirs(path, exist_ok=True)),
                   mock.patch.object(adm, "gate_dirs", lambda: os.getgid()),
+                  # The peers are fictitious. Avoid probing the host's daemon at every recovery step.
+                  mock.patch.object(sb, "tailscale_status", lambda: None),
                   mock.patch.object(adm, "tunnel_running", lambda: False),
                   mock.patch.object(adm, "HANDOVER_WAIT_S", 1.0),
                   mock.patch.object(adm, "job_alive", lambda unit: unit in self.here()["running"] or
@@ -617,8 +617,7 @@ class TwoMachines(unittest.TestCase):
             self.cur.pop()
 
     def post(self, ip, port, w, timeout=20):
-        """sbpower.post: the request reaches the machine with that address; its web server waits WEB_WAIT for
-        root's answer and says "busy" after that (as spool_call does after 60 s)."""
+        """Deliver the simulated request. A slow test filesystem must not discard the reply."""
         frm = self.cur[-1]
         to = next(n for n, a in self.IPS.items() if a == ip)
         if self.m[to].get("down"):
@@ -626,7 +625,6 @@ class TwoMachines(unittest.TestCase):
         hook = self.m[to].get("on_request")
         if hook:
             hook(json.loads(w["doc"]))
-        t0 = time.time()
         try:
             with self.on(to) as cfg:
                 res = adm.handle_peer_power(cfg, "r1", {"action": "peer-power", "wire": w, "ip": self.IPS[frm]})
@@ -636,8 +634,6 @@ class TwoMachines(unittest.TestCase):
             self.m[to]["jobs"].clear()
             self.m[to]["running"].clear()
             return {"ok": False, "error": "not reachable"}
-        if time.time() - t0 > self.WEB_WAIT:
-            return {"ok": False, "error": "this machine is busy; try again in a minute"}
         return json.loads(json.dumps(res))
 
     def jobs(self, name):
@@ -743,30 +739,27 @@ class HandOver(TwoMachines):
         with self.on("birchbox") as cfg:
             self.assertIn("isn't the main machine", adm.fed_handover(cfg, "oakbox", "ada")["error"])
 
-    def test_take_main_answers_within_the_web_wait_even_when_the_take_over_is_slow(self):
-        # the take-over itself is slow (more than the web server waits): take-main still answers at once, and
-        # birchbox follows the job through main-check until it is done
-        real = adm.fed_take_main_run
-
-        def slow(cfg):
-            time.sleep(self.WEB_WAIT + 0.2)
-            return real(cfg)
+    def test_take_main_accepts_before_the_job_runs_and_polls_until_completion(self):
+        # Hold the job until after the first status reply. Waiting for completion
+        # inside take-main would leave the caller without an acceptance.
         self.run_jobs = False
-        answers = []
+        replies = []
         orig_post = self.post
 
         def post(ip, port, w, timeout=20):
             op = json.loads(w["doc"])["op"]
             res = orig_post(ip, port, w, timeout)
-            answers.append((op, res))
             if op == "take-main":
-                self.jobs("oakbox")
+                self.assertEqual(res, {"ok": True, "accepted": True, "machine": "oakbox"})
+                replies.append("accepted")
+            elif op == "main-check" and replies:
+                replies.append(res["handover"]["state"])
+                if len(replies) == 2:
+                    self.jobs("oakbox")
             return res
-        with mock.patch.object(sbpower, "post", post), mock.patch.object(adm, "fed_take_main_run", slow), \
-                mock.patch.object(adm, "HANDOVER_WAIT_S", 10.0):
+        with mock.patch.object(sbpower, "post", post), mock.patch.object(adm, "HANDOVER_WAIT_S", 10.0):
             res = self.handover()
-        take = [r for op, r in answers if op == "take-main"]
-        self.assertEqual(take, [{"ok": True, "accepted": True, "machine": "oakbox"}])
+        self.assertEqual(replies, ["accepted", "taking", "done"])
         self.assertTrue(res["ok"], res)
         self.assertIn("BOX_ROLE=secondary", self.conf("birchbox"))
 
@@ -1196,16 +1189,18 @@ class CrashSafety(TwoMachines):
         self.assertEqual(seen, {"birchbox", "oakbox"})  # early kills undo it, late ones finish it
         return states
 
-    def test_a_kill_at_any_point_on_either_machine_ends_in_one_main_machine(self):
-        self.hand_over_via_job()  # a clean run first
+    def test_a_clean_hand_over_moves_the_role_and_keeps_both_registry_copies(self):
+        self.hand_over_via_job()
         self.assertEqual(self.converged("no kill"), "oakbox")
-        self.sweep(hard=False)
 
     def test_a_real_kill_skips_every_finally_block_and_still_ends_in_one_main_machine(self):
         self.sweep(hard=True)
 
     def test_a_kill_during_recovery_is_recovered_too(self):
-        # from every distinct half-done state: recovery (the syncs, the main-checks they make) killed at every point
+        # This sweep already checks every simulated kill before replaying recovery. It tests process
+        # interruption at each atomic replace and cleanup, so skip only the file and directory fsyncs.
+        # The clean hand-over and real child exits above still exercise the full durable writer.
+        self.enterContext(mock.patch.object(sb, "write_json_durable", self.real_write))
         states = self.sweep(hard=False)
         self.assertGreater(len(states), 5, states)
         for sig, (side, n) in sorted(states.items(), key=str):

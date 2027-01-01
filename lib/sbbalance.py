@@ -12,6 +12,7 @@ several machines. What treehouse can own is the agents: every thread or delegate
 tool, and Claude Code lets a hook see and rewrite each call before it runs.
 
 "Struggling" (struggle_reasons) is any of, with thresholds from sharedbox.conf:
+  disk stalls       /proc/pressure/io full avg60 >= sbmulti.DISK_FULL_PSI (%): all active work waiting on disk
   memory pressure   /proc/pressure/memory some avg60 >= BALANCE_MEM_PSI (%): tasks stall waiting for memory
   load per core     load5 / cores >= BALANCE_LOAD_PER_CORE: more runnable work than cores (5-minute average:
                     load1 jumps with every test run that starts or ends)
@@ -84,10 +85,11 @@ def calm_minutes(cfg):
 # ---------- signals ----------
 
 def local_signals(sb):
-    """This machine's numbers: {mem_psi, load_per_core, free_gb, agents, ncpu, mem_total}. Reads /proc only."""
+    """This machine's numbers: {mem_psi, psi_io_full, load_per_core, free_gb, agents, ncpu, mem_total}. Reads /proc only."""
     b = sb.box_load()
     ncpu = b["ncpu"] or 1
-    return {"mem_psi": round(b["psi_mem"], 1), "load_per_core": round(b["loadavg"][1] / ncpu, 2),
+    return {"psi_io_full": b.get("psi_io_full"),
+            "mem_psi": round(b["psi_mem"], 1), "load_per_core": round(b["loadavg"][1] / ncpu, 2),
             "free_gb": round(b["mem_avail"] / (1 << 30), 1), "agents": sb.agent_sessions(),
             "ncpu": ncpu, "mem_total": b["mem_total"]}
 
@@ -107,7 +109,8 @@ def peer_signals(d):
     agents = d.get("agents")
     load = num(d.get("load5"))
     load = num(d.get("load1")) if load is None else load
-    return {"mem_psi": num(d.get("psi_mem")), "load_per_core": round((load or 0) / ncpu, 2),
+    return {"psi_io_full": num(d.get("psi_io_full")),
+            "mem_psi": num(d.get("psi_mem")), "load_per_core": round((load or 0) / ncpu, 2),
             "free_gb": round(free / (1 << 30), 1) if free is not None else None,
             "agents": agents if isinstance(agents, int) and not isinstance(agents, bool) else None,
             "ncpu": ncpu, "mem_total": total or 0}
@@ -115,7 +118,11 @@ def peer_signals(d):
 
 def struggle_reasons(sig, th, scale=1.0):
     """The signals over their threshold (scaled: scale < 1 asks "is it calm yet?"), as short phrases."""
+    import sbmulti
     out = []
+    v = sig.get("psi_io_full")
+    if isinstance(v, (int, float)) and v >= sbmulti.DISK_FULL_PSI * scale:
+        out.append(f"all active work waiting on disk {v:g}% of the time")
     v = sig.get("mem_psi")
     if th["mem_psi"] and isinstance(v, (int, float)) and v >= th["mem_psi"] * scale:
         out.append(f"memory pressure {v:g}%")
@@ -265,8 +272,10 @@ def unfit(cfg, data, disk_free):
     """Why a machine with these numbers takes no new sessions from elsewhere, or "". Nothing about who keeps it busy."""
     if data.get("maintenance") is True:
         return "it is in maintenance"
-    if data.get("disk_free") is not None and data["disk_free"] < disk_free:
-        return "it has too little disk space for a new checkout"
+    import sbmulti
+    disk = sbmulti.disk_reason(data, disk_free)
+    if disk:
+        return disk
     return "it is busy past its limits" if peer_reasons(cfg, peer_signals(data)) else ""
 
 
@@ -287,13 +296,14 @@ def pick(sb, cfg, user, home, now=None, refresh_envs=False):
         t3_envs(sb, home, now, True)
     rows, envs = w.numbers(here, []), w.envs()
     room = sbplace.rooms([r for r in rows if r["data"]], w.speeds(), sbplace.pending(sbplace.sent(home), now),
-                         sbmulti.PENDING_CORES)
+                         sbmulti.PENDING_CORES, here, now)
+    source = next((r["data"] for r in rows if r["name"] == here), {})
     for r in rows:
         if r["name"] != here:
             data = r["data"] or {}
             why = "doesn't answer" if not data else "in maintenance" if data.get("maintenance") is True else ""
-            if not why and data.get("disk_free") is not None and data["disk_free"] < sbplace.DISK_FREE:
-                why = "too little disk space for a new checkout"
+            if not why:
+                why = sbmulti.transfer_reason(source, data, bulk=False, now=now)
             out["peers"].append({"name": r["name"], "score": room.get(r["name"], 0.0), "env": envs.get(r["name"], ""),
                                  "why": why,
                                  "struggling": peer_reasons(cfg, peer_signals(r["data"]))})

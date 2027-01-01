@@ -7,6 +7,8 @@ ExecStart=/usr/lib/sharedbox/sharedbox-janitor run
 Nice=19
 IOSchedulingClass=idle
 CPUWeight=10
+# Like backups, yield to interactive work when the I/O controller supports relative weights.
+IOWeight=10
 TimeoutStartSec=2h
 # bounds root + every friend pass it spawns (they run in this cgroup)
 MemoryMax=1G

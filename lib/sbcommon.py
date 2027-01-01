@@ -1017,6 +1017,13 @@ def size_text(n):
     return f"{n:.1f} TB"
 
 
+def disk_usage_text(row, formatter=size_text):
+    """Format an account reading without turning a failed count into zero or a current estimate."""
+    if row.get("disk") is None:
+        return "unknown"
+    return formatter(row["disk"]) + (" (last known)" if row.get("disk_stale") else "")
+
+
 # The words people see, one meaning each (docs/glossary.md is generated from this; the dashboard's Home tab and
 # `box help words` show it too). Change a word here and in the UI together.
 GLOSSARY = (
@@ -1213,7 +1220,8 @@ def box_load():
     la = (_read("/proc/loadavg") or "0 0 0").split()[:3]
     cpu = read_psi("cpu").get("some", 0.0)
     mem = read_psi("memory").get("some", 0.0)
-    io = read_psi("io").get("some", 0.0)
+    waits = read_psi("io")
+    io = waits.get("some", 0.0)
     now = {"psi_cpu": cpu, "psi_mem": mem, "psi_io": io}
     over = max(sum(now[k] > lim for lim in PRESSURE[k]) for k in now)
     level = ("calm", "moderate", "busy")[over]
@@ -1221,7 +1229,7 @@ def box_load():
         "level": level,
         "ncpu": os.cpu_count(),
         "loadavg": [float(x) for x in la],
-        **now,
+        **now, "psi_io_full": waits.get("full", 0.0),
         "mem_total": mi.get("MemTotal", 0),
         "mem_avail": mi.get("MemAvailable", 0),
         "disk_total": total, "disk_free": free,

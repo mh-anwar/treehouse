@@ -26,7 +26,7 @@ import time
 import sbfed
 
 KEY = os.path.join(sbfed.FED_ETC, "nix_ed25519")      # root 0600: this machine's key for building on the others
-MARKER = "/etc/treehouse/nix-remote.json"             # written by nix/parts/builders.nix: {"system", "features"}
+MARKER = "/etc/treehouse/nix-remote.json"             # written by nix/parts/builders.nix
 DIR = "/var/lib/treehouse/nix"                        # root 0755: authorized_keys (sshd), peers.json (the hook)
 RUN = "/run/treehouse"
 ACCOUNT = "treehouse-nix"
@@ -38,8 +38,7 @@ SMALL_ROOM = 2.0              # free cores this machine needs to keep glue build
 BUILD_FAILED = re.compile(rb"build of .{0,300} on .{0,200} failed: ")   # Nix: the build failed, not the connection
 BEAT, MIN_MORE = 1.5, 1.0     # as sbmulti.pick: another machine must have clearly more room
 LOAD_LAG_S = 60.0             # a build just handed out isn't in the machine's 1-minute load yet
-FULL = 1.0                    # free cores below which a build goes over Wi-Fi rather than wait here
-DISK_MIN = 15.0               # % of its disk a machine needs free to be sent builds: their inputs and results stay there
+FULL = 1.0                    # only small glue builds may cross Wi-Fi when the local machine is full
 LOST_S = 600                  # a machine that vanished during a build isn't asked again for this long
 
 
@@ -63,14 +62,8 @@ def offer(marker=MARKER, key=KEY):
 def on_wifi(routes="/proc/net/route", net="/sys/class/net"):
     """Whether this machine reaches the others over Wi-Fi. A VM test's inputs and disk images are gigabytes: over Wi-Fi
     the copying takes longer than the build, and several at once stall the link until SSH gives the machine up."""
-    try:
-        with open(routes) as f:
-            rows = [ln.split() for ln in f.read().splitlines()[1:]]
-        ways = [(int(r[6]), r[0]) for r in rows if r[1] == "00000000"]
-    except (OSError, IndexError, ValueError):
-        return False
-    used = [name for metric, name in ways if metric == min(ways)[0]]
-    return bool(used) and all(os.path.isdir(os.path.join(net, n, "wireless")) for n in used)
+    import sbmulti
+    return sbmulti.local_link(routes, net)["kind"] == "wifi"
 
 
 def clean_offer(d):
@@ -186,9 +179,22 @@ def drv_job(text, features=()):
 
 # ---------- which machine ----------
 
-def low_disk(d):
-    """Whether a machine's numbers (sbmulti.local_summary) say builds would fill its disk. Unknown isn't low."""
-    return isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < DISK_MIN
+def defer_remote_build(psi_io):
+    """An incoming build can trigger store cleanup while local work is already waiting on I/O."""
+    import sbcommon as sb
+    if type(psi_io) not in (int, float) or not sb.PRESSURE["psi_io"][0] < psi_io <= 100:
+        return False
+    marker = read_json(MARKER)
+    floor = marker.get("minFree") if isinstance(marker, dict) else None
+    if isinstance(floor, str) and re.fullmatch(r"[0-9]{1,20}", floor):
+        floor = int(floor)
+    if type(floor) is not int or floor <= 0:
+        return False
+    try:
+        total, free = sb.disk_free("/nix/store")  # /home may have plenty of space on a different disk
+    except OSError:
+        return False
+    return total > 0 and 0 <= free <= total and free < floor
 
 
 def reserved(jobs, name, now):
@@ -205,8 +211,8 @@ def choose(job, here, rooms, peers, jobs, now, system, features, lost=(), wifi=F
     if job is None or (job["small"] and mine >= SMALL_ROOM):
         return None
     ok = [n for n, p in peers.items() if room.get(n, 0) > 0 and n not in lost and p["system"] == system
-          and set(features) <= set(p["features"]) and (mine < FULL or not (wifi or p.get("wifi")))]
-    best = max(ok, key=lambda n: (not peers[n].get("wifi"), room[n], n), default=None)
+          and set(features) <= set(p["features"]) and (job["small"] and mine < FULL or not (wifi or p.get("wifi")))]
+    best = min(ok, key=lambda n: (bool(peers[n].get("wifi")), -room[n], n), default=None)
     if best is not None and room[best] >= mine * BEAT and room[best] - mine >= MIN_MORE:
         return best
     return None

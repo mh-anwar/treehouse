@@ -786,8 +786,14 @@ class Boxes(unittest.TestCase):
         self.assertEqual(set(json.loads(r["body"])), {"v", "name", "version", "ncpu", "load1", "level", "mem",
                                                       "disk_free", "dashboard", "t3", "cpu", "mem_used_b",
                                                       "mem_total_b", "disk_free_b", "disk_total_b", "people",
-                                                      "t3_target", "t3_accounts", "checks", "psi_mem", "psi_cpu", "psi_io",
-                                                      "load5", "mem_avail_b", "agents", "person", "wifi", "maintenance", "backup"})
+                                                      "t3_target", "t3_accounts", "checks", "psi_mem", "psi_cpu", "psi_io", "psi_io_full",
+                                                      "load5", "mem_avail_b", "agents", "person", "wifi", "link", "maintenance", "backup"})
+        link = json.loads(r["body"])["link"]
+        self.assertIn(link["kind"], ("wired", "wifi", "unknown"))
+        self.assertEqual(link["kind"] == "wifi", json.loads(r["body"])["wifi"])
+        self.assertLessEqual(set(link), {"kind", "at", "mbps", "dbm"})
+        self.assertEqual(link, sbwebmachines.clean_summary({"v": 1, "link": dict(link, private="x")})["link"])
+        self.assertEqual(sbwebmachines.clean_summary({"v": 1, "psi_io_full": 25})["psi_io_full"], 25)
         self.assertIsInstance(json.loads(r["body"])["person"], bool)  # someone is using it: yes or no, never who
         # per user only the names of who's active now (the Machines tab's "Active now") and which T3 Code version
         # each account runs (the owner Machines card), never their usage

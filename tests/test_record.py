@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -122,6 +123,136 @@ class Parsing(unittest.TestCase):
         self.assertNotIn("serial", hw)  # placeholder text isn't a serial number
         self.assertEqual(hw["chassis"], "mini PC")
         self.assertEqual((hw["threads"], hw["cores"], hw["ram_bytes"]), (2, 1, 1024 * 1024))
+
+
+class UsbWifi(unittest.TestCase):
+    ts = 1_700_000_000
+    card = ("1234:abcd", "00:11:22:33:44:55")
+
+    def test_only_wifi_on_usb_and_no_random_addresses(self):
+        with tempfile.TemporaryDirectory() as root:
+            net = Path(root) / "net"
+            device = Path(root) / "1-2.3"
+            usb = device / "1-2.3:1.0"
+            usb.mkdir(parents=True)
+            (device / "idVendor").write_text("1234\n")
+            (device / "idProduct").write_text("ABCD\n")
+            (device / "serial").write_text("not collected")
+            pci = Path(root) / "0000:04:00.0"
+            pci.mkdir()
+            for name, target in (("cable", usb), ("wlan0", pci), ("spare", usb)):
+                path = net / name
+                path.mkdir(parents=True)
+                (path / "device").symlink_to(target)
+                if name != "cable":
+                    (path / "wireless").mkdir()
+            spare = net / "spare"
+            (spare / "address").write_text(self.card[1])
+            (spare / "addr_assign_type").write_text("0")
+            self.assertEqual(r.usb_wifi(net), {self.card})
+            (spare / "addr_assign_type").write_text("3")  # assigned by software
+            self.assertEqual(r.usb_wifi(net), {(self.card[0], "")})
+            (spare / "phy80211").mkdir()
+            (spare / "phy80211/macaddress").write_text("02:11:22:33:44:55")
+            self.assertEqual(r.usb_wifi(net), {(self.card[0], "")})  # locally administered
+            (spare / "phy80211/macaddress").write_text(self.card[1])
+            self.assertEqual(r.usb_wifi(net), {self.card})
+            (spare / "device").unlink()
+            self.assertEqual(r.usb_wifi(net), set())
+            self.assertIsNone(r.usb_wifi(net / "missing"))
+
+    def test_cache_hits_unplug_replug_and_daily_inventory(self):
+        adm = importlib.import_module("sbadminfed")
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.multiple(adm, RECORD_SELF=os.path.join(root, "self.json"), public_tunnel=lambda cfg: False), \
+                mock.patch.object(adm.os, "geteuid", return_value=0), \
+                mock.patch.multiple(adm.sb, limited_accounts=lambda cfg: {}, owner_account=lambda cfg: None), \
+                mock.patch.object(r, "change_key", return_value="old-install"), \
+                mock.patch.object(r, "collect", side_effect=lambda *args: record()) as inventory, \
+                mock.patch.object(r, "usb_wifi") as sample, mock.patch.object(time, "time") as clock:
+            def tick(elapsed, cards):
+                clock.return_value = self.ts + elapsed
+                sample.return_value = cards
+                return adm.record_self({"ADMIN_USERS": ""}, "birchbox", "primary")
+
+            # An existing daily record has no USB section yet. No adapter means no extra data.
+            clock.return_value = self.ts
+            old = dict(record(), key="old-install", ts=self.ts)
+            adm.sb.write_json(adm.RECORD_SELF, old, mode=0o600)
+            self.assertEqual(tick(0, set()), old)
+            plugged = tick(300, {self.card})
+            self.assertEqual(plugged["usb_wifi"][0]["last_seen"], self.ts + 300)
+            self.assertEqual(r.digest(tick(600, {self.card})), r.digest(plugged))
+            self.assertEqual(os.stat(os.path.join(root, "usb-wifi.json")).st_mode & 0o777, 0o600)
+            self.assertEqual(tick(900, None), plugged)  # an unreadable sysfs is not an unplug
+            removed = tick(1200, set())
+            self.assertFalse(removed["usb_wifi"][0]["in_sample"])
+            self.assertEqual(removed["usb_wifi"][0]["last_seen"], self.ts + 600)
+            self.assertEqual(tick(1500, {self.card})["usb_wifi"][0]["last_seen"], self.ts + 1500)
+            later = tick(5100, {self.card})
+            self.assertEqual(later["usb_wifi"][0]["last_seen"], self.ts + 5100)
+            self.assertEqual(r.public_copy(later), r.public_copy(old))
+            inventory.assert_not_called()
+            fresh = tick(86400, set())
+            inventory.assert_called_once()
+            self.assertEqual(fresh["usb_wifi"][0]["last_seen"], self.ts + 5100)
+            self.assertEqual(adm.record_here()["record"], fresh)
+            self.assertEqual(os.stat(adm.RECORD_SELF).st_mode & 0o777, 0o600)
+
+    def test_moving_between_machines_uses_observation_times_not_heartbeat_or_record_age(self):
+        def machine(name, ts):
+            history = r.usb_wifi_history([], {self.card, ("1234:eeee", "")}, ts)
+            rec = dict(record(), machine=name, usb_wifi=history)
+            return r.clean_record(rec, name)
+
+        first = machine("birchbox", self.ts)
+        second = machine("oakbox", self.ts + 600)
+        docs = r.views("birchbox", {"birchbox": (NOW, first), "oakbox": (self.ts + 600, second)},
+                       ["ada", "alice"], {"ada"}, NOW)
+        summary = r.summary(docs["ada"], NOW)
+        self.assertIn("last seen on oakbox at " + r.when(self.ts + 600), summary)
+        self.assertEqual(summary.count(self.card[1]), 1)
+        self.assertEqual(summary.count("individual adapter unknown"), 2)
+        self.assertIn("last seen on birchbox at " + r.when(self.ts), r.render(docs["ada"], "birchbox", NOW))
+        self.assertNotIn("USB Wi-Fi", r.summary(docs["alice"], NOW))
+        roster = sbfed.build_roster("birchbox", "primary", {}, 1, NOW, record=r.public_copy(first),
+                                   record_sha=r.digest(first))
+        for source in (docs["alice"], roster):
+            for private in ("usb_wifi", self.card[0], self.card[1]):
+                self.assertNotIn(private, json.dumps(source))
+        same = machine("oakbox", self.ts)
+        docs["ada"]["machines"]["oakbox"]["record"] = same
+        self.assertIn("last seen on birchbox, oakbox", r.summary(docs["ada"], NOW))
+
+    def test_first_install_and_join_use_the_private_record_channel(self):
+        adm = importlib.import_module("sbadminfed")
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(adm, "RECORD_SELF", os.path.join(root, "records", "self.json")), \
+                mock.patch.object(r, "usb_wifi", return_value={self.card}), mock.patch.object(time, "time", return_value=self.ts):
+            new = adm.save_record(record(), None)
+            self.assertEqual(new["usb_wifi"][0]["last_seen"], self.ts)
+            roster = {"ts": self.ts, "record": r.public_copy(new), "record_sha": r.digest(new)}
+            self.assertNotIn("usb_wifi", roster["record"])
+            peers = {}
+            with mock.patch.object(adm, "power_ask", return_value=adm.record_here()) as ask:
+                self.assertEqual(adm.record_full({}, "birchbox", roster, peers, self.ts), new)
+                self.assertEqual(ask.call_args.args, ({}, "birchbox", "record"))
+                self.assertEqual(adm.record_full({}, "birchbox", roster, peers, self.ts + 7200), new)
+                ask.assert_called_once()
+            self.assertIsNone(adm.record_full({}, "birchbox", roster, {}, self.ts + 7200))
+
+    def test_bounded_history_and_malformed_peer_data(self):
+        rows = []
+        for i in range(r.MAX_USB_WIFI + 5):
+            rows = r.usb_wifi_history(rows, {(f"1234:{i:04x}", "")}, self.ts + i)
+        self.assertEqual(len(rows), r.MAX_USB_WIFI)
+        self.assertEqual(rows[-1]["last_seen"], self.ts + 5)
+        valid = rows[0]
+        raw = [None, "x", dict(valid, usb="x\nname"), dict(valid, mac=["x"]),
+               dict(valid, last_seen=True), dict(valid, last_seen=10 ** 16), dict(valid, password="omit")]
+        clean = r.clean_record(dict(record(), usb_wifi=raw), "birchbox")
+        self.assertEqual(clean["usb_wifi"], [valid])
+        self.assertNotIn("usb_wifi", r.clean_record(dict(record(), usb_wifi="bad"), "birchbox"))
 
 
 class Views(unittest.TestCase):
@@ -384,6 +515,7 @@ class Daily(unittest.TestCase):
                         mock.patch.object(self.adm.sb, "port_range", lambda cfg, uid: (20000, 20009)), \
                         mock.patch.object(self.adm.pwd, "getpwnam", lambda n: mock.Mock(pw_dir=home)), \
                         mock.patch.object(self.adm.sbrunning, "running", lambda *a: []), \
+                        mock.patch.object(self.adm.sbrecord, "usb_wifi", lambda: set()), \
                         mock.patch.object(self.adm.sbrecord, "slow_key", lambda d: "k"), \
                         mock.patch.object(self.adm.sbrecord, "collect", lambda sb, cfg, me, role, st, extra: made.append(
                             [lp["name"] for lp in extra["accounts"]["alice"]["laptops"]]) or {"ts": time.time()}):

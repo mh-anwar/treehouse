@@ -269,18 +269,29 @@ def mail_root():
     return os.path.join(sb.STATE_DIR, "mail")
 
 
-def private_gid(user):
+def primary_owners():
+    """One passwd snapshot for this pass. Ambiguous primary groups have no private owner."""
+    owners = {}
+    try:
+        for pw in pwd.getpwall():
+            owners[pw.pw_gid] = None if pw.pw_gid in owners else pw
+    except OSError:
+        return {}
+    return owners
+
+
+def private_gid(user, *, owners=None, expected=None):
     """The gid only `user` is in (their own primary group), or None: an inbox is readable through it."""
     try:
         pw = pwd.getpwnam(user)
         gr = grp.getgrgid(pw.pw_gid)
-    except KeyError:
+    except (KeyError, OSError):
         return None
-    if gr.gr_name != user or gr.gr_mem:
+    if gr.gr_name != user or gr.gr_mem or (expected is not None and pw != expected):
         return None
-    if any(p.pw_gid == pw.pw_gid and p.pw_name != user for p in pwd.getpwall()):
-        return None
-    return pw.pw_gid
+    if owners is None:
+        owners = primary_owners()
+    return pw.pw_gid if owners.get(pw.pw_gid) == pw else None
 
 
 def _dir(path, mode, gid, as_root):

@@ -111,10 +111,9 @@ class NixOS(unittest.TestCase):
                 os.makedirs(os.path.join(copy, sub))
             open(os.path.join(copy, "etc", "passwd"), "w").close()
             rows = [f"0 0 4755 {copy}/usr/bin/{n}" for n in ("su", "mount", "passwd")]
-            rows += [f"1000 1000 4755 {d}/mine", f"0 0 4755 {d}/planted"]
+            rows += [f"1000 1000 4755 {d}/mine", "0 0 4755 /tmp/fixture-sample", "0 0 4755 /opt/fixture-sample"]
             self.a.baseline = {"setuid": {}}
-            planted = "suidhome" if d.startswith("/tmp/") else "suidnew"
-            for shut, want in ((False, ["suidcopy", planted]), (True, [])):
+            for shut, want in ((False, ["suidcopy", "suidhome", "suidnew"]), (True, [])):
                 self.a.findings = []
                 with mock.patch.object(sbaudit, "run", lambda cmd, **k: (0, "\n".join(rows) + "\n")), \
                         mock.patch.object(sbaudit, "out_of_reach", lambda p, seen: shut), \

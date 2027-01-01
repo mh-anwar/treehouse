@@ -163,12 +163,12 @@ def cmd_friends(a):
         if not rows:
             print("no friends yet. invite one: box invite --email THEIR-EMAIL --note \"who\"")
         else:
-            print(f"{'USERNAME':<16}{'STATUS':<11}{'JOINED':<12}{'DISK':>8}  {'LAST ACTIVE':<12} EMAIL")
+            print(f"{'USERNAME':<16}{'STATUS':<11}{'JOINED':<12}{'DISK':>20}  {'LAST ACTIVE':<12} EMAIL")
         for r in rows:
             joined = time.strftime("%Y-%m-%d", time.localtime(r["joined"])) if r.get("joined") else "?"
-            disk = sb.size_text(r["disk"]) if r.get("disk") is not None else "-"
+            disk = sb.disk_usage_text(r)
             over = " (over budget)" if r.get("over_budget") else ""
-            print(f"{P(r['username']):<16}{P(r['status']):<11}{joined:<12}{disk:>8}  "
+            print(f"{P(r['username']):<16}{P(r['status']):<11}{joined:<12}{disk:>20}  "
                   f"{friends_ago(r.get('last_active')) if r.get('last_active') else 'not this week':<12} "
                   f"{P(r.get('email') or '-')}{over}")
         if res.get("open_requests"):

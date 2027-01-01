@@ -269,13 +269,12 @@ def swap(path, dst, new):
     return aside
 
 
-def move_out(path, dest, in_use=sbclean.my_paths):
+def move_out(path, dest, size, in_use):
     """One idle folder to the other drive, a link in its place. Bytes moved, 0 when it stayed (it was used meanwhile, or the
     copy failed). Until the swap nothing about the original changes."""
     start = time.time()
     dst = os.path.join(dest, os.path.basename(path)[:80] + "-" + secrets.token_hex(3))
     part = os.path.join(dest, PART + os.path.basename(dst))
-    size = sbclean.tree_size(path)
     if os.path.lexists(dst):
         return 0
     try:
@@ -359,10 +358,9 @@ def glob_quote(s):
     return re.sub(r"([\\*?\[\]])", r"\\\1", s)
 
 
-def bring_back(src, links, free):
+def bring_back(src, links, size, free):
     """Somebody moved the link out of /tmp: they meant the files. Those go to where the link is, if there is room. True when
     every link has its own files and the copy on the other drive isn't needed any more."""
-    size = sbclean.tree_size(src)
     for link, target in links:
         if target != src or free() < 2 * size + GB:   # a link to something inside it, or no room: the copy stays
             return False
@@ -393,6 +391,11 @@ def idle_pass(plan, now=None, in_use=sbclean.my_paths, search=links_in_home, hom
     for t in tmp:
         linked.update(links_to(dest, t))
     used = in_use()
+    room, want = plan["room"], plan.get("want", 0)
+    # Room can only increase during expiry. No copy younger than this can go,
+    # even if other copies are removed first.
+    days = min(plan["min_days"], plan["keep_days"]) if room < want else plan["keep_days"]
+    cutoff = now - days * DAY
     old = []
     for n in list_names(dest):
         p = os.path.join(dest, n)
@@ -404,30 +407,34 @@ def idle_pass(plan, now=None, in_use=sbclean.my_paths, search=links_in_home, hom
             s = os.lstat(p)
             # when it came here counts as use: drives are often mounted without access times
             link = sbclean._lstat(linked[p]) if p in linked else None
-            old.append((max(sbclean.last_used(p), s.st_ctime, link.st_mtime if link else 0), p))
-    room, gone, wanted = plan["room"], [], None
-    for last, p in sorted(old):
+            last = max(s.st_ctime, s.st_mtime, link.st_mtime if link else 0)
+            if last >= cutoff:
+                continue
+            size, newest = sbclean._usage(p, keep_git=True, cutoff=cutoff, metadata=True)
+            if size is not None:
+                old.append((max(last, newest), p, size))
+    wanted = None
+    for last, p, size in sorted(old):
         age = (now - last) / DAY
-        if age > plan["keep_days"] or (age > plan["min_days"] and room < plan.get("want", 0)):
+        if age > plan["keep_days"] or (age > plan["min_days"] and room < want):
             if p not in linked:
                 wanted = search(dest, home, tmp) if wanted is None else wanted
                 if wanted is None:
                     break   # not searched to the end: nothing goes
-                if p in wanted and not bring_back(p, wanted[p], lambda: shutil.disk_usage(home).free):
+                if p in wanted and not bring_back(p, wanted[p], size, lambda: shutil.disk_usage(home).free):
                     continue
                 rep["back"] += p in wanted
-            if not managed(p):
+            if not managed(p) or sbclean._inside(p, in_use()):
                 continue
-            gone.append(p)
-            n = sbclean.tree_size(p)
             if p in linked:
                 os.unlink(linked[p])
             sbclean._remove_tree(p)
-            room += n
-            rep["freed"] += n
-    if not plan.get("move"):
+            room += size
+            rep["freed"] += size
+    if not plan.get("move") or room < WORTH_MOVING:
         return rep
     idle = []
+    cutoff = now - IDLE_HOURS * 3600
     for t in tmp:
         for n in list_names(t):
             p = os.path.join(t, n)
@@ -435,16 +442,17 @@ def idle_pass(plan, now=None, in_use=sbclean.my_paths, search=links_in_home, hom
                 continue
             with contextlib.suppress(OSError):
                 s = os.lstat(p)
-                if stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid():
-                    last = sbclean.last_used(p)
-                    if now - last > IDLE_HOURS * 3600 and not sbclean._changed_since(p, now - IDLE_HOURS * 3600):
-                        idle.append((sbclean.tree_size(p), p))
+                if stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and s.st_ctime < cutoff:
+                    size, _ = sbclean._usage(p, keep_git=True, cutoff=cutoff, metadata=True)
+                    # A recent metadata change can hide behind preserved timestamps.
+                    if size is not None and WORTH_MOVING <= size <= room:
+                        idle.append((size, p))
     for size, p in sorted(idle, reverse=True):
-        if size < WORTH_MOVING or time.monotonic() > end:
+        if room < WORTH_MOVING or time.monotonic() > end:
             break
         if size > room or not plain(p):
             continue
-        n = move_out(p, dest, in_use)
+        n = move_out(p, dest, size, in_use)
         if n:
             room -= n
             rep["moved"] += 1

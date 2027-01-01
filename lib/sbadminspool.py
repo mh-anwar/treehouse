@@ -17,11 +17,11 @@ import sbpower
 import sbshared
 import sbteam
 from sbadmincore import (
-    FED_SIGNERS, _secure_dir, admin_uids, box_portal, die, drop_entries, fed_me, gate_consume, gate_prune,
+    FED_SIGNERS, _secure_dir, account_lock, admin_uids, box_portal, die, drop_entries, fed_me, gate_consume, gate_prune,
     read_untrusted, share_skill, shared_uids)
 from sbadminpublic import cf_access, cf_email, cf_mode
 from sbadminaccounts import create_user, handle_boost
-from sbadmininvites import InviteError, TAILSCALE_NOTE, invite_account, public_invite, tailscale_invite
+from sbadmininvites import InviteError, TAILSCALE_NOTE, auto_username, invite_account, public_invite, tailscale_invite
 from sbadmintelegram import handle_msg, handle_presence, handle_telegram
 from sbadminpower import POWER_NONCES, power_lock, power_note_hold, power_off_here, power_status_here, power_wake_here
 from sbadminfed import record_here
@@ -316,28 +316,32 @@ def handle_invite_join(cfg, rid, req):
     """Signup through a public invite link. The invite is re-verified here, not trusted from the web."""
     if not cf_mode(cfg):
         return {"ok": False, "error": "public signups are turned off; ask your friend"}
-    tok = str(req.get("invite", ""))
-    inv, _ = sb.gate_lookup("invites", tok)
-    if not inv:
-        return {"ok": False, "bad_invite": True,
-                "error": "this invite link was already used or has expired; ask your friend for a new one"}
-    name = str(req.get("username", ""))
-    err = sb.validate_username(name, cfg)
-    email, eerr = cf_email(cfg, req.get("cf_jwt")), None
+    email = cf_email(cfg, req.get("cf_jwt"))
     if not email:
         return {"ok": False, "error": "your Cloudflare login couldn't be verified; reload the page"}
-    if str(inv.get("email") or "").lower() != email:
-        return {"ok": False, "error": "this invite was made for a different email address"}
-    if sb.email_taken(email):
-        return {"ok": False, "error": "that email already has an account here; open the start page"}
-    if err or eerr:
-        return {"ok": False, "error": err or eerr}
-    # an invite is an approval by the owner, so JOIN_MODE (open/closed) doesn't apply; MAX_USERS does
-    rec, err = create_user(cfg, name, "", login="cloudflare", email=email or None)
-    if err:
-        return {"ok": False, "error": err}
-    # consumed only once the account exists, so a taken username can simply be retried
-    gate_consume("invites", tok)
+    tok = str(req.get("invite", ""))
+    with account_lock():
+        inv, _ = sb.gate_lookup("invites", tok)
+        if not inv:
+            return {"ok": False, "bad_invite": True,
+                    "error": "this invite link was already used or has expired; ask your friend for a new one"}
+        if str(inv.get("email") or "").lower() != email or email in sb.owner_emails(cfg):
+            return {"ok": False, "error": "this invite was made for a different email address"}
+        if sb.email_taken(email):
+            return {"ok": False, "already_joined": True,
+                    "error": "that email already has an account here; open the start page"}
+        try:
+            name = str(req.get("username") or "") or auto_username(cfg, email, inv.get("note"))
+        except InviteError as exc:
+            return {"ok": False, "error": str(exc)}
+        err = sb.validate_username(name, cfg)
+        if err:
+            return {"ok": False, "error": err}
+        # The invitation approves this join. create_user still checks capacity, role and account freezes.
+        rec, err = create_user(cfg, name, "", login="cloudflare", email=email)
+        if err:
+            return {"ok": False, "error": err}
+        gate_consume("invites", tok)  # a failed creation can be retried
     sb.log_event("invite_used", name, invite=inv["hash"][:12], note=inv.get("note", ""))
     lo, hi = sb.port_range(cfg, rec["uid"])
     return {"ok": True, "username": name, "ports": [lo, hi]}

@@ -41,7 +41,7 @@ import sbrouterusage
 STATE_REL = os.path.join(".sharedbox", "pauses.json")      # see store()
 LOOK_BACK = 8 * 86400      # a weekly limit, and a day
 FRESH = 30                 # what T3's database said this long ago will do for the placement hook
-NO_TIME = 3600             # a limit that came without a reset time: look again after this
+NO_TIME = sbroutermoves.NO_RESET_S
 HELD_AFTER = 120           # "starting" for less than this is an ordinary start
 OVERDUE = 86400            # T3 plans no restart for a limit that reset longer ago than this
 KEEP = 9 * 86400           # last words about a delegate, longer than one is looked at
@@ -156,18 +156,20 @@ def allowance(home, instance, insts=None):
                 raw = ""      # each machine's own: the same address, not the same accounts
         elif info.get("driver") == "codex":
             with open(os.path.join(info.get("home_path") or os.path.join(home, ".codex"), "auth.json")) as f:
-                raw = str((json.load(f).get("tokens") or {}).get("account_id") or "")
+                raw = (json.load(f).get("tokens") or {}).get("account_id")
         elif info.get("driver") == "claudeAgent":
+            if "CLAUDE_CODE_OAUTH_TOKEN" in info.get("env_names", ()) or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+                return ""  # an overriding token need not belong to the account on disk
             own, shared = info.get("home_path"), os.path.join(home, ".config", "treehouse", "claude-token")
             if not own and os.path.exists(shared):
                 with open(shared) as f:
                     raw = f.read(4096).strip()
             else:
                 with open(os.path.join(own or home, ".claude.json")) as f:
-                    raw = str((json.load(f).get("oauthAccount") or {}).get("accountUuid") or "")
+                    raw = (json.load(f).get("oauthAccount") or {}).get("accountUuid")
     except (OSError, ValueError, AttributeError):
         raw = ""
-    return _hash(f"allowance {info.get('driver')}", raw) if raw else ""
+    return _hash(f"allowance {info.get('driver')}", raw) if isinstance(raw, str) and raw.strip() else ""
 
 
 # ---------- reading T3 (read-only) ----------
@@ -451,12 +453,16 @@ class Look:
                 add(sid, "", read, until=int(later), at=read, guess=False)
         return [best[k] for k in sorted(best)]
 
-    def held(self, instance, pauses):
-        """{"until", "why"} while T3 keeps new delegates of this sign-in back. Wider than paused(): T3 may hold every model of a
-        sign-in for one empty account. Over as soon as a delegate has started there since. None when it holds nothing."""
-        rows = [p for p in pauses if p["instance"] == instance and p["until"] > self.now]
-        if not rows or any(r["instance"] == instance and r["asked"] > max(p["at"] for p in rows) and r["started"] and r["status"] != "failed"
-                           and self._is_delegate(r["thread"]) for r in self.runs.values()):
+    def held(self, instance, model, pauses):
+        """Match the same model as placement. A sibling's launch says nothing about a pinned model."""
+        name = str(model or "").strip().lower()
+        rows = [p for p in pauses if p["instance"] == instance and p["until"] > self.now
+                and (p["scope"] == "account" or p["model"].lower() == name)]
+        if not rows:
+            return None
+        latest = max(p["at"] for p in rows)
+        if any(r["instance"] == instance and r["asked"] > latest and r["started"] and r["status"] != "failed"
+               and r["model"].strip().lower() == name and self._is_delegate(r["thread"]) for r in self.runs.values()):
             return None
         p = max(rows, key=lambda x: x["until"])
         return {"until": p["until"], "why": _why(p, self.now)}
@@ -466,7 +472,7 @@ class Look:
         out = []
         for tid, r in sorted(self.newest.items()):
             if r["status"] == "starting" and not r["started"] and not r["done"] and self.now - r["asked"] > HELD_AFTER and self._is_delegate(tid):
-                w, h = self._work(r), self.held(r["instance"], pauses)
+                w, h = self._work(r), self.held(r["instance"], r["model"], pauses)
                 if h and not w["closed"]:
                     out.append({**w, **h})
         return out
@@ -881,7 +887,7 @@ def start_note(home, thread, instance, model="", now=None):
     try:
         look = Look(home, now)
         pauses = look.pauses()
-        h = look.held(instance, pauses) if instance else None
+        h = look.held(instance, model, pauses) if instance else None
         mine = [w for w in look.stopped() if w["plan"] and w["parent"] == thread and not look.certain(w)] if thread else []
     except Exception:  # noqa: BLE001 - the hook's answer goes out without it
         return ""

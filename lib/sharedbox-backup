@@ -285,6 +285,17 @@ def due(cfg, st, repo, now):
             or st["last_ok"] > now)
 
 
+def skip_estimate(restic, run):
+    """Quiet JSON still starts a second tree walk for progress on newer restic.
+    Probe locally before the backup. Never retry a snapshot to discover support."""
+    try:
+        help_text = run([restic, "help", "backup"], env={"PATH": os.environ.get("PATH", os.defpath)},
+                        capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return []
+    return ["--no-scan"] if help_text.returncode == 0 and "--no-scan" in (help_text.stdout or "").split() else []
+
+
 def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
     now = now or time.time()
@@ -358,8 +369,8 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
         paths = [p for p in c["paths"] if os.path.exists(p)]
         # a keeper's prune holds the repository's lock (for hours on a big one): wait a while rather than fail
         wait = ["--retry-lock", "10m"] if kind == "rest" else []
-        r = run([restic, "backup", *wait, "--one-file-system", "--exclude-caches", "--exclude-file", excl, "--tag", "hourly",
-                 "--compression", "auto", "--quiet", "--json", *paths], env=env, capture_output=True, text=True)
+        r = run([restic, "backup", *wait, *skip_estimate(restic, run), "--one-file-system", "--exclude-caches",
+                 "--exclude-file", excl, "--tag", "hourly", "--compression", "auto", "--quiet", "--json", *paths], env=env, capture_output=True, text=True)
     finally:
         os.unlink(excl)
     if r.returncode not in (0, 3):   # 3: some files vanished or were unreadable; the snapshot was still made

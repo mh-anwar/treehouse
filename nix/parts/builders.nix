@@ -21,6 +21,8 @@ in
       system = pkgs.stdenv.hostPlatform.system;
       localBuild = true; # only advertise once incoming jobs stay here
       features = config.nix.settings.system-features;
+      # Let the cached load report check the store without starting Nix.
+      minFree = config.nix.settings.min-free or 0;
     };
 
     nix.settings = {

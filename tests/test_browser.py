@@ -100,7 +100,9 @@ while x := r.read(65536):
 
 class Whole(unittest.TestCase):
     def setUp(self):
-        self.d = os.path.realpath(tempfile.mkdtemp(prefix="sbbrowser-"))
+        # The simulated remote browser rejects executable trees under /dev
+        # and /run, both common locations for an inherited TMPDIR.
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="sbbrowser-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
         d, py = self.d, f"#!{sys.executable}\n"
         self.exe = f"{d}/home/.cache/ms-playwright/chrome-1/x/chrome"

@@ -29,7 +29,7 @@ good, and copying them would be wasted work. treehouse adds what only it knows: 
 offload with an incremental sync**, plus a load signal that T3 or an agent can read (`box boxes --json`).
 That's the efficiency win, and it's what's built.
 
-A caveat about mixed hardware: if one box is much slower per core (say 0.45x) or on Wi-Fi, a single job sent
+A caveat about mixed hardware: if one machine is much slower per core (say 0.45x), a single job sent
 there finishes *slower* than here unless this box is contended, so `pick()` only leaves this box when another
 one has clearly more room (1.5x, with at least 1 core-equivalent more). Sharding is where a slower box still
 pays off: it adds its share of capacity. With matched boxes, sharded suites finish in roughly half the time.
@@ -38,7 +38,7 @@ Tell treehouse about a slower box with `BOX_SPEED="oakbox=0.45"` in sharedbox.co
 ## What's built (lib/sbmulti.py, hooked into `box`)
 
 `box boxes [--json]`: one line per box: cpus, load, level, mem, disk, "room" (free cores x speed, cut when
-the box is busy, mem >= 90% or disk < 5%), and whether *you* can SSH there. Load comes from the existing
+the machine is busy, mem >= 90% or disk space is low), and whether *you* can SSH there. Load comes from the existing
 `/api/box`, so it's one small HTTP call per box, in parallel, with a 3 s timeout. The JSON includes `best`.
 
 Room (`sbmulti.score(numbers, speed, pending)`) is an expectation, not only the current load:
@@ -49,7 +49,27 @@ Room (`sbmulti.score(numbers, speed, pending)`) is an expectation, not only the 
 - A machine someone is using (`person` in `/api/box`: T3 open there, or typing in an SSH terminal in the last 10
   minutes) keeps 2 cores or 15% back, whichever is more. Linked T3s' own connections don't count.
 - Free memory above the machine's reserve (10%, at least 2 GB) caps the cores at 1.5 GB each.
-Numbers an older treehouse doesn't send aren't judged.
+- A receiver needs 15% and at least 4 GiB free on the disk holding the projects. If programs spent at least half
+  of the last minute waiting on I/O, the machine counts for half its remaining room.
+- Equal scores go by machine name, with the local machine first for tied shard remainders. No suitable peer means
+  the work stays here. A machine named explicitly still takes precedence.
+
+**Network readings.** Each machine reads the lowest-metric live IPv4 default route, ignoring disconnected
+interfaces. When several routes tie, a possible Wi-Fi path counts as Wi-Fi. The optional `link` in `/api/box`
+contains only the sample time, kind (wired, Wi-Fi or unknown), and available signal strength in dBm or negotiated
+cable speed in Mb/s. The caller times the same status request (`reply_ms`), which includes server delay.
+`box boxes --json` shows these readings and why a machine was skipped. No additional probe runs during selection.
+
+A weak Wi-Fi signal (−75 dBm or below), cable speed below 100 Mb/s or a reply taking 250 ms or more rules out
+automatic placement. A sample more than 90 seconds old or over 30 seconds in the future also rules it out.
+A reply taking 100–249 ms or healthy Wi-Fi halves the room for ordinary sessions. Neither reduces local room.
+Large automatic transfers avoid Wi-Fi at either end. These include command mirrors and shards, background
+project copies and database rehearsals. For a task that will transfer a lot of data itself, use the optional
+`transfer: large` line below or `box balance --explain --transfer large`.
+
+A single machine works offline. A new member reports its own route as soon as it joins. During an upgrade,
+older members still send the Wi-Fi flag, and the caller still times their replies. A machine with no identifiable
+physical interface reports unknown. Missing measurements on older versions do not require configuration.
 
 `box run [--anywhere | --on NAME] [--shards N] [--prep CMD] [--back PATH]... [--git] -- CMD...`
 - Picks the box with the most room and stays here unless another box clearly wins.
@@ -86,7 +106,9 @@ off for one account.
 - **What can move**: `kind_of`. A `package.json` script counts only when every command in it is a known check. Fixers,
   snapshot updates, watch modes, builds, paths outside the project, and commands whose project names an environment
   variable that doesn't travel stay here.
-- **Learn, then move**: the first run stays here. In the background the same files run twice on another machine, and
+- **Learn, then move**. The first run stays here. The background comparison first checks that 12 MB can cross
+  the connection in one second. If no peer passes, the comparison stops before copying the project.
+  Otherwise the same files run twice on another machine, and
   exit code, test counts and output are compared. Only a clean, faster result (copying included) lets that command move
   to that machine, for 7 days.
   It goes there whenever that machine has 3 cores free, even when this one is idle too. A command that was only ever
@@ -440,6 +462,7 @@ of a launch). A task without the block is placed as described above.
     commit: 0123456789abcdef0123456789abcdef01234567
     tools: node >=22 <25, ffmpeg
     isolation: worktree
+    transfer: large
     provider: codex
     model: some-model
     ```
@@ -475,7 +498,13 @@ its own. A pause ends early only when the same allowance worked after it, and is
 the machine that reported it says otherwise in a later answer. A nearly used up plan is taken only when no other is left. With the
 router on, another sign-in of the same company may take the task, never one other than the call or the block names (`provider:` with a sign-in's own name).
 
-*At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen machine right before its
+*Account checks with Auto.* Before moving a session, the subscription router checks the sign-in on both
+machines over the existing private connection. Both must report the same provider, sign-in and nonempty account
+fingerprint for a subscription. This also applies to substitute plans. A matching billing type, proxy address
+or reset time alone cannot establish identity. Missing evidence keeps that sign-in off the remote machine.
+The start names the verified sign-in explicitly. No credentials are sent.
+
+*At the start.* Auto gets fresh account evidence for each move. Other answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen machine right before its
 start, this one too, unless it answered within 15 seconds. When it refuses then, or doesn't answer, one other is tried, then none. A
 machine without room, or one that refused this very start, gets nothing.
 
@@ -513,13 +542,16 @@ machines, reasons and names of tools: no title, task text, project or commit.
 **Used-up plans** (lib/sbpause.py). For every start, a machine whose sign-in is known to be used up for that model isn't chosen, and the
 answer to the caller says when T3 may hold the new session, or when an earlier delegate restarts by itself.
 
-**Struggling** (`box pick`, lib/sbbalance.py) = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5
+**Struggling** (`box pick`, lib/sbbalance.py) = any of disk stalls (all active work waiting for I/O for at least
+25% of the last minute, PSI full avg60), memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5
 per core >= BALANCE_LOAD_PER_CORE (1.5; load1 jumps with every test run), free memory < BALANCE_MIN_FREE_GB (auto: 10% of
 RAM, at least 2 GB), agent processes (claude/codex/opencode, every account) >= BALANCE_MAX_AGENTS (auto: 3 per core).
 Hysteresis: struggling from the first sample over any threshold; recovered only after every signal stays under
 BALANCE_CALM (0.7) of its threshold for BALANCE_CALM_MIN (10) minutes. State per account in `~/.sharedbox/balance.json`,
 sampled whenever asked; a state older than the calm window, from another boot (`boot_id`) or from the future (clock went
-back) is dropped and the current sample is judged alone. Other machines are judged by the same rules, sized to them.
+back) is dropped and the current sample is judged alone. By default, once a disk stall trips the local limit, full
+waits must stay below 17.5% for ten minutes of regular sampling. A busy background job alone cannot trip this limit.
+Older peers without full I/O readings keep their other checks. Peer selection uses current readings and each peer’s size.
 
 **Install.** `/usr/local/bin/box _balance-hook` in each account's `~/.claude/settings.json` (skel and `sync_hooks` add it
 once through lib/sbhooks.py; `python3 -I /usr/lib/sharedbox/sbhooks.py remove`, run as that account, takes it out again). Its matcher gains new tools by itself unless the user

@@ -8,10 +8,9 @@ ExecStart=-/bin/sh -c 'systemctl start --no-block sharedbox-tick.service'
 ExecStart=-/usr/lib/sharedbox/sharedbox-health freed
 # the problem is on the list now, not at the next hourly check
 ExecStart=-/bin/sh -c 'systemctl start --no-block sharedbox-health-check.service'
-# the usual cleanups, now instead of at their hour, with their usual rules. The first is started, not run here, so one that is
-# already going isn't doubled
+# Start the normal janitor once. Its pressure pass runs immediately and its weekly pass keeps the
+# configured schedule and opt-out. Forcing a second pass would also prune Docker on a disabled schedule.
 ExecStart=-/bin/sh -c 'systemctl start sharedbox-janitor.service'
-ExecStart=-/usr/lib/sharedbox/sharedbox-janitor weekly --force
 ExecStart=-/bin/sh -c 'systemctl start --no-block treehouse-nix-gc.service'
 Nice=19
 IOSchedulingClass=idle
