@@ -871,6 +871,9 @@ let
     nodes.machine = { pkgs, ... }: {
       imports = [ treehouseModule ];
       virtualisation = { memorySize = 3072; cores = 4; };
+      # The suite creates thousands of short-lived Git and SQLite fixtures.
+      # Keep their sync writes off the emulated system disk, only in this test VM.
+      boot.tmp.useTmpfs = true;
       system.switch.enable = true;
       networking.hostName = "birchbox";   # the default, "machine", is a word the bug reports use
       services.treehouse = {
