@@ -310,9 +310,9 @@ def usb_wifi_history(saved, found=None, now=None):
 
 def remember_drives(rec, saved):
     """Retain only the last positive observation of a removed drive. Never copy partitions or labels."""
-    if not isinstance(saved, dict) or saved.get("machine") != rec.get("machine"):
+    if not isinstance(saved, dict) or not rec.get("machine") or saved.get("machine") != rec["machine"]:
         return
-    present = {drive_id(d) for d in rec["drives"]}
+    present = {drive_id(d) for d in rec.get("drives", [])}
     old = {}
     for d in saved.get("drives", []) + saved.get("past_drives", []):
         key = drive_id(d)
