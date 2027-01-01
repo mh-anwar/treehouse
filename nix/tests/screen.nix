@@ -94,7 +94,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("ss -Hltnu | awk '{print $1, $5}' | sort > /tmp/after; diff /tmp/before /tmp/after > /tmp/new || true; cat /tmp/new >&2; "
                         "test $(grep -c '^>' /tmp/new) = 1 && grep -q '^> tcp 127.0.0.1:' /tmp/new")
         url, key = link["url"].split("#k=")
-        machine.succeed(f"su - carol -c 'curl -sf {url}' | grep -q 'Take over'")
+        machine.succeed(f"su - carol -c 'curl -sf {url}' | grep 'Take over' >/dev/null")
         assert machine.succeed(f"su - carol -c 'curl -s -o /dev/null -w %{{http_code}} -d guess {url}key'") == "403"
         assert machine.succeed(f"su - bob -c 'curl -s -o /dev/null -w %{{http_code}} -d {key} {url}key'") == "200"
         assert machine.succeed(f"su - bob -c 'curl -s -o /dev/null -w %{{http_code}} -d {key} {url}key'") == "403", "a link works once"

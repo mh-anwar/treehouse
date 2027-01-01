@@ -80,6 +80,8 @@ pkgs.testers.runNixOSTest {
             print(m.succeed("cat /var/lib/treehouse/nix/peers.json /var/lib/treehouse/nix/authorized_keys"))
         # room is counted from the load, which the start of a VM fills for a minute; answers are cached for 15 s
         oakbox.wait_until_succeeds("awk '{ exit !($1 < 1.5 && $2 < 1.5) }' /proc/loadavg", timeout=600)
+        # so are its disk waits: a machine with a busy disk takes no builds (sbnixremote.defer_remote_build)
+        oakbox.wait_until_succeeds("grep -q '^some avg10=[0-4][.][0-9]* avg60=[0-4][.]' /proc/pressure/io", timeout=600)
         oakbox.sleep(16)
         oakbox.succeed("grep -q 'from=\"100.64.0.1\",restrict ssh-ed25519' /var/lib/treehouse/nix/authorized_keys")
 
