@@ -54,14 +54,17 @@ PKG_WAIT_MAX = 3600      # a package install still running when the agents' wait
 
 
 def du(path):
+    """Only a successful, complete summary is evidence, including a genuine zero."""
     try:
-        r = subprocess.run(["du", "-sx", "--block-size=1", path], capture_output=True, text=True, timeout=600)
-    except subprocess.TimeoutExpired:  # a hung filesystem must not stall the whole cleanup run
+        r = subprocess.run(["du", "-sx", "--block-size=1", "--", path], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    try:
-        return int(r.stdout.split()[0])
-    except (IndexError, ValueError):
+    # du can emit a numeric subtotal even when it could not read part of the home.
+    if r.returncode:
         return None
+    match = re.fullmatch(rb"([0-9]{1,20})\t" + re.escape(os.fsencode(path)) + rb"\n", r.stdout)
+    return int(match[1]) if match else None
 
 
 def user_pass(pw, plan, cmd="_pass", check=None, prefix=(), timeout=PASS_TIMEOUT):
@@ -693,7 +696,6 @@ def cmd_run(cfg, a):
     free_pct = 100 * box["disk_free"] / box["disk_total"]
     low = sb.disk_low(cfg, box["disk_total"], box["disk_free"])
     critical = free_pct < float(cfg["DISK_CRITICAL_FREE_PCT"])
-    scale = 0.5 if low else 1.0
     grace = 0 if critical else sb.cfg_int(cfg, "OVER_BUDGET_GRACE_HOURS") * 3600
     if low:
         sb.log_event("disk_pressure", None, free_pct=round(free_pct, 1), critical=critical)
@@ -708,36 +710,59 @@ def cmd_run(cfg, a):
             pw = pwd.getpwnam(name)
             lim = sb.user_limits(cfg, rec)
             budget = int(float(lim["DISK_BUDGET_GB"]) * (1 << 30))
-            used = du(pw.pw_dir) or 0
+            used = du(pw.pw_dir)
             st = state.setdefault(name, {})
-            over = used > budget
-            if over and not st.get("over_since"):
+            over = used > budget if used is not None else None
+            if used is None:
+                # A failed scan neither starts nor ends an existing grace period.
+                if not a.dry_run:
+                    sb.log_event("janitor_error", name, error="DiskUsageUnavailable")
+            elif over and not st.get("over_since"):
                 st["over_since"] = now
                 sb.log_event("over_budget", name, used=used, budget=budget)
             elif not over:
                 st.pop("over_since", None)
             deadline = st["over_since"] + grace if over else None
+            previous = prev.get("users", {}).get(name) or {}
+            quota = {
+                "disk": used if used is not None else previous.get("disk"),
+                "disk_stale": used is None,
+                "disk_measured": int(time.time()) if used is not None else previous.get("disk_measured"),
+                "budget": budget, "over": over, "over_deadline": deadline,
+            }
+            # An unrelated cleanup failure must not discard the last reading either.
+            usage_out["users"][name] = {**previous, **quota, "freed": 0}
             plan = {
-                "usage": used, "budget": budget, "over": over, "over_deadline": deadline,
+                # The account pass independently compares usage and budget. Send
+                # neither on failure. TTLs and live machine pressure still apply.
+                "usage": used, "budget": budget if used is not None else None,
+                "over": over, "over_deadline": deadline,
                 "over_budget_delete": bool(over and now >= deadline),
-                "force_caches": critical,
-                "project_ttl_days": sb.cfg_int(cfg, "PROJECT_TTL_DAYS") * scale,
-                "cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS") * scale,
+                # du may have taken minutes. Check current stalls before walking
+                # projects again for optional status details. Never defer twice.
+                "defer_project_details": (not a.user and not a.dry_run and not st.get("details_deferred")
+                                          and sb.read_psi("io", include_recent=True).get("full", 0) >= 25),
+                "project_ttl_days": sb.cfg_int(cfg, "PROJECT_TTL_DAYS"),
+                "cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS"),
                 "tmp_ttl_days": tmp_ttl_days(cfg, low),
                 "warn_days": sb.cfg_int(cfg, "WARN_DAYS"),
                 "archive_days": sb.cfg_int(cfg, "ARCHIVE_DAYS"),
-                "worktree_idle_days": int(cfg.get("WORKTREE_IDLE_DAYS", "7") or 0) * scale,
+                "worktree_idle_days": int(cfg.get("WORKTREE_IDLE_DAYS", "7") or 0),
                 "dry_run": a.dry_run, "box": box,
             }
             rep = user_pass(pw, plan)
+            if plan["defer_project_details"] and any(p.get("details_deferred") for p in rep["projects"]):
+                st["details_deferred"] = True
+            else:
+                st.pop("details_deferred", None)
             for d in rep.get("archived", []):
                 if a.dry_run:
                     print(f"{name}: would archive {sb.human(d['bytes']):>8} ~/{sb.printable(d['name'])}")
                 else:
                     sb.log_event("archived", name, project=d["name"], bytes=d["bytes"])
             archive_warning(cfg, name, rec, st, rep["projects"], a.dry_run)
-            if rep["freed"]:
-                used = max(0, used - rep["freed"]) if not a.dry_run else used
+            if rep["freed"] and used is not None and not a.dry_run:
+                quota["disk"] = max(0, used - rep["freed"])
             for d in rep["deleted"]:
                 if a.dry_run:
                     print(f"{name}: would delete {sb.human(d['bytes']):>8} {sb.printable(d['path'])}  "
@@ -745,8 +770,7 @@ def cmd_run(cfg, a):
                 elif d["bytes"] > 50 << 20 or "project" in d["reason"]:
                     sb.log_event("deleted", name, path=d["path"], bytes=d["bytes"], reason=d["reason"])
             usage_out["users"][name] = {
-                "disk": used, "budget": budget, "over": over, "over_deadline": deadline,
-                "projects": len(rep["projects"]),
+                **quota, "projects": len(rep["projects"]),
                 "pending_deletions": [p["name"] for p in rep["projects"] if p.get("delete_on")],
                 # the same with the day each moves to the archive, for the dashboard's "Keep it" (newer pages)
                 "pending": [{"name": p["name"], "on": p["delete_on"]} for p in rep["projects"] if p.get("delete_on")],
@@ -757,7 +781,7 @@ def cmd_run(cfg, a):
             # events.jsonl is world-readable: keep the friend-controlled error text in the journal only
             sb.log_event("janitor_error", name, error=type(e).__name__)
             print(f"{name}: error: {str(e)[-1000:]!r}", file=sys.stderr)
-    owner_cache_passes(cfg, users, a, low)
+    owner_cache_passes(cfg, users, a, low or critical)
     if low:
         low_disk_copies(cfg, a)
     if not a.dry_run:
@@ -781,7 +805,7 @@ def tmp_ttl_days(cfg, low):
 
 def owner_cache_passes(cfg, users, a, low):
     """The owner accounts get no budget and no project archiving, but caches nothing has used for
-    CACHE_TTL_DAYS (and what uv/pnpm can prune) still go: they otherwise grow without end."""
+    CACHE_TTL_DAYS still apply."""
     names = set(sb.admin_users(cfg))
     owner = sb.owner_account(cfg)
     if owner:

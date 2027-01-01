@@ -310,7 +310,9 @@ async function tick(){
   if(r.status&&r.status!='active')flags.push(`<span class="pill bad">${esc(r.status)}</span>`);
   if(r.throttled)flags.push('<span class="pill warn">CPU limited</span>');
   if(r.mem_high&&r.mem>0.9*r.mem_high)flags.push('<span class="pill warn">memory near its limit</span>');
-  if(r.over)flags.push('<span class="pill bad">over disk limit</span>');
+  const counted=r.disk!=null&&!r.disk_stale;
+  const disk=r.disk==null?(r.kind=='friend'?'unknown':'–'):H(r.disk)+(r.disk_stale?' (last known)':'');
+  if(counted&&r.over)flags.push('<span class="pill bad">over disk limit</span>');
   if((r.pending_deletions||[]).length)flags.push(`<span class="pill warn">${r.pending_deletions.length} project${r.pending_deletions.length>1?'s':''} soon archived</span>`);
   if(r.kind=='friend'&&!r.online)flags.push('<span class="pill">offline</span>');
   const svcs=(r.services||[]).map(x=>`<span class="pill ${x.state=='running'?'ok':x.state=='failed'?'bad':''}">${esc(x.name)}</span>`).join(' ');
@@ -319,7 +321,7 @@ async function tick(){
   <td>${spark(r.history)}</td>
   <td class="num mini">${H(r.mem)} <span class="mut">/ ${r.mem_max?H(r.mem_max):'–'}</span>${bar(pct(r.mem||0,memCap))}${r.mem_cache>(64<<20)?`<div class="mut">+ ${H(r.mem_cache)} reclaimable cache</div>`:''}</td>
   <td class="num">${r.pids??'–'}</td>
-  <td class="num mini">${r.disk!=null?H(r.disk):'–'} <span class="mut">/ ${r.budget?H(r.budget):'–'}</span>${r.budget?bar(pct(r.disk,r.budget)):''}</td>
+  <td class="num mini">${disk} <span class="mut">/ ${r.budget?H(r.budget):'–'}</span>${counted&&r.budget?bar(pct(r.disk,r.budget)):''}</td>
   <td class="num mut">${esc(r.ports||'')}</td><td>${svcs}</td></tr>`}).join('');
  const t=x=>new Date(x*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
  document.getElementById('foot').textContent=`Automatic cleanup last ran ${s.janitor_ran?t(s.janitor_ran):'never'} · refreshed ${new Date().toLocaleTimeString()}`;

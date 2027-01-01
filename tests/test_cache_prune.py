@@ -7,12 +7,30 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 import sbclean  # noqa: E402
 
 DAY = 86400
+
+
+class CacheRetention(unittest.TestCase):
+    def test_over_budget_no_blanket_purge_or_tmp_checkout_deletion(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        temp = Path(home, "temp")
+        repo = temp / "checkout"
+        (repo / ".git").mkdir(parents=True)
+        tool = Path(home, ".cache", "unknown")
+        tool.parent.mkdir()
+        tool.write_text("new")
+        plan = dict(cache_ttl_days=30, tmp_ttl_days=2, tmp_dirs=[str(temp)], usage=2, budget=1,
+                    project_ttl_days=20, warn_days=3, archive_days=14)
+        with mock.patch.dict(os.environ, HOME=home), mock.patch.object(time, "time", return_value=time.time() + 3 * DAY):
+            self.assertEqual(sbclean.run_pass(plan)["deleted"], [])
+        self.assertTrue(tool.exists() and repo.exists())
 
 
 class NestedCaches(unittest.TestCase):
@@ -23,7 +41,7 @@ class NestedCaches(unittest.TestCase):
             d = os.path.join(pw, name)
             os.makedirs(d)
             f = os.path.join(d, "chrome")
-            open(f, "w").write("x" * 1000)
+            Path(f).write_text("x" * 1000)
             t = time.time() - age * DAY
             os.utime(f, (t, t))
             os.utime(d, (t, t))
@@ -35,12 +53,58 @@ class NestedCaches(unittest.TestCase):
 
     def test_old_build_goes_new_one_stays(self):
         plan = {"cache_ttl_days": 7, "tmp_ttl_days": 3, "tmp_dirs": []}
-        rows = sbclean.clean_caches(plan, self.home, time.time(), set(), False, False)
+        rows = sbclean.clean_caches(plan, self.home, time.time(), set(), False)
         gone = {os.path.basename(r["path"]) for r in rows}
         self.assertIn("chromium-1248", gone)
         self.assertNotIn("chromium-1254", gone)
         self.assertNotIn("ms-playwright", gone)
         self.assertTrue(os.path.isdir(os.path.join(self.home, ".cache", "ms-playwright", "chromium-1254")))
+
+    def test_fresh_build_needs_no_walk_and_stale_size_uses_one_walk(self):
+        root = Path(self.home, ".cache", "ms-playwright")
+        stale, fresh = root / "chromium-1248", root / "chromium-1254"
+        now = time.time()
+        old = now - 30 * DAY
+        nested = stale / "nested"
+        nested.mkdir()
+        (nested / "data").write_bytes(b"test")
+        for path in (stale, nested, nested / "data"):
+            os.utime(path, (old, old))
+        size = sbclean.tree_size(stale)
+        plan = {"cache_ttl_days": 7, "tmp_ttl_days": 3, "tmp_dirs": [], "disk_pressure": True}
+        with mock.patch.object(os, "scandir", wraps=os.scandir) as scans:
+            rows = sbclean.clean_caches(plan, self.home, now, set(), True)
+        self.assertEqual(rows, [{"path": str(stale), "bytes": size, "reason": "cache"}])
+        visits = [call.args[0] for call in scans.call_args_list]
+        self.assertNotIn(str(fresh), visits)
+        self.assertEqual(visits.count(str(stale)), 1)
+        self.assertEqual(visits.count(str(nested)), 1)
+
+    def test_recent_reads_git_and_incomplete_walks_keep_old_folders(self):
+        root = Path(self.home, ".cache")
+        now = time.time()
+        old = now - 30 * DAY
+        for name in ("recent", "repo", "busy", "unreadable"):
+            (root / name).mkdir()
+        note = root / "recent" / "note"
+        note.touch()
+        os.utime(note, (now, old))
+        (root / "repo" / ".git").mkdir()
+        os.utime(root / "repo" / ".git", (old, old))
+        for name in ("recent", "repo", "busy", "unreadable"):
+            os.utime(root / name, (old, old))
+        self.assertEqual(sbclean.last_used(str(root / "recent")), note.stat().st_atime)
+        scan = os.scandir
+
+        def restricted(path):
+            if path == str(root / "unreadable"):
+                raise PermissionError
+            return scan(path)
+
+        plan = {"cache_ttl_days": 7, "tmp_ttl_days": 3, "tmp_dirs": []}
+        with mock.patch.object(os, "scandir", side_effect=restricted):
+            rows = sbclean.clean_caches(plan, self.home, now, {str(root / "busy")}, True)
+        self.assertEqual([row["path"] for row in rows], [str(root / "ms-playwright" / "chromium-1248")])
 
     def test_nested_claude_tmp_prunes_only_stale_projects(self):
         tmp = tempfile.mkdtemp(prefix="sbtmp-")
@@ -50,13 +114,13 @@ class NestedCaches(unittest.TestCase):
             d = os.path.join(cdir, name)
             os.makedirs(d)
             f = os.path.join(d, "blob")
-            open(f, "w").write("x" * 1000)
+            Path(f).write_text("x" * 1000)
             t = time.time() - age * DAY
             os.utime(f, (t, t))
             os.utime(d, (t, t))
         os.utime(cdir, (time.time(), time.time()))
         plan = {"cache_ttl_days": 7, "tmp_ttl_days": 2, "tmp_dirs": [tmp]}
-        rows = sbclean.clean_caches(plan, self.home, time.time(), set(), False, False)
+        rows = sbclean.clean_caches(plan, self.home, time.time(), set(), False)
         gone = {os.path.basename(r["path"]) for r in rows}
         self.assertIn("-old-proj", gone)
         self.assertNotIn("-active-proj", gone)

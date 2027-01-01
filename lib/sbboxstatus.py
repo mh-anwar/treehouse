@@ -151,7 +151,7 @@ def advice(g):
                    + ". People looking at the machine can't tell what they're for: when it fits the conversation, "
                      "ask the user and run `box serve describe NAME --about \"...\" --important|--safe-to-stop`.")
     j = g["janitor"]
-    if j.get("over_budget"):
+    if j.get("over_budget") and not j.get("disk_stale"):
         out.append(f"You are OVER your disk budget. Caches and build outputs were wiped. "
                    f"Delete things you don't need, or the oldest idle, fully pushed projects will be removed "
                    f"after {fmt_ts(j['over_budget_deadline'])}." if j.get("over_budget_deadline")
@@ -523,9 +523,10 @@ def cmd_status(a):
         lines.append(f"You: CPU {live.get('cpu_pct', 0)}% | "
                      f"RAM {size_text(live.get('mem_used') if live.get('mem_used') is not None else live.get('mem', 0))} ({mem_lim}) | "
                      f"processes {live.get('pids', 0)} of {lim['TASKS_MAX']} | "
-                     + (f"disk {sb.size_text(j.get('disk'))} of {lim['DISK_BUDGET_GB']} GB" if j.get('disk') else
-                        f"disk not counted yet (you can use {lim['DISK_BUDGET_GB']} GB)")
-                     + (f" (measured {fmt_ts(j['measured'])})" if j.get('measured') else ""))
+                     + (f"disk {sb.disk_usage_text(j)} of {lim['DISK_BUDGET_GB']} GB" if j.get("disk") is not None else
+                        f"disk use unknown (you can use {lim['DISK_BUDGET_GB']} GB)")
+                     + (f" (measured {fmt_ts(j['measured'])})"
+                        if j.get("measured") and j.get("disk") is not None and not j.get("disk_stale") else ""))
         if g["ports"]:
             lines.append(f"Ports: {g['ports'][0]}-{g['ports'][1]}  |  servers: "
                          + (", ".join(f"{s['name']}({s['state']})" for s in j.get("services", [])) or "none"))
