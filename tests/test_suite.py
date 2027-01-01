@@ -102,7 +102,7 @@ class Hook(unittest.TestCase):
         self.assertTrue(self.run_hook(agent="a1"))
 
     def test_a_refused_command_gets_only_the_refusal(self):
-        self.assertEqual(self.run_hook("timeout 60 npm test", agent="a1")["permissionDecision"], "deny")
+        self.assertEqual(self.run_hook("pkill -f app.js; npm test", agent="a1")["permissionDecision"], "deny")
         self.assertTrue(self.run_hook(agent="a1"))
 
     def test_switches(self):
