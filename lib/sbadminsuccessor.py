@@ -12,6 +12,7 @@ import sbfollow
 import sbpower
 import sbrecovery
 import sbsuccessor
+import sbsuccessorsite as site
 import sbt3refresh
 import sbt3snapshot
 import sbunits
@@ -60,7 +61,7 @@ def _daemon(on):
 def _watching(now):
     """What the watch saw: {"last_s", "error", "would", "since"}: how often this machine would have taken over."""
     cur = sb.read_json(WATCH_NOW, {}) or {}
-    would, since = 0, 0
+    would, stops, since = 0, 0, 0
     try:
         with open(WATCH_LOG) as f:
             for line in f:
@@ -70,10 +71,11 @@ def _watching(now):
                     continue
                 since = since or int(e.get("ts") or 0)
                 would += e.get("event") == "would_takeover"
+                stops += e.get("event") == "would_stop"
     except OSError:
         pass
     return {"last_s": int(now - cur["ts"]) if cur.get("ts") else None, "error": str(cur.get("error") or ""),
-            "main": cur.get("main") or "", "would": would, "since": since}
+            "main": cur.get("main") or "", "would": would, "stops": stops, "since": since}
 
 
 def witness_offer(cfg):
@@ -218,8 +220,9 @@ def successor_status(cfg):
         "excluded": sorted(excluded),
         "order": [m["name"] for m in ranked],
         "ineligible": ineligible,
-        "moves": ["accounts", "invites", "website", "phone alerts", "role-following servers"],
-        "stays": ["T3 chats and projects (automatic transfer is unavailable)" if copies_on else "T3 chats and projects (copies are off)"],
+        "notice": sb.read_json(site.NOTICE, {}),
+        "moves": ["public site", "verified site T3 history", "phone alerts", "role-following servers"],
+        "stays": ["running agents, project files, personal T3 homes and work after the last copy"],
         "role_locked": "BOX_ROLE" in sb.nix_settings(),
         **({"watching": _watching(now)} if mode == "watch" else {}),
     }
@@ -234,7 +237,7 @@ def successor_test(cfg, *, owner_checks_history=False):
     if st["role_locked"]:
         issues.append("This machine's role is fixed in its NixOS settings and cannot move automatically.")
     if st["mode"] != "active":
-        issues.append("Automatic takeover is unavailable. Watching records what would happen and leaves services in place.")
+        issues.append("Automatic takeover is off. Watching records what would happen and leaves services in place.")
     if st["mode"] == "watch":
         watching = st["watching"]
         if watching.get("error") or watching.get("last_s") is None or not 0 <= watching["last_s"] < 120:
@@ -293,38 +296,34 @@ def successor_action(cfg, req, by):
     if op in ("copies-enable", "copies-disable"):
         import sbcopysetup
         return sbcopysetup.configure(cfg, by, op == "copies-enable", arg)
+    if str(cfg.get("SUCCESSOR_MODE")).lower() == "active" and op in ("setup", "witness", "off", "watch", "on", "active"):
+        return {"ok": False, "error": "The public T3 is under permit control. Fence both machines before removing that control."}
     if op == "setup":
         return successor_setup(cfg, req, by, me, boxes)
     if op in ("on", "active"):
-        return {"ok": False, "error": "Automatic takeover is unavailable until every machine can safely hand over services. "
-                                      "Use box successor watch to check the standby machines."}
+        if handover_state().get("pending"):
+            return {"ok": False, "error": "Wait for the manual handover to finish."}
+        try:
+            site.arm(cfg, me, by)
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": str(exc)[:240]}
+        _daemon(True)
+        sb.log_event("successor_mode", by, mode="active")
+        return {"ok": True, "message": "Permit control requested. Check box successor for the confirmed main machine."}
     if op == "watch":
-        if "BOX_ROLE" in sb.nix_settings():
-            return {"ok": False, "error": "Remove BOX_ROLE from this machine's NixOS settings before arming Successor."}
         witness = str(req.get("witness") or cfg.get("SUCCESSOR_WITNESS") or "").strip()
         if not witness or not os.path.isfile(sbwitness.SIGNERS):
             return {"ok": False, "error": "Set up the referee first: box successor setup"}
-        if str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower() == "active":
-            return {"ok": False, "error": "Automatic takeover is on. Turn it off first: box successor off"}
         sb.set_config({"SUCCESSOR_MODE": "watch", "SUCCESSOR_WITNESS": witness})
         _daemon(True)
         sb.log_event("successor_mode", by, mode="watch")
         return {"ok": True, "mode": "watch", "message": "Watching only: nothing moves by itself. The other machines "
                                                         "join in within a few minutes. box successor shows what it saw."}
     if op == "off":
-        if str(cfg.get("SUCCESSOR_MODE") or "off") != "active":     # watching never touched the role
-            sb.set_config({"SUCCESSOR_MODE": "off"})
-            _daemon(False)
-            sb.log_event("successor_mode", by, mode="off")
-            return {"ok": True, "mode": "off", "message": "Successor rule is now off."}
-        restored_role = sbsuccessor.effective_role(cfg, sb.STATE_DIR, me)
-        if "BOX_ROLE" not in sb.nix_settings():
-            sb.set_config({"SUCCESSOR_MODE": "off", "BOX_ROLE": restored_role})
-        else:
-            sb.set_config({"SUCCESSOR_MODE": "off"})
+        sb.set_config({"SUCCESSOR_MODE": "off"})
         _daemon(False)
         sb.log_event("successor_mode", by, mode="off")
-        return {"ok": True, "mode": "off", "message": f"Successor rule is now off (this machine is {restored_role})."}
+        return {"ok": True, "mode": "off", "message": "Successor rule is now off."}
     if op == "witness":
         sb.set_config({"SUCCESSOR_WITNESS": arg})
         return {"ok": True, "witness": arg,

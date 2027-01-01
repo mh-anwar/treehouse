@@ -83,7 +83,9 @@ class Standby(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mtime_ns, int(self.wire.split(b"\n", 1)[0].split()[3]))
         first = Path(standby.recover(self.folder, "oak", 7200)["home"]) / backup.T3_DB
         first.write_bytes(b"local change")
-        second = Path(standby.recover(self.folder, "oak", 7200)["home"]) / backup.T3_DB
+        promoted = standby.recover(self.folder, "oak", 7200, probe=True)
+        second = Path(promoted["home"]) / backup.T3_DB
+        self.assertEqual(promoted["capture"], int(self.path.stat().st_mtime))
         self.assertEqual(first.read_bytes(), b"local change")
         self.assertEqual(second.read_bytes(), self.path.read_bytes())
         self.assertFalse(second.samefile(self.live))
@@ -343,6 +345,14 @@ class Standby(unittest.TestCase):
             result = standby.command(cfg, "export", "oak")
             self.assertIn("main role", result["error"])
             out.buffer.write.assert_not_called()
+            # The account sees the public permit but cannot read the private authority.
+            cfg.update(SUCCESSOR_MODE="active")
+            with mock.patch.object(standby, "export", return_value={"ok": True}), \
+                    mock.patch.object(time, "clock_gettime", return_value=10):
+                for main, until, ok in [("oak", 11, True), ("oak", 10, False), ("elm", 11, False)]:
+                    lease = {"main": main, "epoch": 1, "until_mono": until}
+                    with mock.patch.object(standby.sb, "read_json", return_value=lease):
+                        self.assertEqual(standby.command(cfg, "export", "oak")["ok"], ok)
 
     def test_only_site_owner_and_linked_machines(self):
         cfg = {"BOXES": "oak=100.64.0.1 elm=100.64.0.2"}

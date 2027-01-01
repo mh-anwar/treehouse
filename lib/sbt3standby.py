@@ -503,7 +503,7 @@ def fetch(folder, machine, dest, age, *, rehearse=False):
     return result
 
 
-def recover(folder, machine, age, *, rehearse=False, previous=False, receipt=None):
+def recover(folder, machine, age, *, rehearse=False, previous=False, receipt=None, probe=False):
     path = folder / ("previous.sqlite" if previous else "statev2.sqlite")
     if receipt is None:
         _clear_partials(folder)
@@ -526,15 +526,19 @@ def recover(folder, machine, age, *, rehearse=False, previous=False, receipt=Non
         _checked(dst, machine, age, receipt=receipt, already_verified=True)
         with dst.open("rb") as f:
             os.fsync(f.fileno())
-        if rehearse:
-            # Exercise SQLite's actual writer and journal in the throwaway home. Never start T3.
+        if rehearse or probe:
+            # A promotion tests the exact generation it keeps, under the same directory lock.
             with contextlib.closing(sqlite3.connect(dst.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("CREATE TABLE treehouse_restore_probe(value INTEGER)")
                 db.rollback()
-            _checked(dst, machine, age, receipt=receipt)
-            return dict(result, rehearsed=True)
+            result = _checked(dst, machine, age, receipt=receipt)
+            if rehearse:
+                return dict(result, rehearsed=True)
+            result["capture"] = int(dst.stat().st_mtime)
+            for parent in (dst.parent, dst.parent.parent, home, folder):
+                _sync_folder(parent)
         keep = True
         return dict(result, home=str(home))
     finally:
@@ -558,7 +562,16 @@ def run(cfg, op, machine):
             raise Refused("Only another linked machine can request this history over SSH.")
         if os.environ.get("SHAREDBOX_PRIMARY_SNAPSHOT") == "1":
             import sbfed
-            if sbfed.role(cfg, me=machine) != "primary":
+            # The site account cannot read the private authority record. The root-published
+            # permit is sufficient for this read-only export, never for starting a writer.
+            if cfg.get("SUCCESSOR_MODE") == "active":
+                import sbsuccessor
+                permit = sb.read_json(sbsuccessor.LEASE_RUN, {})
+                current = (sbsuccessor.lease_valid(permit, "role", time.clock_gettime(time.CLOCK_BOOTTIME))
+                           and permit.get("main") == machine)
+            else:
+                current = sbfed.role(cfg, me=machine) == "primary"
+            if not current:
                 raise Refused("This machine no longer has the main role.")
         return export(cfg, owner, machine, sys.stdout.buffer)
     root = _private(Path(owner.pw_dir) / ".treehouse-standby")
@@ -585,7 +598,8 @@ def run(cfg, op, machine):
             message = "Restored and tested a temporary writable history, then removed it. No service was started."
         elif op in ("recover", "recover-older", "recover-previous"):
             result = recover(folder, machine, age if op == "recover" else float("inf"),
-                             previous=op == "recover-previous")
+                             previous=op == "recover-previous",
+                             probe=op == "recover" and os.environ.get("SHAREDBOX_PRIMARY_SNAPSHOT") == "1")
             message = f"Restored the history ({result['age_s']} seconds old) in a separate home at {result['home']}. No service was started."
         else:
             result = _checked(folder / "statev2.sqlite", machine, age)
