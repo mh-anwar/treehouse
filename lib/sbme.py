@@ -1906,23 +1906,18 @@ def stats(home=None):
 
 def search(home, words, limit=20, thinking=False):
     """Full-text search, newest first. Reasoning (role 'thinking') is left out unless thinking=True."""
-    con = connect(db_path(home), readonly=True)
-    rows = con.execute(
-        "SELECT datetime(m.ts,'unixepoch','localtime'), s.box, s.agent, m.role, coalesce(s.title,''), "
-        "snippet(messages_fts, 0, '[', ']', '…', 24) FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid "
-        "JOIN sessions s ON s.id=m.sid WHERE messages_fts MATCH ? AND (? OR m.role!='thinking') "
-        "ORDER BY m.ts DESC LIMIT ?", (words, 1 if thinking else 0, limit)).fetchall()
-    con.close()
-    return rows
+    with contextlib.closing(connect(db_path(home), readonly=True)) as con:
+        return con.execute(
+            "SELECT datetime(m.ts,'unixepoch','localtime'), s.box, s.agent, m.role, coalesce(s.title,''), "
+            "snippet(messages_fts, 0, '[', ']', '…', 24) FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid "
+            "JOIN sessions s ON s.id=m.sid WHERE messages_fts MATCH ? AND (? OR m.role!='thinking') "
+            "ORDER BY m.ts DESC LIMIT ?", (words, 1 if thinking else 0, limit)).fetchall()
 
 
 def sql(home, query):
-    con = connect(db_path(home), readonly=True)
-    cur = con.execute(query)
-    cols = [d[0] for d in cur.description or []]
-    rows = cur.fetchall()
-    con.close()
-    return cols, rows
+    with contextlib.closing(connect(db_path(home), readonly=True)) as con:
+        cur = con.execute(query)
+        return [d[0] for d in cur.description or []], cur.fetchall()
 
 
 def cleaned(con):

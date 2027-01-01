@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -71,7 +72,7 @@ class MeTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_exports_release_the_history_lock_even_on_disconnect(self):
+    def test_history_connections_close_on_disconnect_and_bad_queries(self):
         sbme.ingest(self.home, "boxb")
         opened = []
         connect = sbme.connect
@@ -92,6 +93,12 @@ class MeTest(unittest.TestCase):
             self.assertIsNone(opened[-1].lock)
             with sbme._lock(os.path.dirname(sbme.db_path(self.home)), exclusive=True, wait=0):
                 pass
+            for query, invalid in ((sbme.sql, "DELETE FROM messages"), (sbme.search, '"unterminated')):
+                with self.subTest(query=query.__name__):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        query(self.home, invalid)
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        opened[-1].execute("SELECT 1")
 
     def test_legacy_export_closes_pipe_and_waits_on_bad_data(self):
         modern = mock.Mock(returncode=2, stdout=io.StringIO(), stdin=io.StringIO())
@@ -193,8 +200,6 @@ class MeTest(unittest.TestCase):
         self.assertEqual(len(sbme.search(self.home, "gate")), 2)
         cols, rows = sbme.sql(self.home, "SELECT count(*) FROM messages WHERE sid='boxa:claude:s1'")
         self.assertEqual(rows[0][0], 5)
-        with self.assertRaises(Exception):
-            sbme.sql(self.home, "DELETE FROM messages")                 # read-only
 
     def test_export_import_between_boxes(self):
         sbme.ingest(self.home, "boxb")
@@ -330,6 +335,18 @@ else: print(*sbme.export_since({self.home!r}, 0, "boxb"), sep="\\n")
     def test_due(self):
         self.assertTrue(sbme.due(self.home))
         sbme.ingest(self.home, "boxa")
+        sbtestenv.load_box()
+        import sbboxprojects as projects
+        with (mock.patch.object(projects, "HOME", self.home),
+              mock.patch.object(projects.sb, "read_psi", return_value={"full": 25}),
+              mock.patch.object(projects, "telemetry_tick") as telemetry,
+              mock.patch.object(sbme, "keep_history", side_effect=AssertionError("started history pass")),
+              mock.patch.object(sys, "stdin", io.StringIO("{}")),
+              mock.patch.object(sys, "stdout", io.StringIO()) as out):
+            projects.cmd_me_tick(None)
+            self.assertFalse(json.loads(out.getvalue())["ran"])
+            telemetry.assert_called_once()
+        # A deferred pass must still be due once the disk recovers.
         self.assertTrue(sbme.due(self.home))
         self.assertFalse(sbme.due(self.home))
 
@@ -516,7 +533,6 @@ class FullHistoryTest(unittest.TestCase):
         self.assertEqual((r["parsed"], r["raw"]["copied"]), (3, 3))
 
     def test_migration_from_old_schema(self):
-        import sqlite3
         sbme.ensure_dir(self.home)
         con = sqlite3.connect(sbme.db_path(self.home))
         con.executescript(OLD_SCHEMA)
@@ -618,7 +634,6 @@ class FullHistoryTest(unittest.TestCase):
             self.assertIn("unz(b.output_z)", f.read())
 
     def test_t3_threads(self):
-        import sqlite3
         ud = os.path.join(self.home, ".t3/userdata")
         os.makedirs(ud)
         with open(os.path.join(ud, "environment-id"), "w") as f:
@@ -673,7 +688,6 @@ class FullHistoryTest(unittest.TestCase):
     def test_t3_turn_items(self):
         """Providers without a transcript here: the whole thread from T3's turn items, in order, with reasoning,
         commands and output, tool calls, edits and searches; a T3 ingested before turn items is read again once."""
-        import sqlite3
         ud = os.path.join(self.home, ".t3/userdata")
         os.makedirs(ud)
         t3 = sqlite3.connect(os.path.join(ud, "statev2.sqlite"))
@@ -808,7 +822,6 @@ class SecondHomeTest(unittest.TestCase):
 
 
 def t3_store(home, env, tid, title):
-    import sqlite3
     ud = os.path.join(home, ".t3/userdata")
     os.makedirs(ud)
     with open(os.path.join(ud, "environment-id"), "w") as f:
