@@ -1,16 +1,62 @@
 # Successor rule for machines
 
-**Watching and manual takeover are available. Automatic takeover stays disabled.** A fresh installation starts
-with Successor off. Joining a group can start the same watch as the main machine. An upgrade leaves those choices
-in place. Running `box successor on` makes no change.
+**Off by default.** Watch mode measures outages without changing roles. Automatic takeover is experimental
+and covers a dedicated public T3 for the site account and one prepared standby. It does not move personal
+T3 homes, project directories, credentials for coding tools, or running processes. Keep real groups in watch
+mode pending a drill with the actual tunnel, sign-in and T3 release.
 
-The watch can measure how long a standby would wait. It cannot move T3 chats, live agent processes or projects.
-A T3 backup is a recovery copy. It does not make another machine ready to take writes. Keep the linked T3
-environments available for work placement. Before moving a single public hub automatically, verify a current
-restorable copy, a single writer, service credentials and routing on the standby, and a fenced return of the
-old hub. A stalled system manager must also be proven unable to keep serving after its deadline.
+## Run a watch for several days
 
-The rest of this document describes the takeover design and the parts exercised in tests.
+1. Install the same revision on all linked machines. Check `box machines check` for missing keys and
+   confirm the current main. A new member starts unarmed. Upgrades keep local choices.
+2. With approval to update Cloudflare, run `box successor setup` on the main. This **deploys** the bundled
+   Worker and updates membership. Preserve the existing Durable Object and its signing key. An older Worker
+   without request binding cannot be used. For a compatible, already deployed referee use
+   `box successor setup --witness https://witness.example.net` instead, replacing the example URL.
+   This still updates registration. Skip setup when already registered with the current code and key.
+3. Run `box successor watch` on the main. Wait for signed roster sync, then check `box successor` on
+   each linked machine. All should report watch mode, the same main and recent contact without errors.
+   Check `box successor test --json` and `box copies status --json` on the intended standby. A watch can
+   measure silence without a usable copy. The test lists missing prerequisites and says automatic takeover is off.
+4. Check the counts of missed permits and possible takeovers each day and after a planned restart. Inspect
+   `/var/lib/sharedbox/successor/watch.jsonl` for timestamps and errors. Stop with `box successor off`
+   on the main and verify the others follow. Watching never authorizes a managed promotion.
+
+The main sends two requests every 30 seconds and each follower sends one every 15 seconds. Budget about
+5,760 requests per machine per day plus retries, or 28,800 for five machines. One SQLite Durable Object
+awake all day at 128 MiB uses about 10,800 GB-s. On [Workers Free](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+the daily allowances are 100,000 requests and 13,000 GB-s. Expect no added charge within all account limits.
+Check actual usage including other Workers and SQLite reads and writes. Exceeding free limits can interrupt
+the watch. The referee sees machine codes, public keys, network metadata, times and role state. No chats or
+tunnel credentials are sent. Watch mode alone does not enable history transfers.
+
+## Isolated takeover drill
+
+Run `nix build .#checks.x86_64-linux.successor --no-link -L`. The three guests use real signed requests,
+systemd, the public gate and SQLite recovery. Only the guest package has shortened times. A local verifier,
+a small T3-like writer and a tunnel stand-in replace external services. The separate standby VM test covers SSH transfer.
+
+For a disposable group, configure the same public URL, tunnel credentials, Access audience, team domain,
+owner emails and T3 release on both machines. Provision secrets locally through a trusted channel. No secrets
+are copied by Successor. Keep the standby tunnel stopped. Set a dedicated `OWNER_SITE_T3` port and home on
+each, distinct from personal T3. Only the main needs an existing site history. Remove any previous auto-start
+for this dedicated writer and stop it before switching control. Leave personal servers alone. Check the
+standby has a fresh successful `box copies enable birchbox` transfer and drill, replacing birchbox with the main.
+Allow space for two saved generations and a new recovered home. Check the group is watching first.
+
+Run `box successor on` on the standby first, then on the main, as the site account. The standby waits for
+a signed indication that the main has entered permit control. Each machine stores a secondary static role.
+A clean stop of the main daemon announces up to an hour of planned downtime. A successful renewal cancels it.
+If the notice cannot reach the referee, the ordinary ten-minute silence rule applies. A complete referee outage
+stops the public writer after seven minutes and prevents any replacement until contact resumes.
+
+After a takeover check `box successor` on both machines. It reports copy age at takeover and warns about
+untransferred work. The returning machine checks the database and its write-ahead log for changes since
+the capture. File times can flag housekeeping as well as new messages. Every restore has a new home. Compare later work on the former main manually. It stays
+secondary, with no automatic failback or second transfer in the other direction. This is a single handoff.
+The active mode refuses a local switch back to an unconditional main. To dismantle a drill, isolate both
+guests, stop the daemon and role services on both, verify the writers and tunnel are down, then discard the
+guests. Never recover by starting another copy while the old writer might still be running.
 
 ## How authority and safety work (`lib/sbsuccessor.py`)
 
@@ -27,7 +73,9 @@ The rest of this document describes the takeover design and the parts exercised 
      The stop check gives all role services together 90 seconds, including time waiting for the lease lock.
      The tunnel and Telegram receive stop requests before any user folders are scanned. A separate process
      gets at most ten seconds for discovery. Failure to enumerate or verify stops fails the check.
-     This deadline cannot guarantee shutdown when the kernel or service manager itself stalls.
+     A separate supervisor checks the public T3 permit every second and kills the entire service group on
+     expiry even if the system manager stalls. This assumes the kernel is running and schedules the supervisor.
+     A frozen machine or a kernel stuck in disk I/O still needs an independent hardware watchdog.
    - The witness stores a minimum wait of ten minutes, or the longer wait chosen during setup. A standby may wait
      longer locally. Neither setting lengthens the permit. Both clocks must have seen enough silence.
      Repeating setup updates the shared wait. An older witness record defaults to ten minutes.
@@ -35,7 +83,7 @@ The rest of this document describes the takeover design and the parts exercised 
 3. **Proof of previous reply:** every renewal echoes the witness's previous reply token so a main machine on a
    one-way network partition (can send, cannot receive) cannot keep blocking a takeover.
 4. **Role and data are separate ("homes"):**
-   - **With copies off (default):** accounts, invites, the website, phone alerts, and `--follows-main` servers move.
+   - **With copies off (default):** a standby cannot automatically take over.
      Your T3 chats, projects, and running agents stay on their home machine and are never stopped, fenced, or held
      back when that machine returns.
    - **With copies on (opt-in)** the experimental handoff requires a successful local restore drill before
@@ -47,7 +95,7 @@ The rest of this document describes the takeover design and the parts exercised 
 6. **Peer-confirmation fallback (simulation only).** the main machine may continue while *every*
    other member confirms it, protected by the durable own-promise rule (a machine never acts as main until 10 min
    after last confirming another machine, or after boot unless resuming its own acting epoch).
-7. **Without a witness:** no automatic takeover happens; the owner gets one alert and a manual takeover button
+7. **Without a witness:** no automatic takeover happens. With the rule off there is a manual takeover command
    (`box successor take --i-switched-it-off`), marked as `forced: true` in the record.
 
 ## Checking the saved T3 history
@@ -200,7 +248,7 @@ On the selected standby the test checks the transferred history as the owner acc
 checking the standby's unrelated T3. An old successful transfer can remain usable during a source
 outage, until its age limit. Neither the report nor a passing drill grants permission to serve traffic.
 
-Recovery always requires an explicit request. Copies do not change the public site, start T3, transfer
+Outside an armed handoff recovery requires an explicit request. Copies alone do not change the public site, start T3, transfer
 project files, restore external credentials or move running agents. A database check cannot prove that
 those projects, accounts or services are ready.
 
@@ -259,7 +307,8 @@ machines start and stop watching with the main one. Arming (`box successor on`) 
 box successor                              # status, main machine, dynamic takeover order
 box successor setup [--witness URL]        # on the main machine: install or update the witness, register the machines
 box successor watch                        # watch-only mode: logs what it would do, never switches
-box successor off                          # turn off the Successor rule
+box successor off                          # stop watching
+box successor on                           # isolated drill only, standby first
 box successor prefer|exclude|allow NAME    # shape the takeover order
 box successor test                         # read-only readiness check across machines
 box successor take --i-switched-it-off     # only with Successor off and the old main confirmed off

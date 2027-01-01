@@ -205,6 +205,17 @@ class Machines(unittest.TestCase):
         self.assertEqual([(e["event"], e["from"]) for e in log], [("would_takeover", "birchbox")])
         self.assertEqual(self.sender("oakbox")("/view", {})["main"], "birchbox")
         self.assertFalse(oak.permit_until_mono > 0)
+        # A standby switched on first cannot take over from an unfenced, watch-only main.
+        send = self.sender("birchbox")
+        self.assertFalse(send("/view", {})["managed"])
+        self.assertTrue(w.renew(birch, send, lambda: clock[0], managed=True)[1]["ok"])
+        self.assertTrue(send("/view", {})["managed"])
+        self.assertTrue(send("/restart", {"epoch": 1, "duration_s": 60})["ok"])
+        self.assertTrue(send("/view", {})["restarting"])
+        look(birch, bs, "birchbox")
+        view = send("/view", {})
+        self.assertFalse(view["restarting"])
+        self.assertFalse(view["managed"])
 
 
 class Standalone(Machines):
@@ -236,7 +247,7 @@ class Standalone(Machines):
         main, standby = self.node("birchbox"), self.node("oakbox")
         send, receive = self.sender(main.name), self.sender(standby.name)
         main.sync_view(send("/view", {}), now[0])
-        sent, grant = w.renew(main, send, lambda: now[0])
+        sent, grant = w.renew(main, send, lambda: now[0], managed=True)
         self.assertTrue(main.on_witness_grant_or_renew(sent, grant, now[0]))
         view = receive("/view", {})
         standby.sync_view(view, now[0])
@@ -251,7 +262,7 @@ class Standalone(Machines):
         self.assertFalse(standby.is_active(now[0]))
 
         def take():
-            return receive("/takeover", {"expected_epoch": view["epoch"], "expected_counter": view["counter"],
+            return receive("/takeover", {"managed": True, "expected_epoch": view["epoch"], "expected_counter": view["counter"],
                                          "boot_id": standby.boot_id, "observed_wait_s": standby.observed_wait(now[0])})
 
         with self.assertRaises(urllib.error.URLError):
@@ -305,7 +316,7 @@ class Fleet(unittest.TestCase):
             adm.follow_witness(now, None)
             self.assertEqual(conf.call_args[0][0], {"SUCCESSOR_MODE": "off"})
 
-    def test_arming_is_refused_for_now(self):
+    def test_arming_without_watch_and_site_is_refused(self):
         adm = sbtestenv.load_admin()
         cfg = dict(sb.DEFAULTS, BOXES="birchbox=100.64.0.1 oakbox=100.64.0.2", SUCCESSOR_WITNESS="https://witness.example.net")
         with mock.patch.object(adm, "fed_me", return_value="birchbox"), mock.patch.object(sb, "set_config") as conf:

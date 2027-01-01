@@ -1,0 +1,12 @@
+[Unit]
+Description=Treehouse public T3 with a main permit
+After=network-online.target
+
+[Service]
+ExecCondition=/usr/lib/sharedbox/sharedbox-successor may-run site
+ExecStart=/usr/lib/sharedbox/sharedbox-successor site
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillMode=control-group
+OOMScoreAdjust=-500

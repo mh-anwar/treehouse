@@ -105,12 +105,13 @@ def post(url, path, sender, payload, key_path, timeout=10, signers=None, headers
     return reply
 
 
-def renew(node, send, clock):
+def renew(node, send, clock, *, managed=False):
     """The main machine reports in: (when it was sent, the reply). A reply that got lost costs one more round trip: the
     witness then hands out a new token, and echoing it proves this machine hears replies."""
     for _ in range(2):
         sent = clock()
-        rep = send("/renew", {"epoch": node.epoch, "boot_id": node.boot_id, "ack_token": node.last_ack_token})
+        rep = send("/renew", {"epoch": node.epoch, "boot_id": node.boot_id, "ack_token": node.last_ack_token,
+                              "managed": managed})
         if rep.get("ok") or not rep.get("challenge"):
             break
         node.last_ack_token = str(rep["challenge"])

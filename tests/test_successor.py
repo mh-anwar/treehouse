@@ -280,16 +280,25 @@ class WitnessProtocol(unittest.TestCase):
             code, hres = ws.handle("/health", b"", now=110.0)
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(hres["doc"]), {"ok": True, "ready": True})     # public: no machine in it
+            # Silence in watch mode grants nothing, even to a standby already armed.
+            attempt = wire("oakbox", "/takeover", {"managed": True, "expected_epoch": 1, "expected_counter": 1,
+                           "boot_id": "o1", "observed_wait_s": 600}, k_oak, namespace=mod.NAMESPACE)
+            _, denied = ws.handle("/takeover", json.dumps({"sender": "oakbox", **attempt}), now=701)
+            self.assertFalse(json.loads(denied["doc"])["ok"])
+            renew = wire("birchbox", "/renew", {"managed": True, "epoch": 1, "boot_id": "b1",
+                         "ack_token": json.loads(res["doc"])["reply_token"]}, k_birch, namespace=mod.NAMESPACE)
+            _, grant = ws.handle("/renew", json.dumps({"sender": "birchbox", **renew}), now=702)
+            self.assertTrue(json.loads(grant["doc"])["ok"])
             # Caller cannot bypass wait_s by sending wait_s=0.001
-            w_fast = wire("oakbox", "/takeover", {"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1",
+            w_fast = wire("oakbox", "/takeover", {"managed": True, "expected_epoch": 1, "expected_counter": 2, "boot_id": "o1",
                                  "observed_wait_s": 10, "wait_s": 0.001}, k_oak, namespace=mod.NAMESPACE)
-            code, fres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w_fast}), now=120.0)
+            code, fres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w_fast}), now=722.0)
             self.assertEqual(code, 200)
             self.assertFalse(json.loads(fres["doc"])["ok"])
             # Takeover after 600s succeeds
-            w2 = wire("oakbox", "/takeover", {"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1", "observed_wait_s": 600},
+            w2 = wire("oakbox", "/takeover", {"managed": True, "expected_epoch": 1, "expected_counter": 2, "boot_id": "o1", "observed_wait_s": 600},
                             k_oak, namespace=mod.NAMESPACE)
-            code, tres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w2}), now=710.0)
+            code, tres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w2}), now=1302.0)
             self.assertEqual(code, 200)
             tbody = json.loads(tres["doc"])
             self.assertTrue(tbody["ok"])
