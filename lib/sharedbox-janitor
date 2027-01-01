@@ -4,7 +4,8 @@
   sharedbox-janitor run [--dry-run] [--user NAME]   measure disk, clean, publish usage + notices
   sharedbox-janitor tick [--dry-run]                 every 10 min: note what systemd-oomd stopped, end old boosts, T3 Code (restart
                                                      onto the box's version when idle, sleep when unused, wake for
-                                                     scheduled tasks), hackathon on/off, rule refresh,
+                                                     scheduled tasks), hackathon on/off, rule refresh, servers that
+                                                     gave up at startup before the network was there,
                                                      projects kept on all of a person's boxes (as that person),
                                                      hourly: agent scratch in /tmp nothing changed for hours
   sharedbox-janitor weekly [--dry-run] [--user NAME] [--force]
@@ -434,12 +435,56 @@ def agent_check_pass(cfg):
         print(f"{name}: agent check: " + (rec.get("error") or ("fails: " + ", ".join(bad) if bad else "nothing failed")))
 
 
+BOOT_GIVE_UP_S = 600    # a server whose restarts ran out this soon after startup gets another start
+T3_OWN_UNITS = ("sb-t3.service", "sb-t3-proxy.service")   # box _t3-tick looks after these
+
+
+def gave_up_at_boot(show):
+    """The units in `systemctl show` output (blocks with a blank line between them) that start with the machine and used up
+    their restarts within BOOT_GIVE_UP_S of its startup."""
+    out = []
+    for block in show.split("\n\n"):
+        u = dict(ln.split("=", 1) for ln in block.splitlines() if "=" in ln)
+        t = u.get("InactiveEnterTimestampMonotonic", "")
+        if (u.get("ActiveState") == "failed" and u.get("Result") == "start-limit-hit" and u.get("UnitFileState") == "enabled"
+                and t.isdigit() and 0 < int(t) <= BOOT_GIVE_UP_S * 1_000_000 and u.get("Id") not in T3_OWN_UNITS):
+            out.append(u["Id"])
+    return out
+
+
+def retry_boot_servers(accounts=None):
+    """`box serve` and group servers start with the machine, often before the network does. One that listens on the Tailscale address
+    or looks a name up then fails ten times in a minute and systemd gives up on it for good. Once the machine is online, start
+    those again. One that is really broken fails again after BOOT_GIVE_UP_S, so it isn't retried for ever and gets reported."""
+    st = sb.tailscale_status() or {}
+    if st.get("BackendState") != "Running" or not (st.get("Self") or {}).get("Online"):
+        return
+    managers = [("group servers", ["systemctl"])]     # box shared: sb-shared-*.service
+    managers += [(pw.pw_name, ["systemctl", "--user", "-M", f"{pw.pw_name}@"])
+                 for pw in (pwd.getpwall() if accounts is None else accounts)
+                 if 1000 <= pw.pw_uid < 60000 and os.path.isdir(f"/run/user/{pw.pw_uid}/systemd")]
+    for who, ctl in managers:
+        try:
+            r = subprocess.run([*ctl, "show", "-p", "Id,ActiveState,Result,UnitFileState,InactiveEnterTimestampMonotonic",
+                                "sb-*.service"], capture_output=True, text=True, timeout=20)
+            for unit in gave_up_at_boot(r.stdout):
+                subprocess.run([*ctl, "reset-failed", unit], capture_output=True, timeout=20, check=False)
+                subprocess.run([*ctl, "start", "--no-block", unit], capture_output=True, timeout=20, check=False)
+                print(f"{who}: {unit[3:-8]} started again (it had given up before the network was there)")
+        except (OSError, subprocess.SubprocessError) as e:  # one account's trouble must not stop the others
+            print(f"{who}: servers after startup: {e!r}", file=sys.stderr)
+
+
 def cmd_tick(cfg, a):
     if not a.dry_run:
         try:
             heal_provision()
         except Exception as e:  # noqa: BLE001
             print(f"heal provision: {e!r}", file=sys.stderr)
+        try:
+            retry_boot_servers()
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"servers after startup: {e!r}", file=sys.stderr)
         try:
             record_oom_kills()
         except Exception as e:  # noqa: BLE001
