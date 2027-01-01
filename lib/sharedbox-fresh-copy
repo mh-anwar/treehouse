@@ -28,7 +28,7 @@ LIB = os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__)
 sys.path.insert(0, LIB)
 
 MAX_DEPTH = 3                  # folders below the top where a lockfile still counts
-MIN_FREE = 10 << 30
+MIN_FREE = int(os.environ.get("TREEHOUSE_FRESH_MIN_FREE") or 10 << 30)
 INSTALL_MAX = 20 * 60
 WAIT_MAX = 15 * 60
 PACKAGE_DIRS = {"uv.lock": ".venv"}        # the rest: node_modules

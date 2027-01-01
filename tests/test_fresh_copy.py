@@ -32,7 +32,7 @@ class FreshCopy(unittest.TestCase):
         self.log = f"{self.d}/npm.log"
         self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "TREEHOUSE_", "SHAREDBOX_"))},
                     "PATH": f"{self.d}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": f"{self.d}/run", "HOME": self.d,
-                    "SHAREDBOX_LIB": f"{self.d}/lib", "FAKE_NPM_LOG": self.log, "GIT_CONFIG_NOSYSTEM": "1",
+                    "SHAREDBOX_LIB": f"{self.d}/lib", "FAKE_NPM_LOG": self.log, "TREEHOUSE_FRESH_MIN_FREE": "1", "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@b"}
         self.main = f"{self.d}/app"
         self.git(self.d, "init", "-q", "-b", "main", "app")
