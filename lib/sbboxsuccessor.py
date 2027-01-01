@@ -37,6 +37,13 @@ def _format_status(d):
         lines.append(f"Watching only, nothing moves by itself: {last}"
                      + (f", now failing: {w['error']}" if w.get("error") else "")
                      + f". This machine would have taken over {w.get('would') or 0} times.")
+        if w.get("stops"):
+            lines.append(f"The main permit would have expired {w['stops']} times.")
+    notice = d.get("notice") or {}
+    if notice.get("message"):
+        lines.append(notice["message"])
+        if notice.get("capture"):
+            lines.append(f"The copy was {max(0, notice['at'] - notice['capture'])} seconds old at takeover.")
     if d.get("prefer"):
         lines.append(f"Preferred next machine: {d['prefer']}.")
     if d.get("excluded"):

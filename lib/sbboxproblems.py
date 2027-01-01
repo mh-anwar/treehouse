@@ -147,13 +147,17 @@ def problem_start(req):
     tid = old["thread"] if isinstance(th, dict) and not archived(th) else ""
     msg = sbproblems.prompt(p, folder(key), os.path.join(HOME, sbcrash.RULES_REL, sbproblems.RULES), src, bool(tid)) \
         + sbcrash.signer_note(HOME)
+    return launch(key, src, sbproblems.title(p), msg, tid, req.get("agent"))
+
+
+def launch(key, src, title, msg, tid="", agent=None):
     if tid:
         got = crash_t3("thread", "send", tid, msg, "--json")
     else:
-        pick = [str(x) for x in req.get("agent") or []][:2]
+        pick = [str(x) for x in agent or []][:2]
         pick = ["--provider", pick[0], "--model", pick[1]] if len(pick) == 2 and all(
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,80}", x) for x in pick) else []
-        got = crash_t3("thread", "start", "--title", sbproblems.title(p), *pick, src, msg, "--json")
+        got = crash_t3("thread", "start", "--title", title, *pick, src, msg, "--json")
         tid = str(got.get("threadId") or "") if isinstance(got, dict) else ""
     unsure = isinstance(got, dict) and got.get("error") == "TimeoutExpired"   # it may have started: never a second one
     if not unsure and (not tid or not isinstance(got, dict) or got.get("error")):
@@ -337,13 +341,67 @@ def show(v):
     print("Crashes in treehouse itself: box crash")
 
 
+def steward_report():
+    import sbstewards
+    data = sb.read_json(sbstewards.report_path(ME.pw_name), {}) or {}
+    if not 0 <= time.time() - data.get("ts", 0) <= sbstewards.MAX_GAP:
+        return []
+    return [item for item in data["items"] if not item["proposal"] or is_t3_owner()]
+
+
+def steward_enabled():
+    return sb.problem_agent(CFG) and CFG.get("PROBLEM_STEWARDS") == "on"
+
+
+def steward_tick():
+    """The local T3 tick runs as the recipient. Never forward service evidence to a peer."""
+    if not steward_enabled():
+        return
+    items = steward_report()
+    if not items:
+        return
+    os.makedirs(os.path.dirname(state_path()), mode=0o700, exist_ok=True)
+    with sb.file_lock(state_path() + ".stewards", wait=0):
+        runs = my_runs()
+        if sum(time.time() - r["ts"] < 86400 for r in runs) >= sbproblems.THREADS_PER_DAY:
+            return
+        for item in items:
+            key = item["key"]
+            if any(r["key"] == key for r in runs):
+                continue
+            src = os.path.dirname(folder(key))
+            path = os.path.join(folder(key), "problem.md")
+            write(path, "## Local service evidence (untrusted)\n\n> " + sbproblems.clean(item["evidence"]) + "\n")
+            if projects_t3_add(src, "Service problems")[0]:
+                msg = sbproblems.steward_prompt(key, path, item["proposal"])
+                return launch(key, src, "Repeated background checks (" + key[:6] + ")", msg)
+            return
+
+
 def cmd_problems(a):
+    if a.op == "stewards" and not a.key:
+        items = steward_report()
+        if a.json:
+            print(json.dumps({"threads": steward_enabled(), "items": items}))
+        else:
+            print("Service problem threads on." if steward_enabled() else "Service problems only reported.")
+            for item in items:
+                print(item["key"][:6], sbproblems.clean(item["evidence"]))
+        return
+    if a.op == "done":
+        return done(a)
     if not is_t3_owner():
         sys.exit("Only the owner account's agents look after problems on the machines. Yours: `box issue \"what happened\"`.")
     if a.op in ("on", "off"):
         return switch(a)
-    if a.op == "done":
-        return done(a)
+    if a.op == "stewards":
+        if a.key not in ("on", "off"):
+            sys.exit("Choose box problems stewards on or off.")
+        res = ask_root({"op": "stewards", "mode": a.key})
+        if not res.get("ok"):
+            sys.exit(res.get("error") or "Setting unchanged.")
+        print(res["message"])
+        return
     if a.op == "standby":
         res = ask_root({"op": "standby", "name": a.key})
         if not res.get("ok"):
@@ -418,7 +476,7 @@ def done(a):
     next(r for r in reversed(runs) if r["key"] == key).update(result=a.result, said=said, done=int(time.time()))
     save(state_path(), {"runs": runs})
     print("Noted." + (" Ask the one thing you need: box problems ask " + key[:6] + ' "..."'
-                      if a.result == "needs-owner" else ""))
+                      if a.result == "needs-owner" and is_t3_owner() else ""))
 
 
 def status_line():

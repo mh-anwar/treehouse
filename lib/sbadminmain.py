@@ -286,6 +286,8 @@ def joining_known(to, name):
 
 def handover_not_ready(cfg, me, to):
     """Why this machine can't start handing the main role to `to` now ("" = it can). --force skips none of it."""
+    if cfg.get("SUCCESSOR_MODE") == "active":
+        return "This main machine is under automatic permit control."
     boxes = sb.boxes(cfg)
     if len(boxes) < 2 or me not in boxes or not os.path.exists(FED_KEY):
         return "This machine isn't linked with other machines."
@@ -478,6 +480,8 @@ def fed_take_main(cfg, frm, args, by):
     def refuse(msg):
         return {"ok": False, "refused": True, "error": msg}
 
+    if cfg.get("SUCCESSOR_MODE") == "active":
+        return refuse("This machine is under automatic permit control.")
     hid = str(args.get("id") or "")
     if not sbfed.ID_RE.fullmatch(hid):
         return refuse("not a hand-over request")

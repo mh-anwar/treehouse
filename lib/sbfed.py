@@ -61,7 +61,7 @@ LIMIT_KEYS = ("CPU_WEIGHT", "IO_WEIGHT", "MEMORY_LOW", "MEMORY_HIGH", "MEMORY_MA
 # Settings meant to be the same on every linked machine (docs/multibox.md, "The same settings everywhere"). What belongs to one machine
 # stays out: its role, addresses, sign-ins, memory and folders.
 SHARED_SETTINGS = ("AUTO_UPDATE", "BACKUP_AUTO", "BACKUP_EVERY_HOURS", "BACKUP_KEEP", "BACKUP_START_HOUR", "DISK_BUDGET_GB", "JANITOR_MODE",
-                   "JOIN_MODE", "NOTIFY", "PROBLEM_AGENT", "REBOOT_TIME", "SCHEDULED_REBOOT_DAYS", "T3_IDLE_STOP_HOURS", "TASKS_MAX", "TUNE_CPU_MITIGATIONS",
+                   "JOIN_MODE", "NOTIFY", "PROBLEM_AGENT", "PROBLEM_STEWARDS", "REBOOT_TIME", "SCHEDULED_REBOOT_DAYS", "T3_IDLE_STOP_HOURS", "TASKS_MAX", "TUNE_CPU_MITIGATIONS",
                    "UPDATE_REBOOT")
 NIX_ONLY = {"TUNE_CPU_MITIGATIONS": "services.treehouse.machine.cpuMitigations"}     # needs a new system version and a restart
 SETTING_RE = re.compile(r"[A-Za-z0-9 ._:/@,+%=-]{0,64}")

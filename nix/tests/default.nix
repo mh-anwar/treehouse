@@ -82,6 +82,7 @@ let
   vm = import ./vm.nix { inherit self pkgs lib; };
 in
 {
+  successor = import ./successor.nix { inherit self pkgs lib; };
   # a switch must not restart the network: every machine that is reached over it has agents working on it
   eval-sample = assert !sample.config.systemd.services.systemd-networkd.restartIfChanged;
     # what the hourly check is told about the configuration (lib/sbwarn.py); a machine that never sleeps

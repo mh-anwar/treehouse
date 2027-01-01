@@ -1420,6 +1420,9 @@ def sweep_one(cfg, sc, uid, pw, procs, state, now, ctx, index=None):
     if keep is None:
         return [], {}  # no action without knowing what this account asked to keep
     containers = sweep_containers(procs, uid, pw.pw_dir)
+    for c in containers:
+        if c["labels"].get("treehouse.job") == "1":
+            ctx["clients"][uid, c["cid"]] = c["labels"].get("treehouse.client", "")
     items, new = sbsweep.account_pass(
         uid, pw.pw_dir, procs, state, now, sc, sweep_t3(procs, uid, pw.pw_dir, ctx["boot"]),
         keep, ctx["tcp"], ctx["host_ns"], containers=containers, alive=proc_alive, classify=sbcheckq.classify,
@@ -1536,8 +1539,10 @@ def cmd_sweep(cfg, a):
     if sc["mode"] == "off":
         state["accounts"] = {}
     else:
-        index = sbsweep.ProcessIndex(sbsweep.read_procs(set(accts)))
-        ctx = {"advice": advice, "tcp": sbsweep.tcp_snapshot(), "host_ns": sbsweep.netns(1), "boot": sbsweep.boot_time(),
+        everyone = sbsweep.read_procs(set(accts))
+        index = sbsweep.ProcessIndex(everyone)
+        ctx = {"clients": {}, "advice": advice, "tcp": sbsweep.tcp_snapshot(), "host_ns": sbsweep.netns(1),
+               "boot": sbsweep.boot_time(),
                "deleted": now - float(state.get("deleted_ts") or 0) >= SWEEP_DELETED_EVERY}
         if ctx["deleted"]:
             state["deleted_ts"] = now
@@ -1612,6 +1617,16 @@ def cmd_sweep(cfg, a):
         if a.state:
             sb.write_json(a.state, state, mode=0o600)
         return
+    if sc["mode"] != "off":
+        try:
+            import sbstewards
+            jobs = sbstewards.job_snapshot(accts, everyone, ctx["clients"])
+            state["stewards"] = sbstewards.measure(state.get("stewards", {}), everyone, *sbstewards.counters(accts),
+                                                   int(now), jobs)
+            owner = sb.owner_account(cfg) if state["stewards"]["active"] else None
+            sbstewards.publish(accts, owner, state["stewards"], everyone, ctx["tcp"], ctx["host_ns"])
+        except Exception as e:  # noqa: BLE001 - a missing counter must never interrupt the janitor
+            print(f"service waste report: {e!r}", file=sys.stderr)
     sb.write_json(SWEEP_STATE, state, mode=0o600)
     try:
         sweep_publish(sc, accts, found, log, now, advice)

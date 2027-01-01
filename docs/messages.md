@@ -97,3 +97,43 @@ Fewer findings must not hide a real one. These rules were removed or narrowed, e
 | Root sign-in by key, 6 sign-in attempts (passwords off) | Removed (were "low") | Nothing with passwords off; a new key for root still counts |
 | Crash dumps of setuid programs | Only when every account can read them | Nothing: the other value lets only root read them |
 | Automatic updates off | Only when nobody updated for 14 days | Fixes that wait for up to two weeks |
+
+## Repeated background checks
+
+Ask an agent to show `box problems stewards` on the machine. Each account sees its current reports.
+New installs and upgrades only report, even where problem threads are already on.
+The owner account can enable local T3 threads with `box problems on` and `box problems stewards on`.
+The first switch also enables ordinary machine problem threads. The second sets `PROBLEM_STEWARDS`
+locally and follows the usual shared settings policy when machines join or sync. Use
+`box problems stewards off` to return to reports. Neither switch stops an existing thread.
+
+Every two minutes the janitor reuses its process list and reads Linux disk counters. Turning the janitor
+off also stops sampling. Within 36 minutes the same source must launch new Docker jobs or new
+service agents in six samples spanning at least 20 minutes. Writes must reach 15 GB, including
+at least six intervals of 500 MB. One big build or a parallel burst alone stays quiet.
+
+For rootless Docker jobs, the janitor follows the recorded client process and its parents to the
+agent, even when T3 started it in another scope. It links a service only by direct ancestry or when
+the agent folder and a bind mount both point into the matching live service folder. Otherwise the
+report names the agent folder and omits pause instructions. Pause only the triggering checker when
+idle. Stopping an individual agent can leave the checker free to start a replacement.
+
+Job counters measure writes per container. When a scope disappears and only one source is visible,
+the parent slice covers final writes. It may include other heavy work. Direct service agents use
+account writes. Verify the cause before acting. Jobs entirely between samples, missing client labels,
+unreadable folders or missing disk accounting can leave gaps.
+
+With both switches on, the next local T3 pass opens a thread in the account running the service.
+After another 30 minutes of continued activity the machine owner can get a separate advice thread
+if another account's chat spent at least 1% of three heavy intervals waiting for disk, one recently.
+The watcher never pauses anything or sends messages. The agent requests one decision before sending
+a proposal with a draft message and, for eligible background checks, pause and undo instructions.
+Databases and servers in use stay running. Each account starts at most one thread per service in the
+retained problem history and counts starts against the local three-per-day budget.
+
+### A checker that keeps up
+
+Keep only the newest revision per project and branch. Immediately before starting, compare it with
+the current branch tip and skip superseded work. Reuse one prepared checkout and dependency cache.
+Hold one lock across checkout, build and test. If work arrives meanwhile, replace the pending revision
+and check it once after the running job finishes. Publish results against the exact revision tested.

@@ -240,6 +240,121 @@ class Threads(unittest.TestCase):
                 self.assertEqual(self.b.status_line(), "")
         self.assertEqual((self.t3, self.remote), ([], []))
 
+    def replay(self, repeated=True, stalls=True, different=False, watcher=True):
+        import sbstewards as S
+        accounts = {1010: types.SimpleNamespace(pw_dir="/home/bob")}
+        # Three concurrent jobs in 14 T3 sessions. The last bytes arrive as each scope disappears.
+        sizes = [2_050_000_000] * 82 + [10_300_000_000]
+        sizes[0] += 600_000_000  # 179 GB total
+        state = {}
+        for i in range(136):
+            procs, clients, dirs, scopes = {}, {}, {}, {}
+
+            def add(pid, parent, unit, comm, cwd="", argv=None):
+                procs[pid] = dict(uid=1010, unit=unit, pid=pid, start=pid, ppid=parent,
+                                  comm=comm, argv=argv or [], tty=0, cg=f"/heavy.slice/{unit}")
+                dirs[pid] = cwd
+
+            root = "/home/bob/services/review"
+            if watcher:
+                add(5, 1, "sb-review.service", "python", root)
+            add(6, 1, "sb-t3.service", "t3")
+            finished = i * 83 // 135 if repeated else 0
+            for job in range(finished, min(len(sizes), finished + (3 if repeated else 1))):
+                session = job // 6 if not different else job
+                folder = f"/home/bob/project{session}" if different else root + "/checks"
+                agent = 100 + session
+                unit = f"t3code-claude-{session:08x}.scope"
+                add(agent, 6, unit, "claude", folder)
+                add(200 + job, agent, unit, "bash", folder)
+                client = 300 + job
+                mount = folder if different else root + f"/work/{job}"
+                add(client, 200 + job, unit, "docker", folder, ["docker", "run", "-v", mount + ":/src"])
+                cid = f"{job:064x}"
+                clients[1010, cid] = f"{client}:{client}"
+                scopes[cid] = (i - max(0, ((job - 2) * 135 + 82) // 83) + 1) * 180_000_000
+                add(400 + job, 1, f"docker-{cid}.scope", "build")
+            written = sum(sizes[:finished]) + sum(scopes.values()) if repeated else i * 179_000_000_000 // 135
+            waits = {"1011/sb-t3.service": i * 3_000_000 if stalls else 0}
+
+            def counter(path):
+                return written if path.name == "heavy.slice" else scopes[path.name[7:-6]]
+
+            with mock.patch.object(S, "written", counter):
+                jobs = S.job_snapshot(accounts, procs, clients, read_cwd=dirs.get)
+            state = S.measure(state, procs, {"1010": written}, waits, self.now + i * 120, jobs)
+            yield state
+
+    def test_large_build_and_chats_without_stalls(self):
+        self.assertFalse(any(s["active"] for s in self.replay(repeated=False)))
+        self.assertFalse(any(s["active"] for s in self.replay(different=True)))
+        active = [v for s in self.replay(stalls=False) for v in s["active"].values()]
+        self.assertTrue(active)
+        self.assertFalse(any(v["escalate"] for v in active))
+
+    def test_service_loop_local_first_then_one_proposal(self):
+        import sbstewards as S
+        b = self.b
+        accounts = {uid: types.SimpleNamespace(pw_uid=uid, pw_gid=uid, pw_name=name, pw_dir=self.home)
+                    for uid, name in [(1010, "bob"), (1011, "ada")]}
+        states = [s for s in self.replay() if s["active"]]
+        self.assertTrue(states, "no repeated Docker jobs detected")
+        self.assertLess(states[0]["ts"] - self.now, 3600)
+        self.assertGreaterEqual(next(s["ts"] for s in states if any(v["escalate"] for v in s["active"].values()))
+                                - states[0]["ts"], S.ESCALATE)
+
+        def publish(state):
+            members = {5: dict(uid=1010, unit="sb-review.service", comm="python", tty=0)}
+            S.publish(accounts, accounts[1011], state, members, {}, "host")
+
+        def write(path, data, **kw):
+            with open(path, "w") as f:
+                json.dump(data, f)
+
+        with mock.patch.object(sb, "USER_STATE", self.home), mock.patch.object(sb, "write_json", write), \
+                mock.patch.object(S.sbrunning, "server_meta", return_value={"importance": "safe-to-stop"}) as meta, \
+                mock.patch.object(S.sbsweep, "_net", return_value=dict(net_known=True, ports=[], clients=0, outbound=0)), \
+                mock.patch.object(b, "ME", accounts[1010]), mock.patch.object(b, "is_t3_owner", return_value=False) as own:
+            self.now = states[0]["ts"]
+            publish(states[0])
+            self.assertFalse(os.path.exists(S.report_path("ada")))
+            self.assertIn("bob, box serve review", b.steward_report()[0]["evidence"])
+            self.assertIn("new Docker jobs", b.steward_report()[0]["evidence"])
+            b.steward_tick()
+            self.assertFalse(self.t3)  # existing problem agent enabled, new threads opt-in
+            with mock.patch.dict(b.CFG, PROBLEM_STEWARDS="on"):
+                b.steward_tick()
+                b.steward_tick()
+                self.assertEqual(len(self.t3), 1)
+                self.assertIn("your own service", self.t3[0][-2])
+                self.assertNotIn("sb-review", self.t3[0][-2])
+                self.now = states[-1]["ts"]
+                publish(states[-1])
+                b.steward_tick()
+                own.return_value = True
+                b.ME = accounts[1011]
+                b.HOME = os.path.join(self.home, "owner")
+                text = b.steward_report()[0]["evidence"]
+                self.assertIn("box serve stop review", text)
+                self.assertIn("box serve start review", text)
+                self.assertIn("Draft to bob", text)
+                b.steward_tick()
+                b.steward_tick()
+                self.assertEqual(len(self.t3), 2)
+                self.assertIn("Advice only", self.t3[-1][-2])
+                self.assertFalse(self.remote or self.asked)
+                meta.return_value["port"] = "8080"
+                publish(states[-1])
+                self.assertNotIn("box serve stop", b.steward_report()[0]["evidence"])
+                del meta.return_value["port"]
+                publish(list(self.replay(watcher=False))[-1])
+                self.now += 135 * 120
+                fallback = b.steward_report()[0]["evidence"]
+                self.assertIn("jobs started by agents in ~/services/review/checks", fallback)
+                self.assertNotIn("box serve stop", fallback)
+                self.now += S.MAX_GAP + 1
+                self.assertFalse(b.steward_report())
+
 
 class Asking(unittest.TestCase):
     def test_one_message_per_problem_masked_and_only_when_on(self):

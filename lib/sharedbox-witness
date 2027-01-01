@@ -112,17 +112,24 @@ class WitnessServer:
             if path == "/view":
                 if not self.ws.record:
                     return 200, reply({"ok": False, "error": "not initialised"})
-                return 200, reply({"ok": True, **self.ws.public_view()})
+                return 200, reply({"ok": True, **self.ws.public_view(),
+                                   "managed": self.ws.record.get("managed", False),
+                                   "restarting": now < self.ws.record.get("restart_until", 0)})
             if path == "/renew":
                 ok, rep, why = self.ws.renew(sender, req.get("epoch", 0), req.get("boot_id", ""),
                                              req.get("ack_token", ""), now)
+                if ok:
+                    self.ws.record["managed"] = req.get("managed") is True
                 self._save()     # also a refusal may have issued a new token
                 return 200, reply(rep if ok else {"ok": False, "error": why, **rep})
             if path == "/takeover":
+                if not self.ws.record.get("managed") or req.get("managed") is not True:
+                    return 200, reply({"ok": False, "error": "main is not armed"})
                 ok, rep, why = self.ws.takeover(sender, req.get("expected_epoch", 0), req.get("expected_counter", 0),
                                                 req.get("boot_id", ""), req.get("observed_wait_s", 0), now,
                                                 wait_s=wait_s, why=req.get("why") or "main silent")
                 if ok:
+                    self.ws.record["capture"] = req.get("capture", 0)
                     self._save()
                 return 200, reply(rep if ok else {"ok": False, "error": why, **rep})
             if path == "/restart":
