@@ -249,6 +249,8 @@ class Dead(unittest.TestCase):
 
     def test_a_copy_somebody_changes_and_the_system_before(self):
         self.assertIn("somebody", self.why("a", path="/home/ada/work/lib/sbmoved.py"))
+        self.assertIn("somebody", self.why("main", path="/data/some-release/treehouse/box"))   # copied in flat
+        self.assertEqual(self.why("main", path="/home/ada/app/main.py"), "")                   # not ours: unknown
         self.assertIn("before NixOS", self.why("a", since=100, last_seen=50))
         self.assertEqual(self.why("a", since=100, last_seen=150), "")
 
