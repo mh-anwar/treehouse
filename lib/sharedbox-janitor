@@ -1382,10 +1382,14 @@ def sweep_one(cfg, sc, uid, pw, procs, state, now, ctx):
     import sbcheckq
     import sbdbidle
     import sbsweep
+    containers = sweep_containers(procs, uid, pw.pw_dir)
+    for c in containers:
+        if c["labels"].get("treehouse.job") == "1":
+            ctx["clients"][uid, c["cid"]] = c["labels"].get("treehouse.client", "")
     return sbsweep.account_pass(
         uid, pw.pw_dir, procs, state, now, sc, sweep_t3(procs, uid, pw.pw_dir, ctx["boot"]),
         sbdbidle.keep_list(pw.pw_dir, uid), ctx["tcp"], ctx["host_ns"],
-        containers=sweep_containers(procs, uid, pw.pw_dir), alive=proc_alive, classify=sbcheckq.classify,
+        containers=containers, alive=proc_alive, classify=sbcheckq.classify,
         boot=ctx["boot"], deleted=ctx["deleted"])
 
 
@@ -1479,7 +1483,7 @@ def cmd_sweep(cfg, a):
     found = {}
     if sc["mode"] != "off":
         procs = sbsweep.read_procs(set(accts))
-        ctx = {"tcp": sbsweep.tcp_table(), "host_ns": sbsweep.netns(1), "boot": sbsweep.boot_time(),
+        ctx = {"clients": {}, "tcp": sbsweep.tcp_table(), "host_ns": sbsweep.netns(1), "boot": sbsweep.boot_time(),
                "deleted": now - float(state.get("deleted_ts") or 0) >= SWEEP_DELETED_EVERY}
         if ctx["deleted"]:
             state["deleted_ts"] = now
@@ -1547,7 +1551,9 @@ def cmd_sweep(cfg, a):
     if sc["mode"] != "off":
         try:
             import sbstewards
-            state["stewards"] = sbstewards.measure(state.get("stewards", {}), procs, *sbstewards.counters(accts), int(now))
+            jobs = sbstewards.job_snapshot(accts, procs, ctx["clients"])
+            state["stewards"] = sbstewards.measure(state.get("stewards", {}), procs, *sbstewards.counters(accts),
+                                                   int(now), jobs)
             owner = sb.owner_account(cfg) if state["stewards"]["active"] else None
             sbstewards.publish(accts, owner, state["stewards"], procs, ctx["tcp"], ctx["host_ns"])
         except Exception as e:  # noqa: BLE001 - a missing counter must never interrupt the janitor

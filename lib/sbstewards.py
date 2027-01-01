@@ -22,11 +22,9 @@ def counters(accts, root="/sys/fs/cgroup"):
     writes, waits = {}, {}
     for uid in accts:
         base = Path(root) / "user.slice" / f"user-{uid}.slice"
-        try:
-            data = (base / "io.stat").read_text()
-            writes[str(uid)] = sum(map(int, re.findall(r"\bwbytes=(\d+)", data)))
-        except OSError:
-            continue
+        size = written(base)
+        if size is not None:
+            writes[str(uid)] = size
         for unit in CHATS:
             try:
                 data = (base / f"user@{uid}.service" / "app.slice" / unit / "io.pressure").read_text()
@@ -38,8 +36,124 @@ def counters(accts, root="/sys/fs/cgroup"):
     return writes, waits
 
 
-def measure(prev, procs, writes, waits, now):
-    """Count intervals with new agents, so one parallel launch or one long build can't qualify."""
+def cwd(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
+
+
+def mounted_under(argv, base):
+    """Only accept a bind source in the same service tree, never a shell command or prefix match."""
+    for i, arg in enumerate(argv):
+        if arg in ("-v", "--volume", "--mount") and i + 1 < len(argv):
+            arg = argv[i + 1]
+        elif arg.startswith(("--volume=", "--mount=")):
+            arg = arg.split("=", 1)[1]
+        else:
+            continue
+        for field in arg.split(","):
+            path = field.removeprefix("source=").removeprefix("src=").split(":", 1)[0]
+            if os.path.normpath(path).startswith(base + "/"):
+                return True
+    return False
+
+
+def origin(uid, home, client, procs, services, read_cwd):
+    """Follow the janitor's existing treehouse.client label through the wrapper and shell to the agent."""
+    m = re.fullmatch(r"(\d{1,10}):(\d{1,20})", client)
+    p = procs.get(int(m[1])) if m else None
+    if not p or p["start"] != int(m[2]):
+        return ""
+    argv = p["argv"]
+    for _ in range(16):
+        if not p or p["uid"] != uid or p.get("puid", uid) != uid:
+            return ""
+        if sbagents.which(p["comm"], p["argv"]):
+            if SERVICE.fullmatch(p["unit"]) and p["unit"] not in CHATS:
+                return p["unit"]
+            folder = read_cwd(p["pid"])
+            if not folder.startswith(home + "/"):
+                return ""
+            rel = folder[len(home) + 1:]
+            # Match a live, named service rooted at exactly ~/services/NAME. Shared project
+            # directories and prefix matches alone are insufficient evidence for a pause.
+            parts = rel.split("/")
+            if len(parts) >= 2 and parts[0] == "services":
+                unit = services.get((uid, parts[1]))
+                base = os.path.join(home, "services", parts[1])
+                if unit and mounted_under(argv, base):
+                    return unit
+            if len(rel) <= 160 and all(re.fullmatch(r"[\w.-]+", x) and x not in (".", "..") for x in parts):
+                return "~/" + rel
+            return ""
+        p = procs.get(p["ppid"])
+    return ""
+
+
+def written(path):
+    try:
+        data = (path / "io.stat").read_text()
+        return sum(map(int, re.findall(r"\bwbytes=(\d+)", data)))
+    except OSError:
+        return None
+
+
+def job_snapshot(accts, procs, clients, root="/sys/fs/cgroup", read_cwd=cwd):
+    """Only kernel counters and cwd links. Use already collected container labels, never open project files."""
+    scopes, services = set(), {}
+    for p in procs.values():
+        uid, unit = p["uid"], p["unit"]
+        if uid not in accts:
+            continue
+        docker = sbsweep.DOCKER_SCOPE_RE.fullmatch(unit)
+        if docker and p["cg"].endswith(f"/heavy.slice/{unit}"):
+            scopes.add((uid, docker[1]))
+        service = SERVICE.fullmatch(unit)
+        if service and unit not in CHATS and procs.get(p["ppid"], {}).get("unit") != unit:
+            if read_cwd(p["pid"]) == os.path.join(accts[uid].pw_dir, "services", service[1]):
+                services[uid, service[1]] = unit
+    jobs = {}
+    bases = {}
+    for uid in accts:
+        base = Path(root) / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service" / "heavy.slice"
+        bases[uid] = base
+        jobs[str(uid)] = {"total": written(base) if len(scopes) <= 256 else None, "scopes": {}}
+    for uid, cid in sorted(scopes)[:256]:
+        base = bases[uid]
+        source = origin(uid, accts[uid].pw_dir, clients.get((uid, cid), ""), procs, services, read_cwd)
+        jobs[str(uid)]["scopes"][cid] = [source, written(base / f"docker-{cid}.scope")]
+    return jobs
+
+
+def job_deltas(before, after):
+    """Charge individual scopes when projects overlap. Only use the surviving parent delta for a single origin."""
+    out = {}
+    for uid, sample in after.items():
+        previous = before.get(uid)
+        if not previous:
+            continue
+        old, new = previous["scopes"], sample["scopes"]
+        sources = {v[0] for v in (*old.values(), *new.values())}
+        for cid, (source, size) in new.items():
+            if not source or size is None:
+                continue
+            data = out.setdefault(f"{uid}/jobs/{source}", [0, 0])
+            last = old.get(cid, [source, 0])[1]
+            data[0] += cid not in old
+            if last is not None:
+                data[1] += max(0, size - last)
+        # A finished scope takes its last bytes with it. Never add the parent on top of child writes.
+        if len(sources) == 1 and previous["total"] is not None and sample["total"] is not None:
+            source = next(iter(sources))
+            if source and old.keys() - new.keys():
+                data = out.setdefault(f"{uid}/jobs/{source}", [0, 0])
+                data[1] = max(data[1], sample["total"] - previous["total"])
+    return out
+
+
+def measure(prev, procs, writes, waits, now, jobs=None):
+    """Count launches in distinct intervals so one parallel burst or one long build cannot qualify."""
     elapsed = now - prev.get("ts", 0)
     if not 0 < elapsed <= MAX_GAP:
         prev = {}
@@ -51,20 +165,22 @@ def measure(prev, procs, writes, waits, now):
         if sbagents.which(p["comm"], p["argv"]):
             current.setdefault(f'{p["uid"]}/{unit}', []).append([p["pid"], p["start"]])
     old = prev.get("agents", {})
-    rows = {}
-    for cause in sorted(set(current) | set(prev.get("rows", {})))[:256]:
+    deltas = job_deltas(prev.get("jobs", {}), jobs or {})
+    for cause in set(current) | set(old):
         uid = cause.split("/")[0]
         before = prev.get("writes", {}).get(uid)
-        if before is None or writes.get(uid, -1) < before:
-            continue
-        history = [r for r in prev["rows"].get(cause, []) if now - r[0] < WINDOW]
-        fresh = set(map(tuple, current.get(cause, []))) - set(map(tuple, old.get(cause, [])))
+        if before is not None and writes.get(uid, -1) >= before:
+            fresh = set(map(tuple, current.get(cause, []))) - set(map(tuple, old.get(cause, [])))
+            deltas[cause] = [int(bool(fresh)), writes[uid] - before]
+    rows = {}
+    for cause in sorted(set(deltas) | set(prev.get("rows", {})))[:256]:
+        uid = cause.split("/")[0]
+        history = [r for r in prev.get("rows", {}).get(cause, []) if now - r[0] < WINDOW]
         wait = max((v - prev["waits"].get(k, v) for k, v in waits.items()
                     if k.split("/")[0] != uid), default=0)
-        written = writes[uid] - before
-        # Don't charge writes to a service missing from both ends of the sample.
-        if cause in current or cause in old:
-            history.append([now, bool(fresh), written, wait >= elapsed * 10_000, elapsed])
+        if cause in deltas:
+            count, size = deltas[cause]
+            history.append([now, count, size, wait >= elapsed * 10_000, elapsed])
         if history:
             rows[cause] = history[-40:]
     active = {}
@@ -77,9 +193,9 @@ def measure(prev, procs, writes, waits, now):
         since = prev.get("active", {}).get(cause, {}).get("since", now)
         stalls = [r[0] for r in history if r[2] >= 500_000_000 and r[0] >= since and r[3]]
         escalate = now - since >= ESCALATE and len(stalls) >= 3 and now - stalls[-1] <= 8 * 60
-        active[cause] = dict(since=since, intervals=len(launches), size=size, seconds=now - history[0][0] + history[0][4],
+        active[cause] = dict(since=since, count=sum(r[1] for r in history), size=size, seconds=now - history[0][0] + history[0][4],
                              stalls=len(stalls), escalate=escalate)
-    return dict(ts=now, agents=current, writes=writes, waits=waits, rows=rows, active=active)
+    return dict(ts=now, jobs=jobs or {}, agents=current, writes=writes, waits=waits, rows=rows, active=active)
 
 
 def report_path(name):
@@ -105,22 +221,30 @@ def publish(accts, owner, state, procs, tcp, host_ns):
     if owner:
         for p in procs.values():
             cause = f'{p["uid"]}/{p["unit"]}'
-            if state["active"].get(cause, {}).get("escalate"):
+            if SERVICE.fullmatch(p["unit"]) and p["unit"] not in CHATS:
                 groups.setdefault(cause, []).append(p)
     for cause, facts in state["active"].items():
-        uid, unit = cause.split("/")
+        uid, source = cause.split("/", 1)
         uid = int(uid)
+        if uid not in accts:
+            continue
         pw = accts[uid]
-        name = SERVICE.fullmatch(unit)[1]
+        docker = source.startswith("jobs/")
+        unit = source.removeprefix("jobs/")
+        service = SERVICE.fullmatch(unit)
+        name = service[1] if service else ""
         key = sbproblems.key_of("steward", pw.pw_name, unit)
-        line = (f'{pw.pw_name}, box serve {name}: new agent processes in {facts["intervals"]} samples '
-                f'over {facts["seconds"] // 60} minutes. Account writes during activity: {facts["size"]/1e9:.1f} GB '
-                f'(includes other work). Other accounts had chat disk waits in {facts["stalls"]} heavy samples '
-                'in this window since detection. Correlation only. Verify the trigger and actual writer.')
+        who = f"box serve {name}" if name else f"jobs started by agents in {unit}"
+        event = "new Docker jobs" if docker else "samples with new agents"
+        scope = "Docker scopes and shared heavy slice" if docker else "account"
+        line = (f'{pw.pw_name}, {who}: {facts["count"]} {event} over {facts["seconds"] // 60} minutes. '
+                f'Writes ({scope}): {facts["size"]/1e9:.1f} GB (can include other work). '
+                f'Other accounts had chat disk waits in {facts["stalls"]} heavy samples since detection '
+                'in this window. Verify the trigger and actual writer.')
         reports[uid].append(dict(key=key, evidence=line, proposal=False))
         if facts["escalate"] and owner and owner.pw_uid in reports and uid != owner.pw_uid:
-            eligible = pause_candidate(pw, name, groups.get(cause), tcp, host_ns)
-            plan = f"Draft to {pw.pw_name}: Your {name} automation keeps starting agents while chats wait for disk. "
+            eligible = name and pause_candidate(pw, name, groups.get(f"{uid}/{unit}"), tcp, host_ns)
+            plan = f"Draft to {pw.pw_name}: Your {name or unit} checks keep running while chats wait for disk. "
             if eligible:
                 plan += (f"Can you pause it once idle with box serve stop {name}, then resume with "
                          f"box serve start {name} after limiting checks to the latest version?")

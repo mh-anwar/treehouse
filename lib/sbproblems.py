@@ -516,8 +516,8 @@ def steward_prompt(key, path, proposal):
                 "Show both in this thread. If justified, ask the machine owner for one yes to send the proposal "
                 f'using box problems ask {key} "plain-language decision". Do not send it without approval. ')
     else:
-        task = ("Trace your own service to its trigger. Fix waste in your own automation only. "
+        task = ("Trace your own service or job folder to its trigger. Fix waste in your own automation only. "
                 "Prefer coalescing superseded work, reusing a prepared copy and serializing checks. "
-                "Only pause your own verified idle, safe-to-stop background checker if necessary. "
+                "Only pause your own verified idle, safe-to-stop background checker if necessary. Target the launcher, never individual agents or containers. "
                 "If paused tell your account here with exact undo. Ask here only if a decision is needed. ")
     return common + task + f'Finish with box problems done {key} "summary" --result fixed|nothing|not-ours|needs-owner.'

@@ -108,11 +108,20 @@ locally and follows the usual shared settings policy when machines join or sync.
 `box problems stewards off` to return to reports. Neither switch stops an existing thread.
 
 Every two minutes the janitor reuses its process list and reads Linux disk counters. Turning the janitor
-off also stops sampling. Within 36 minutes a single `box serve` service must show new coding agents in
-six samples spanning at least 20 minutes. The account must write at least 15 GB during activity,
-with at least 500 MB in each of six samples. One big build or parallel launch alone stays quiet.
-Short jobs between samples, agents moved into separate scopes and machines without disk accounting
-can escape detection. Writes include other work in that account. Verify the cause before changing anything.
+off also stops sampling. Within 36 minutes the same source must launch new Docker jobs or new
+service agents in six samples spanning at least 20 minutes. Writes must reach 15 GB, including
+at least six intervals of 500 MB. One big build or a parallel burst alone stays quiet.
+
+For rootless Docker jobs, the janitor follows the recorded client process and its parents to the
+agent, even when T3 started it in another scope. It links a service only by direct ancestry or when
+the agent folder and a bind mount both point into the matching live service folder. Otherwise the
+report names the agent folder and omits pause instructions. Pause only the triggering checker when
+idle. Stopping an individual agent can leave the checker free to start a replacement.
+
+Job counters measure writes per container. When a scope disappears and only one source is visible,
+the parent slice covers final writes. It may include other heavy work. Direct service agents use
+account writes. Verify the cause before acting. Jobs entirely between samples, missing client labels,
+unreadable folders or missing disk accounting can leave gaps.
 
 With both switches on, the next local T3 pass opens a thread in the account running the service.
 After another 30 minutes of continued activity the machine owner can get a separate advice thread
