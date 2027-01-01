@@ -44,7 +44,11 @@ in
     # `heavy` jobs of one account, all together (each has its own limit too; system Docker's are in the system's heavy.slice)
     systemd.user.slices.heavy = {
       description = "treehouse: heavy jobs of this account, all together";
-      sliceConfig = { MemoryHigh = "60%"; MemoryMax = "75%"; CPUWeight = 40; ManagedOOMMemoryPressure = "kill"; ManagedOOMMemoryPressureLimit = "60%"; };
+      # Weight the entire group against app.slice. More parallel builds must not buy more disk priority.
+      sliceConfig = {
+        MemoryHigh = "60%"; MemoryMax = "75%"; CPUWeight = 40; IOWeight = lib.mkDefault 20;
+        ManagedOOMMemoryPressure = "kill"; ManagedOOMMemoryPressureLimit = "60%";
+      };
     };
 
     systemd.oomd = {
@@ -52,6 +56,9 @@ in
       settings.OOM.DefaultMemoryPressureDurationSec = "30s";
     };
     systemd.services."user@".serviceConfig = {
+      # The stock user manager only delegates pids, memory and cpu. The user slice weights
+      # need io too. The manager can redistribute only the enclosing account's share.
+      Delegate = lib.mkDefault "pids memory cpu io";
       ManagedOOMMemoryPressure = "kill";
       ManagedOOMMemoryPressureLimit = "80%";
     };

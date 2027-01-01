@@ -32,7 +32,8 @@ if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}${TREEHOUSE_ROUTED:-}${TR
 fi
 unset TREEHOUSE_HEAVY_ASKED
 # another machine, when this one's queue is full and the command may move (never from the far side of a box run)
-if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}" ] && [ -f "$LIB/sbcheckq.py" ] && command -v box >/dev/null; then
+if { [ "${TREEHOUSE_ROUTE:-}" != local ] || [ -n "$ANY" ]; } && [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}" ] \
+   && [ -f "$LIB/sbcheckq.py" ] && command -v box >/dev/null; then
   k=$(python3 -I "$LIB/sbcheckq.py" kind "$@" 2>/dev/null)
   if { [ "$k" = pure ] && [ -z "${TREEHOUSE_ROUTED:-}" ]; } || [ "$k$ANY" = test1 ]; then
     dest=--anywhere
@@ -44,17 +45,33 @@ if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}" ] && [ -f "$LIB/sbcheck
     esac
   fi
 fi
+# Set only this job's inherited priority, after routing. The plain fallback has no slice, and some
+# devices ignore cgroup weights. Keep an existing idle policy and let unsupported kernels run as before.
+if command -v ionice >/dev/null 2>&1; then
+  case "$(LC_ALL=C ionice -p "$$" 2>/dev/null)" in
+    none*|best-effort*) ionice -c 2 -n 7 -p "$$" 2>/dev/null || : ;;
+  esac
+fi
 # the check queue counts this process (every exec below keeps its number), not what it starts and what detaches from it
 [ "${TREEHOUSE_CHECKQ:-}" = off ] || export TREEHOUSE_CHECKQ=job:$$
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-if [ -z "${TREEHOUSE_HEAVY_PLAIN:-}" ] && TREEHOUSE_CHECKQ=off systemd-run --user --scope --quiet --collect --slice=heavy.slice \
-     -p MemoryMax="$MEM" -p CPUWeight="$W" -- true 2>/dev/null; then
+# The check queue samples io.stat on this job, never on the entire slice.
+# On cgroup v2, accounting on the parent alone can leave the scope without it.
+# Probe with true so an unsupported property never reruns a user's command.
+scope=(systemd-run --user --scope --quiet --collect --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W")
+accounting=(-p IOAccounting=yes)
+heavy_scope_available() {
+  TREEHOUSE_CHECKQ=off "${scope[@]}" "${accounting[@]}" -- true 2>/dev/null && return 0
+  accounting=()
+  TREEHOUSE_CHECKQ=off "${scope[@]}" -- true 2>/dev/null
+}
+if [ -z "${TREEHOUSE_HEAVY_PLAIN:-}" ] && heavy_scope_available; then
   # without --expand-environment=no it would replace ${x} and $$ in CMD itself, mostly by nothing
   # sharedbox-heavy-run stays behind CMD and says so when the job was stopped for its memory
   RUN=(); [ -x "$LIB/sharedbox-heavy-run" ] && RUN=("$LIB/sharedbox-heavy-run" "$MEM")
   # systemd-run becomes RUN (or bash), still with this process's number: that is where the queue pauses the job. Never
   # systemd-run itself: paused with its connection to systemd open, it came back to a closed one ("Transport endpoint is not connected")
-  exec systemd-run --user --scope --quiet --collect --expand-environment=no --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W" \
+  exec "${scope[@]}" "${accounting[@]}" --expand-environment=no \
      -- "${RUN[@]}" /bin/bash -c 'echo 900 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"' heavy "$@"
 fi
 # no systemd user manager here (a cron job, a container): still the first to go when memory runs out, lower priority

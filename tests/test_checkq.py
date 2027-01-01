@@ -83,20 +83,34 @@ class Classify(unittest.TestCase):
             self.assertEqual(q.script_kind(["sh", "-c", cmd]), want, cmd)
         self.assertEqual(q.script_kind(["npx", "tsc", "--noEmit"]), "pure")
 
-    def test_heavy_anywhere_doesnt_wait_for_a_full_queue(self):
-        """A machine at twice its cores with free slots kept every test run."""
+    def test_heavy_respects_local_unless_anywhere_is_explicit(self):
         import subprocess
-        import tempfile
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with tempfile.TemporaryDirectory() as d:
-            with open(d + "/box", "w") as f:
-                f.write("#!/bin/sh\necho moved: \"$@\"\n")
-            os.chmod(d + "/box", 0o755)
-            env = {**os.environ, "PATH": d + ":" + os.environ["PATH"], "SHAREDBOX_LIB": root + "/lib", "TREEHOUSE_HEAVY_HERE": "",
-                   "SHAREDBOX_REMOTE": "", "TREEHOUSE_ROUTE": "local"}
-            got = subprocess.run([root + "/bin/sharedbox-heavy", "--anywhere", "--", "python3", "-m", "unittest", "x"], env=env,
-                                 capture_output=True, text=True, timeout=60)
-        self.assertEqual(got.stdout, "moved: run --anywhere -- python3 -m unittest x\n", got.stderr)
+            for name, label in (("box", "moved"), ("cargo", "local")):
+                with open(d + "/" + name, "w") as f:
+                    f.write(f'#!/bin/sh\necho {label}: "$@"\n')
+                os.chmod(d + "/" + name, 0o755)
+            env = {**os.environ, "PATH": d + ":" + os.environ["PATH"], "SHAREDBOX_LIB": root + "/lib",
+                   "TREEHOUSE_HEAVY_HERE": "", "SHAREDBOX_REMOTE": "", "TREEHOUSE_ROUTED": "",
+                   "TREEHOUSE_HEAVY_PLAIN": "1", "TREEHOUSE_ROUTE": "local"}
+
+            def run(*args):
+                got = subprocess.run([root + "/bin/sharedbox-heavy", *args], env=env, check=True,
+                                     capture_output=True, text=True, timeout=10)
+                return got.stdout.strip()
+
+            self.assertEqual(run("--anywhere", "--", "python3", "-m", "unittest", "x"),
+                             "moved: run --anywhere -- python3 -m unittest x")
+            # Even with a queue helper that always recommends offloading, the
+            # wrapper must not leave the cache selected for an offline check.
+            env["SHAREDBOX_LIB"] = d
+            with open(d + "/sbcheckq.py", "w") as f:
+                f.write('import sys\nprint("pure" if sys.argv[1] == "kind" else "--anywhere")\n')
+            check = ("-m", "4G", "--", "cargo", "clippy", "--locked", "--offline")
+            self.assertEqual(run(*check), "local: clippy --locked --offline")
+            env["TREEHOUSE_ROUTE"] = "auto"
+            self.assertEqual(run(*check), "moved: run --anywhere -- cargo clippy --locked --offline")
 
     def test_heavy_passes_only_local_ranking_hints(self):
         import subprocess
@@ -200,6 +214,43 @@ class Classify(unittest.TestCase):
         self.assertEqual(q.slots({"CHECK_SLOTS": "auto"}, 32), 16)
         self.assertEqual(q.slots({"CHECK_SLOTS": "0"}, 8), 0)
         self.assertEqual(q.slots({"CHECK_SLOTS": "3"}, 8), 3)
+
+
+class QueuePressure(unittest.TestCase):
+    def test_drain_without_preemption_and_recover(self):
+        for mode in ("on", "off", "report"):
+            queue = q.Queue(8, mode=mode)
+            queue.add(1, 1, "running", 1)
+            queue.add(2, 2, "running", 2)
+            queue.measure_pressure(3, {"MemTotal": 8 << 30, "MemAvailable": 500 << 20}, 0, [], 10)
+            self.assertEqual(queue.add(3, 3, "next", 4, interactive=True), "wait")
+            self.assertEqual(queue.add(4, 3, "later", 5), "wait")
+            self.assertEqual(list(queue.running), [1, 2])
+            self.assertIn("memory", queue.wait_reason(3, 5))
+            self.assertEqual(queue.gone(1, 6), [])
+            self.assertEqual(queue.gone(2, 7), [3])
+            queue.measure_pressure(10, {}, 20, [], 10)
+            queue.measure_pressure(39, {}, 0, [], 10)
+            self.assertEqual(queue.admit(39), [])
+            queue.measure_pressure(40, {}, 0, [], 10)
+            self.assertEqual(queue.admit(40), [4])
+
+    def test_pressure_does_not_advertise_spare_capacity_or_block_lone_job(self):
+        queue = q.Queue(8, hold_max_s=10)
+        queue.measure_pressure(0, {}, 0, [(1 << 40, 5 << 30)], 10)
+        self.assertFalse(queue.pressure)  # large disk with room despite the percentage
+        queue.measure_pressure(1, {}, 0, [(32 << 30, 2 << 30)], 10)
+        snap = dict(queue.snapshot(1), ts=1)
+        self.assertTrue(q.queue_full(snap, 1))
+        self.assertIn("disk space", q.summary(snap, 1))
+        self.assertEqual(q.peer_room({"checks": q.checks_summary(snap, 1)}), 0)
+        self.assertEqual(queue.add(1, 1, "first", 1, w=4), "run")
+        self.assertEqual(queue.add(2, 1, "second", 2), "wait")
+        self.assertEqual(queue.admit(11), [2])
+        queue = q.Queue(0)
+        queue.measure_pressure(1, {}, 50, [], 10)
+        self.assertFalse(queue.pressure)
+        self.assertEqual([queue.add(p, 1, "x", p) for p in (1, 2)], ["run", "run"])
 
 
 class QueueOrder(unittest.TestCase):
@@ -349,9 +400,9 @@ class Weights(unittest.TestCase):
 
     def test_heavy_weighs_what_it_runs(self):
         argv = ["python3", "-I", "/x/sharedbox-heavy-run", "8G", "/bin/bash", "-c", 'exec "$@"', "heavy"]
-        what = q.classify(argv, {"TREEHOUSE_CHECKQ": "job"})
-        self.assertEqual(q.weight(argv + ["cargo", "build"], what, 8, 4), 2)
-        self.assertEqual(q.weight(argv + ["python3", "x.py"], what, 8, 4), 1)
+        for cmd, want in ((["cargo", "build"], 2), (["python3", "x.py"], 1)):
+            what = q.classify(argv + cmd, {"TREEHOUSE_CHECKQ": "job"})
+            self.assertEqual(q.weight(argv + cmd, what, 8, 4), want, cmd)
 
     def test_wide_checks_take_more(self):
         Q = q.Queue(4)
@@ -388,6 +439,400 @@ class Weights(unittest.TestCase):
         self.assertEqual(m.cores(0, {"nix": 10.0}), 0)           # first look: nothing to compare with
         self.assertEqual(m.cores(5, {"nix": 30.0, 77: 1.0}), 4)
         self.assertEqual(m.cores(10, {"nix": None, 77: 6.0}), 1)
+
+    def test_chat_io_guard_limits_only_a_competing_writer_and_releases_it(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chat = root / "user.slice/user-1000.slice/user@1000.service/app.slice/sb-t3.service"
+            chat.mkdir(parents=True)
+            jobs = [root / f"heavy.slice/docker-{name}.scope" for name in ("a", "b", "c")]
+            for job in jobs:
+                job.mkdir(parents=True)
+                (job / "io.max").write_text("")
+            (jobs[2] / "io.max").write_text("8:0 wbps=12345")
+            guard = q.ChatDiskGuard(tmp)
+
+            def sample(t, pressure, total=None):
+                counter = "" if total is None else f" total={total}"
+                (chat / "io.pressure").write_text(f"some avg10=90\nfull avg10={pressure} avg60=0{counter}\n")
+                (chat / "io.stat").write_text(f"8:0 rbytes={4096*t} wbytes=0\n8:1 rbytes=10 wbytes=0")
+                for job, device in zip(jobs, ("8:0", "8:1", "8:0", "8:0", "8:0")):
+                    # The second writer eventually goes quiet but continues
+                    # to emit a small log. It must not keep half the budget.
+                    quiet = max(0, t - 211) if job.name == "docker-d.scope" else 0
+                    written = ((t - quiet) * (32 << 20)) + quiet * (256 << 10)
+                    (job / "io.stat").write_text(f"{device} rbytes=0 wbytes={written}")
+                guard.measure(t, q.job_cgroups(tmp))
+
+            # Two five-second intervals at 14% can still be below 10%
+            # in the kernel's smoothed average. One alone is insufficient.
+            sample(1, 0, 100000)
+            sample(6, 6, 800000)
+            self.assertEqual((jobs[0] / "io.max").read_text(), "")
+            sample(11, 7, 1500000)
+            self.assertIn("8:0 wbps=16777216", (jobs[0] / "io.max").read_text())
+            self.assertEqual((jobs[1] / "io.max").read_text(), "")  # only historical chat I/O
+            self.assertEqual((jobs[2] / "io.max").read_text(), "8:0 wbps=12345")
+            sample(16, 0, 100)  # restarted service
+            self.assertEqual((jobs[0] / "io.max").read_text().strip(), "8:0 wbps=16777216")
+            sample(46, 0)
+            self.assertIn("8:0 wbps=max", (jobs[0] / "io.max").read_text())
+            sample(51, 25)
+            sample(56, 25)
+            # The single-writer case cannot catch a budget multiplied by concurrent jobs.
+            for name in ("d", "e"):
+                peer = root / f"heavy.slice/docker-{name}.scope"
+                peer.mkdir()
+                (peer / "io.max").write_text("")
+                jobs.append(peer)
+            for t in (61, 66, 71):
+                sample(t, 20)
+            for i in (0, 3, 4):
+                self.assertEqual((jobs[i] / "io.max").read_text().strip(), f"8:0 wbps={guard.LIMIT // 3}")
+            # A departed builder gives its share back immediately.
+            jobs.pop().rename(root / "ended")
+            sample(76, 25)
+            self.assertIn("wbps=8388608", (jobs[0] / "io.max").read_text())
+            # The normal split does not exercise persistent stalls after the cap took effect.
+            sample(81, 30)
+            for i in (0, 3):
+                self.assertIn("wbps=4194304", (jobs[i] / "io.max").read_text())
+            for t in (86, 91, 96, 101, 106, 111):
+                sample(t, 30)
+            self.assertIn("wbps=8388608", (jobs[0] / "io.max").read_text())  # recovery interval
+            self.assertEqual((jobs[1] / "io.max").read_text(), "")
+            self.assertEqual((jobs[2] / "io.max").read_text(), "8:0 wbps=12345")
+            sample(201, 30)  # a long gap must not trigger relief
+            self.assertIn("wbps=8388608", (jobs[0] / "io.max").read_text())
+            sample(206, 30)
+            sample(211, 30)
+            self.assertIn("wbps=4194304", (jobs[0] / "io.max").read_text())
+            sample(216, 0)
+            self.assertIn("wbps=8388608", (jobs[0] / "io.max").read_text())
+            for t in (221, 226, 231, 236, 241):
+                sample(t, 20)
+            self.assertIn("wbps=max", (jobs[3] / "io.max").read_text())
+            self.assertIn("wbps=16777216", (jobs[0] / "io.max").read_text())
+            (jobs[0] / "io.max").write_text("8:0 wbps=3000")
+            guard.release()
+            self.assertEqual((jobs[0] / "io.max").read_text(), "8:0 wbps=3000")
+
+    def test_moderate_builders_get_only_a_brief_shared_write_limit(self):
+        # Below 16 MiB/s the normal cap never starts. A severe chat stall
+        # still needs brief relief, without leaving a long-lived cap behind.
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            chat = Path(tmp, "system.slice/treehouse-dream.service")
+            jobs = [Path(tmp, f"heavy.slice/docker-{name}.scope") for name in "ab"]
+            for path in (chat, *jobs):
+                path.mkdir(parents=True)
+            for job in jobs:
+                (job / "io.max").touch()
+            guard = q.ChatDiskGuard(tmp)
+
+            def sample(t, pressure=35):
+                (chat / "io.stat").write_text(f"8:0 rbytes={t} wbytes=0")
+                (chat / "io.pressure").write_text(f"full avg10={pressure}")
+                for job in jobs:
+                    # One 18 MiB/s sample just as relief expires must not
+                    # turn into permanent throttling at the normal rate.
+                    mib = 6 * t + (15 if t >= 40 else 0)
+                    (job / "io.stat").write_text(f"8:0 wbytes={mib << 20}")
+                guard.measure(t, q.job_cgroups(tmp))
+                return [guard._fields(job / "io.max").get("8:0", {}).get("wbps", "max") for job in jobs]
+
+            free = ["max", "max"]
+            split = [str(4 << 20)] * 2
+            for t in (0, 5, 10):
+                self.assertEqual(sample(t, 20), free)
+            self.assertEqual(sample(15), free)
+            self.assertEqual(sample(20), split)
+            self.assertEqual(sample(35), split)
+            for t in range(40, 140, 5):
+                self.assertEqual(sample(t), free)
+            self.assertEqual(sample(140), split)
+            (jobs[0] / "io.max").write_text("8:0 wbps=9000")
+            self.assertEqual(sample(145, 0), ["9000", "max"])
+
+    def test_docker_read_relief_is_independent_of_the_write_budget(self):
+        # A write-only fixture misses cold builds and cannot tell whether
+        # releasing one direction accidentally lifts the other limit.
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            chat = Path(tmp, "system.slice/treehouse-dream.service")
+            job = Path(tmp, "heavy.slice/docker-abc.scope")
+            for path in (chat, job):
+                path.mkdir(parents=True)
+            guard = q.ChatDiskGuard(tmp)
+            limits = {}
+
+            def change(path, dev, expected, target, field="wbps"):
+                self.assertEqual((path, dev), (str(job), "8:0"))
+                self.assertEqual(limits.get(field, "max"), expected)
+                if target == "max":
+                    del limits[field]
+                else:
+                    limits[field] = target
+                return True
+
+            last = read_mib = 0
+
+            def sample(t, pressure=35, *, read=40):
+                nonlocal last, read_mib
+                read_mib += (t - last) * read
+                last = t
+                (chat / "io.stat").write_text(f"8:0 rbytes={t} wbytes=0")
+                (chat / "io.pressure").write_text(f"full avg10={pressure}")
+                for path in (job, chat.parent / "nix-daemon.service"):
+                    path.mkdir(exist_ok=True)
+                    fields = f"rios={t * 500} rbytes={read_mib << 20} wbytes={max(0, t-15) * (32<<20)}"
+                    (path / "io.stat").write_text(f"8:0 {fields}\n8:1 {fields}")
+                guard.measure(t, q.job_cgroups(tmp))
+                return set(limits)
+
+            with mock.patch.object(guard, "_set", change):
+                for t in (0, 5, 10):
+                    self.assertEqual(sample(t), set())
+                self.assertEqual(sample(15), {"rbps"})
+                self.assertEqual(sample(20), {"rbps"})
+                self.assertEqual(sample(25), {"rbps", "wbps"})
+                self.assertEqual(sample(30, 15), {"wbps"})
+                # A cold build below both high read thresholds can still
+                # stall chat. Keep its independent write budget throughout.
+                for t in (120, 125, 130):
+                    self.assertEqual(sample(t, read=8), {"wbps"})
+                self.assertEqual(sample(135, read=12), {"wbps"})
+                self.assertEqual(sample(140, read=12), {"rbps", "wbps"})
+                self.assertEqual(limits["rbps"], 8 << 20)
+                self.assertEqual(sample(150, read=12), {"rbps", "wbps"})
+                for t in (160, 165):
+                    self.assertEqual(sample(t, read=12), {"wbps"})
+                guard.release()
+                self.assertFalse(limits)
+
+    def test_dead_queue_restores_only_its_limits_after_a_split(self):
+        # A clean release cannot exercise a lost process or a recycled cgroup.
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chat = root / "system.slice/treehouse-dream.service"
+            chat.mkdir(parents=True)
+            (chat / "io.pressure").write_text("full avg10=20")
+            jobs = [root / f"heavy.slice/docker-{name}.scope" for name in ("a", "b", "c", "d")]
+            for job in jobs:
+                job.mkdir(parents=True)
+                (job / "io.max").touch()
+
+            def start():
+                guard = q.ChatDiskGuard(tmp)
+                guard.recover(root / "leases")
+                return guard
+
+            guard = start()
+            for t in (0, 5, 10):
+                (chat / "io.stat").write_text(f"8:0 rbytes={t} wbytes=0")
+                for job in jobs:
+                    (job / "io.stat").write_text(f"8:0 wbytes={t*(10<<20)}")
+                guard.measure(t, q.job_cgroups(tmp))
+            limits = [job / "io.max" for job in jobs]
+            share = "8:0 wbps=4194304"
+            self.assertEqual([f.read_text().strip() for f in limits], [share]*4)
+            limits[1].write_text("8:0 wbps=123")
+            jobs[2].rename(root / "old")
+            jobs[2].mkdir()
+            limits[2].write_text(share)
+            jobs[3].rename(root / "ended")
+
+            # Lose the in-memory queue without running release().
+            start()
+            self.assertEqual([f.read_text().strip() for f in limits[:3]], ["8:0 wbps=max", "8:0 wbps=123", share])
+            limits[0].write_text(share)
+            start()
+            self.assertEqual(limits[0].read_text(), share)  # no longer our setting
+
+    def test_guard_needs_a_receipt_before_writing_and_survives_interrupted_updates(self):
+        # Losing the queue during a split can strand either rate, unlike a completed split.
+        from pathlib import Path
+        from sbdisklimits import DiskLimits
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            limit = path / "io.max"
+            limit.touch()
+            journal = path / "leases"
+            guard = DiskLimits(tmp, journal)
+            self.assertTrue(guard.recover())
+            with mock.patch("sbdisklimits.write_json", side_effect=OSError()):
+                self.assertFalse(guard.change(tmp, "8:0", "max", 100, "wbps"))
+            self.assertEqual(limit.read_text(), "")
+            for after in (False, True):
+                self.assertTrue(guard.change(tmp, "8:0", "max", 100, "wbps"))
+
+                def interrupted(*args):
+                    if after:
+                        DiskLimits._write(*args)
+                    raise SystemExit
+
+                with mock.patch.object(guard, "_write", interrupted), self.assertRaises(SystemExit):
+                    guard.change(tmp, "8:0", 100, 50, "wbps")
+                guard = DiskLimits(tmp, journal)
+                guard.recover()
+                self.assertEqual(limit.read_text().strip(), "8:0 wbps=max")
+
+    def test_chat_guard_identifies_sustained_agent_io_without_builders(self):
+        # Agent metadata walks, sequential reads and pure writes can all stall
+        # chat without Docker or a quota scan. Alternating bursts do not qualify.
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = q.ChatDiskGuard(tmp)
+            app = Path(tmp, "user.slice/user-1000.slice/user@1000.service/app.slice")
+            chat = app / "sb-t3.service"
+            chat.mkdir(parents=True)
+            base = app / "app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-abc123.slice"
+            scopes = [base / f"t3code-{name}-000abc.scope"
+                      for name in ("claude", "codex", "terminal", "acp", "gemini", "opencode")]
+            # The host crash collector has a deadline, even when a job caused the crash.
+            crash = Path(tmp, "system.slice", r"system-systemd\x2dcoredump.slice")
+            scopes.append(crash / "systemd-coredump@1.service")
+            limits = [path / "io.max" for path in scopes]
+            for scope, limit in zip(scopes, limits):
+                scope.mkdir(parents=True)
+                limit.write_text("")
+            limits[3].write_text("8:0 riops=321")
+
+            def sample(t, pressure=40):
+                (chat / "io.pressure").write_text(f"full avg10={pressure}")
+                (chat / "io.stat").write_text(f"8:0 rbytes={t} wbytes=0\n8:1 rbytes=1 wbytes=0")
+                for i, scope in enumerate(scopes):
+                    ops, size = (512, 40 << 20) if i == 1 else (3000, 12 << 20)
+                    fields = f"rios={t*ops} rbytes={t*size}"
+                    if i == 4:
+                        fields = f"wbytes={t * (40 << 20)}"
+                    if i == 6:
+                        fields += f" wbytes={t * (40 << 20)}"
+                    if i == 5:
+                        reads = t // 10
+                        fields = f"rios={reads*15000} rbytes={reads << 26} wbytes={(t//5 - reads) * (200 << 20)}"
+                    (scope / "io.stat").write_text(f"8:0 {fields}\n8:1 {fields}")
+                guard.measure(t, [])
+                return [limit.read_text().strip() for limit in limits]
+
+            initial = ["", "", "", "8:0 riops=321", "", ""]
+            limited = ["8:0 riops=1000", "8:0 rbps=16777216", "", "8:0 riops=321", "8:0 wbps=16777216", ""]
+            released = ["8:0 riops=max", "8:0 rbps=max", "", "8:0 riops=321", "8:0 wbps=max", ""]
+            for expected in (initial, limited, released):
+                expected.append("")
+            for t in (0, 5, 10, 15):
+                self.assertEqual(sample(t, 15), initial)
+            for t in (20, 25, 55, 60):  # a missed sample breaks the streak
+                self.assertEqual(sample(t), initial)
+            for t in (65, 75, 80):
+                self.assertEqual(sample(t), limited)
+            # Expiry even under continuous pressure, then two busy samples
+            # just before the cooldown ends must still leave the limits off.
+            for t in (85, 170, 175, 180):
+                self.assertEqual(sample(t), released)
+            self.assertEqual(sample(185), limited)
+            self.assertEqual(sample(190, 0), released)
+            sample(295)
+            sample(300)
+            self.assertEqual(sample(305), limited)
+            limits[0].write_text("8:0 riops=700")
+            limits[4].write_text("8:0 wbps=123")
+            guard.release()
+            self.assertEqual(limits[0].read_text(), "8:0 riops=700")
+            self.assertEqual(limits[1].read_text().strip(), "8:0 rbps=max")
+            self.assertEqual(limits[4].read_text(), "8:0 wbps=123")
+
+    def test_backup_relief_only_during_sustained_restic_reads(self):
+        # The same service also stages live SQLite files. Slowing a reader
+        # there can block chat writes. A service name alone cannot tell us.
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp, "proc")
+            guard = q.ChatDiskGuard(tmp, proc)
+            chat = Path(tmp, "system.slice/treehouse-dream.service")
+            backup = chat.with_name("sharedbox-backup.service")
+            for path in (chat, backup, proc / "57"):
+                path.mkdir(parents=True)
+            (chat / "io.pressure").write_text("full avg10=30")
+            (backup / "cgroup.procs").write_text("53\n57\n")
+            cmd = proc / "57/cmdline"
+            limit = backup / "io.max"
+            limit.write_text("")
+
+            def sample(t, verb, reads):
+                cmd.write_bytes(verb)
+                (chat / "io.stat").write_text(f"8:0 rbytes={t} wbytes=0")
+                counters = f"rios={int(reads * 500)} rbytes={int(reads * (40 << 20))} wbytes={t * (60 << 20)}"
+                (backup / "io.stat").write_text(f"8:0 {counters}\n8:1 {counters}")
+                guard.measure(t, [])
+                return limit.read_text().strip()
+
+            copy = b"python3\0copy-db\0"
+            snapshot = b"/bin/restic\0backup\0"
+            for t in (0, 5, 10):
+                self.assertEqual(sample(t, copy, t), "")
+            for t in (15, 20, 25):
+                self.assertEqual(sample(t, snapshot, 10), "")  # only writes
+            self.assertEqual(sample(30, snapshot, 15), "")
+            self.assertEqual(sample(35, snapshot, 20), "8:0 rbps=16777216")
+            # A failed release must be retried while we still own the limit.
+            with mock.patch.object(guard.leases, "_write", side_effect=OSError()):
+                sample(40, b"restic\0prune\0", 25)
+            self.assertEqual(sample(45, copy, 30), "8:0 rbps=max")
+            # A slower shared drive can stall chat at just 12 MiB/s. Reads
+            # at the relief rate must not use the next two-minute turn.
+            for t, n in [(145, 30), (150, 31), (155, 32), (160, 33.5)]:
+                self.assertEqual(sample(t, snapshot, n), "8:0 rbps=max")
+            self.assertEqual(sample(165, snapshot, 35), "8:0 rbps=8388608")
+            self.assertEqual(sample(170, copy, 36.5), "8:0 rbps=max")
+
+    def test_chat_disk_guard_yields_quota_reads_without_starving_the_scan(self):
+        # The Docker-only test never observes a read-heavy janitor with no builders.
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = q.ChatDiskGuard(tmp)
+            janitor = Path(guard.janitor)
+            janitor.mkdir(parents=True)
+            limit = janitor / "io.max"
+            limit.write_text("")
+            chat = Path(tmp, "user.slice/user-1000.slice/user@1000.service/app.slice/sb-dream-code.service")
+            chat.mkdir(parents=True)
+
+            def sample(t, pressure=25):
+                (chat / "io.pressure").write_text(f"full avg10={pressure}\n")
+                (chat / "io.stat").write_text(f"8:0 rbytes={4096*t} wbytes=0\n8:1 rbytes=1 wbytes=0")
+                (janitor / "io.stat").write_text(f"8:0 rios={3000*t}\n8:1 rios={3000*t}")
+                guard.measure(t, [])
+
+            sample(0)
+            sample(5)
+            self.assertEqual(limit.read_text(), "")
+            sample(10)
+            self.assertEqual(limit.read_text().strip(), "8:0 riops=1000")
+            sample(30)
+            sample(40)
+            self.assertEqual(limit.read_text().strip(), "8:0 riops=max")
+            # After a cutover only the group gateway may be active. Never
+            # reuse the old unit's counters to infer a stall on its successor.
+            chat = chat.rename(Path(tmp, "system.slice/treehouse-dream.service"))
+            sample(120)
+            sample(125)
+            self.assertEqual(limit.read_text().strip(), "8:0 riops=max")
+            sample(130)
+            self.assertEqual(limit.read_text().strip(), "8:0 riops=1000")
+            sample(135, 0)
+            self.assertEqual(limit.read_text().strip(), "8:0 riops=max")
+            limit.write_text("8:0 riops=81")
+            sample(250)
+            sample(255)
+            self.assertEqual(limit.read_text(), "8:0 riops=81")
+            limit.write_text("")
+            sample(260)
+            self.assertEqual(limit.read_text().strip(), "8:0 riops=1000")
+            guard.release()
+            self.assertEqual(limit.read_text().strip(), "8:0 riops=max")
 
     def test_cgroups_and_vm_time(self):
         with tempfile.TemporaryDirectory() as d:
@@ -463,6 +908,107 @@ class DaemonResume(unittest.TestCase):
             for cfg, want in (({}, "report"), ({"CHECK_FAIR": "off"}, "off"), ({"CHECK_FAIR": "on"}, "on")):
                 with mock.patch.object(d.sb, "load_config", return_value={**d.sb.DEFAULTS, **cfg}):
                     self.assertEqual(d.Daemon().queue.mode, want)
+
+    def test_pressure_sample_at_start_and_on_refresh_uses_both_filesystems(self):
+        d, _ = self.daemon()
+        with mock.patch.object(d, "nix_builders", return_value=set()), \
+                mock.patch.object(d.sb, "load_config", return_value=dict(d.sb.DEFAULTS, DISK_CRITICAL_FREE_PCT="5")), \
+                mock.patch.object(d.sb, "disk_free", side_effect=[(100, 4), (100, 9), OSError(), (100, 9)]), \
+                mock.patch.object(d.sb, "meminfo", return_value={}), mock.patch.object(d.sb, "read_psi", return_value={}):
+            daemon = d.Daemon()
+            self.assertEqual(daemon.queue.pressure, "disk space")
+            daemon.sample_pressure(daemon.queue.recover_at)
+            self.assertFalse(daemon.queue.pressure)
+
+    def test_short_full_io_stalls_back_off_without_delaying_a_lone_check(self):
+        d, daemon = self.daemon()
+        daemon.queue = q.Queue(8)
+        daemon.critical_pct = 5
+        samples = {"io": "some avg10=96 avg60=80\nfull avg10=24.9 avg60=2",
+                   "memory": "some avg10=34 avg60=1\nfull avg10=5 avg60=0"}
+        with mock.patch.object(d.sb, "_read", side_effect=lambda name: samples.get(os.path.basename(name))), \
+                mock.patch.object(d.sb, "disk_free", return_value=(100, 80)), mock.patch.object(d.sb, "meminfo", return_value={}):
+            daemon.sample_pressure(1)
+            self.assertFalse(daemon.queue.pressure)  # partial disk stalls and a brief memory spike
+            samples["io"] = "full avg10=25 avg60=2 total=1234"
+            self.assertEqual(d.sb.read_psi("io")["full"], 2)  # unrelated callers keep their minute average
+            daemon.sample_pressure(2)
+            self.assertEqual(daemon.queue.add(1, 1, "first", 3), "run")
+            self.assertEqual(daemon.queue.add(2, 2, "second", 4), "wait")
+            self.assertIn("disk throughput", daemon.queue.wait_reason(2, 5))
+            samples["io"] = "full avg10=bad avg60=26"
+            daemon.sample_pressure(7)
+            del samples["io"]
+            daemon.sample_pressure(36)
+            self.assertEqual(daemon.queue.admit(36), [])
+            daemon.sample_pressure(37)
+            self.assertEqual(daemon.queue.admit(37), [2])
+
+    def test_chat_relief_follows_only_the_admitted_heavy_process(self):
+        # The Docker and agent cases never exercise a heavy wrapper in a transient
+        # systemd scope. Even a matching PID is unsafe after the process exits.
+        from pathlib import Path
+        d, daemon = self.daemon()
+        daemon.observe, daemon.only_test = False, False
+        daemon.builders, daemon.ncpu, daemon.vms = set(), 8, set()
+        daemon.queue, daemon.meter = q.Queue(8), q.Meter()
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp, "proc")
+            daemon.disk_guard = q.ChatDiskGuard(tmp, proc)
+            chat = Path(tmp, "system.slice/treehouse-dream.service")
+            chat.mkdir(parents=True)
+            (chat / "io.pressure").write_text("full avg10=30")
+            scopes = []
+            for pid, uid, unit in [(41, 1001, "run-p41-i2"), (42, 1002, "run-p42-i3"),
+                                   (43, 1001, "docker-abcdef"), (44, 1001, "run-p44-i5")]:
+                scope = Path(tmp, f"user.slice/user-{uid}.slice/user@{uid}.service/heavy.slice/{unit}.scope")
+                scope.mkdir(parents=True)
+                scopes.append(scope)
+                (scope / "io.max").write_text("")
+                (proc / str(pid)).mkdir(parents=True)
+                (proc / str(pid) / "cgroup").write_text(f"0::/{scope.relative_to(tmp)}\n")
+                (proc / str(pid) / "stat").write_text(f"{pid} (heavy) R " + "0 " * 18 + "700")
+            with mock.patch.object(q, "read_status", return_value={"uid": 1001, "ppid": 1}), \
+                    mock.patch.object(q, "read_env", side_effect=lambda p: {"TREEHOUSE_CHECKQ": f"job:{p}"}), \
+                    mock.patch.object(q, "read_argv", return_value=["heavy", "pytest"]), \
+                    mock.patch.object(q, "in_container", return_value=False), mock.patch.object(d, "log"), \
+                    mock.patch.object(q, "session", return_value=(700, False)), mock.patch.object(daemon, "write_state"):
+                for pid in (41, 42, 43):
+                    daemon.on_exec(pid, 0)
+
+            last = read_mib = written_mib = 0
+
+            def sample(t, *, read=40, write=0):
+                nonlocal last, read_mib, written_mib
+                read_mib += (t - last) * read
+                written_mib += (t - last) * write
+                last = t
+                (chat / "io.stat").write_text(f"8:0 rbytes={t} wbytes=0")
+                for scope in scopes:
+                    fields = f"rios={t*500} rbytes={read_mib << 20} wbytes={written_mib << 20}"
+                    (scope / "io.stat").write_text(f"8:0 {fields}\n8:1 wbytes={t * (100 << 20)}")
+                with mock.patch.object(daemon, "sample_pressure"), mock.patch.object(q, "job_cgroups", return_value=[]):
+                    daemon.measure(t)
+                return [(scope / "io.max").read_text().strip() for scope in scopes]
+
+            # Moderate reads must not displace a sustained archive write.
+            # Wait for two consecutive intervals, then release when chat recovers.
+            for t in (0, 5, 10):
+                self.assertEqual(sample(t, read=12, write=12), [""] * 4)
+            self.assertEqual(sample(15, read=12, write=12), ["8:0 wbps=8388608", "", "", ""])
+            (chat / "io.pressure").write_text("full avg10=9")
+            self.assertEqual(sample(20, read=12, write=12), ["8:0 wbps=max", "", "", ""])
+            (chat / "io.pressure").write_text("full avg10=30")
+            (scopes[0] / "io.max").write_text("")
+            for t in (130, 135):
+                self.assertEqual(sample(t), [""] * 4)
+            self.assertEqual(sample(140), ["8:0 rbps=16777216", "", "", ""])
+            self.assertEqual(sample(160, read=12), ["8:0 rbps=max", "", "", ""])
+            for t in (250, 255):
+                self.assertEqual(sample(t, read=12), ["8:0 rbps=max", "", "", ""])
+            self.assertEqual(sample(260, read=12), ["8:0 rbps=8388608", "", "", ""])
+            (proc / "41/stat").write_text("41 (other) R " + "0 " * 18 + "701")
+            self.assertEqual(sample(265, read=12), ["8:0 rbps=max", "", "", ""])
 
     def test_live_exec_in_an_old_process_matches_original_admissions(self):
         # A launcher can spend seconds preparing before it becomes the check, keeping its PID.
@@ -621,6 +1167,7 @@ class DaemonResume(unittest.TestCase):
     def test_shutdown_between_grant_and_continue_finishes_the_round(self):
         d, daemon = self.daemon()
         daemon.observe = daemon.only_test = False
+        daemon.disk_guard = mock.Mock()
         daemon.queue = q.Queue(1)
         for pid in (1, 2, 3):
             daemon.queue.add(pid, 1000, "check", 0)
@@ -640,6 +1187,7 @@ class DaemonResume(unittest.TestCase):
                 mock.patch.object(d.time, "monotonic", return_value=1), mock.patch.object(daemon, "tick"), \
                 mock.patch.object(daemon.queue, "gone", side_effect=stop_after_grant):
             daemon.run()
+        daemon.disk_guard.release.assert_called_once_with()
         self.assertEqual(install.call_args.args[0], d.signal.SIGTERM)
         self.assertEqual(kill.call_args_list, [mock.call(2, d.signal.SIGCONT), mock.call(3, d.signal.SIGCONT)])
         self.assertFalse(daemon.queue.waiting)
@@ -749,8 +1297,12 @@ class Moving(unittest.TestCase):
             mem.return_value.command.return_value = rec
             self.assertEqual(q.overflow(["cargo", "check"], snap, 100), "oakbox")
             self.assertFalse(q.overflow(["cargo", "build"], snap, 100))
-            self.assertEqual(q.overflow(["cargo", "check"], dict(snap, holding=4, mode="report"), 100), "--anywhere")
             self.assertFalse(q.overflow(["cargo", "check"], dict(snap, next_s=10), 100))
+            for state, overloaded in ((dict(snap, holding=4, mode="report"), False), (None, True)):
+                with mock.patch.object(q, "overloaded", return_value=overloaded):
+                    self.assertEqual(q.overflow(["cargo", "check"], state, 100), "--anywhere")
+                    with mock.patch.dict(os.environ, TREEHOUSE_ROUTE="local"):
+                        self.assertFalse(q.overflow(["cargo", "check"], state, 100))
 
     def test_score_and_prep(self):
         import sbmulti

@@ -17,7 +17,7 @@ vitest suite, `-j 8`), at most half of them. Nix builds, VMs and job containers 
 own timeouts would fail it), so they aren't: the cores they really use are measured and taken off the slots, at most
 half of them, so checks always go on.
 
-Stdlib only; no I/O except the small /proc readers at the bottom, which take the proc root as an argument.
+Stdlib only. The process readers and the chat disk guard accept a test root.
 """
 
 import os
@@ -303,6 +303,8 @@ class Queue:
         self.waiting = {}
         self.others = 0     # slots' worth of cores that Nix builds, VMs and job containers use now (measured)
 
+        self.pressure = ""
+        self.recover_at = 0
         self.mode = mode if mode in ("off", "on") else "report"
         self.headroom = headroom and self.mode != "off"
         self.boosted, self.aged = {}, {}
@@ -310,6 +312,24 @@ class Queue:
         self.comparison = {"decisions": 0, "different": 0}
         self.difference = difference
         self._blocked = None
+
+    def measure_pressure(self, now, memory, stalled, disks, critical_pct, *, io_full=0):
+        """Under pressure let checks drain to one. Never stop work already admitted. Keep the usual hold
+        timeout so a hung check cannot block progress. A half minute clear avoids reopening on a single dip."""
+        total, available = memory.get("MemTotal", 0), memory.get("MemAvailable")
+        low = total and available is not None and available < min(total // 10, 2 << 30)
+        if low or stalled >= 20:  # some avg60, the busy level in sbcommon.PRESSURE
+            reason = "memory"
+        elif any(total and free < min(total * critical_pct / 100, 4 << 30) for total, free in disks):
+            reason = "disk space"
+        elif io_full >= 25:  # full avg10 or avg60 excludes background IO while foreground work can proceed
+            reason = "disk throughput"
+        else:
+            reason = ""
+        if reason and self.slots:
+            self.pressure, self.recover_at = reason, now + 30
+        elif now >= self.recover_at:
+            self.pressure = ""
 
     def counted(self, now):
         """Running checks that still hold a slot (a check counts for hold_max at most: long builds, misread
@@ -322,16 +342,16 @@ class Queue:
 
     def fits(self, w, now):
         """A check that is wider than what is left waits, unless no check runs at all: one always goes on."""
-        return not self.slots or not self.counted(now) or self.used(now) + w <= self.slots
+        return not self.slots or not self.counted(now) or (not self.pressure and self.used(now) + w <= self.slots)
 
     def tracked(self, pid):
         return pid in self.running or pid in self.waiting
 
-    def add(self, pid, uid, what, now, w=1, *, interactive=False, frees=0, priority="normal"):
+    def add(self, pid, uid, what, now, w=1, *, interactive=False, frees=0, priority="normal", born=None):
         """Charge a launch on entry, before the command or any workers start."""
         if self.tracked(pid):
             return "run" if pid in self.running else "wait"
-        rec = {"uid": uid, "what": what, "since": now, "w": w, "interactive": interactive, "ticket": (now, pid),
+        rec = {"uid": uid, "what": what, "born": born, "since": now, "w": w, "interactive": interactive, "ticket": (now, pid),
                "frees": fair.frees_count(frees), "skips": 0,
                "priority": {"low": 0, "normal": 1, "high": 2, "urgent": 3}.get(priority, 1)}
         if interactive and self.headroom:
@@ -410,7 +430,7 @@ class Queue:
         """Charge each grant before picking again, including grants awaiting SIGCONT."""
         out = []
         while self.waiting:
-            if self.counted(now) and self.used(now) >= self.slots:
+            if self.counted(now) and (self.pressure or self.used(now) >= self.slots):
                 break
             pid, boost, reason, head = self._next(now)
             if pid is None or not self.fits(self.waiting[pid]["w"], now):
@@ -451,11 +471,13 @@ class Queue:
     def snapshot(self, now):
         """Public totals, also on machines with no other accounts yet."""
         return {"slots": self.slots, "running": len(self.running), "waiting": len(self.waiting),
-                "holding": self.used(now), "others": self.others, "mode": self.mode,
+                "pressure": self.pressure, "holding": self.used(now), "others": self.others, "mode": self.mode,
                 "comparison": dict(self.comparison), "headroom": self.headroom, "next_s": self.next_free(now)}
 
     def wait_reason(self, pid, now, free=None):
         rec = self.waiting[pid]
+        if self.pressure:
+            return f"The machine is low on {self.pressure}. Checks are taking turns one at a time."
         if free is None:
             free = max(0, self.slots - self.used(now))
         if rec["w"] > free:
@@ -588,6 +610,369 @@ def job_cgroups(root="/sys/fs/cgroup"):
             *glob.glob(f"{root}/user.slice/user-*.slice/user@*.service/heavy.slice/docker-*.scope")]
 
 
+class ChatDiskGuard:
+    """Give a stalled Dream or T3 server room on its disk without stopping a container or slowing other disks."""
+
+    LIMIT = 16 * 1024 * 1024
+    # A quota pass has deadlines. Give chat a short break, then let the scan
+    # make progress even through a sustained stall. The scan still has to finish.
+    JANITOR_IOPS = 1000
+
+    def __init__(self, root="/sys/fs/cgroup", proc="/proc"):
+        self.root = root
+        self.proc = proc
+        self.previous = {}
+        self.chat_stalls = {}
+        self.last = None
+        self.busy = {}
+        self.limited = {}
+        self.janitor = os.path.join(root, "system.slice", "sharedbox-janitor.service")
+        self.reads = {}
+        self.read_busy = set()
+        self.read_limits = {}
+        self.scope_samples = {}
+        self.scope_busy = set()
+        self.scope_limits = {}
+        self.scope_retry = {}
+        self.severe_writes = set()
+        self.moderate = {}
+        self.temporary = set()
+        self.write_relief = {}
+        self.write_retry = {}
+        self.retry_after = {}
+        self.leases = None
+        self.lease_directory = None
+
+    @staticmethod
+    def _fields(path, fallback=None):
+        try:
+            with open(path) as f:
+                return {key: dict(pair.split("=", 1) for pair in fields)
+                        for key, *fields in map(str.split, f) if fields}
+        except (ValueError, OSError):
+            return fallback
+
+    def recover(self, directory=None):
+        from sbdisklimits import DiskLimits
+        if directory is None:
+            directory = STATE + ".io" if self.root == "/sys/fs/cgroup" else os.path.join(self.root, "leases")
+        self.lease_directory = directory
+        self.leases = DiskLimits(self.root, directory)
+        if not self.leases.recover():
+            self.leases = None
+
+    def _set(self, path, dev, expected, target, field="wbps"):
+        if self.leases is None:
+            self.recover(self.lease_directory)
+        return self.leases is not None and self.leases.change(path, dev, expected, target, field)
+
+    def _release_read(self, dev):
+        self._set(self.janitor, dev, self.JANITOR_IOPS, "max", "riops")
+        del self.read_limits[dev]
+
+    def _quota_reads(self, now, elapsed, counters, stalled):
+        # du can saturate a busy disk with small metadata reads even with idle
+        # scheduling priority. Never count the janitor as a build or cap Nix.
+        active, busy = set(), set()
+        for dev in stalled & counters.keys() & self.reads.keys():
+            delta = counters[dev] - self.reads[dev]
+            if elapsed > 0 and delta > 0:
+                active.add(dev)
+                if delta >= 2 * self.JANITOR_IOPS * elapsed:
+                    busy.add(dev)
+        for dev in list(self.read_limits):
+            if dev not in active or now >= self.read_limits[dev]:
+                self._release_read(dev)
+        self.retry_after = {dev: at for dev, at in self.retry_after.items() if at > now}
+        for dev in busy & self.read_busy:
+            if dev not in self.retry_after and self._set(self.janitor, dev, "max", self.JANITOR_IOPS, "riops"):
+                self.read_limits[dev] = now + 20
+                self.retry_after[dev] = now + 120
+        self.reads, self.read_busy = counters, busy
+
+    def _release_scope(self, key):
+        path, dev, _ = key
+        _, field, rate = self.scope_limits.pop(key)
+        # DiskLimits pins and checks the original inode and retries transient failures.
+        self._set(path, dev, rate, "max", field)
+
+    def _snapshot_running(self, path):
+        # This service also copies SQLite files. A delayed rollback-journal
+        # reader can block a chat writer. Only the subsequent restic backup
+        # command is eligible, never initialization, prune or restore.
+        try:
+            with open(path + "/cgroup.procs", encoding="ascii") as f:
+                pids = f.read(4096).split("\n")[:-1]  # skip a truncated last PID
+        except (OSError, UnicodeError):
+            return False
+        for pid in pids:
+            if not pid.isdecimal():
+                continue
+            args = read_argv(pid, self.proc)
+            if args and len(args) >= 2 and os.path.basename(args[0]) == "restic" and args[1] == "backup":
+                return True
+        return False
+
+    def _scopes(self, apps, running):
+        """Map leaf cgroups to their workload. Never limit a whole slice."""
+        import glob
+        scopes = {}
+        # systemd-coredump has a hard runtime deadline. Slowing an in-flight
+        # dump risks losing it. Set the default core limit on new job containers instead.
+        backup = os.path.join(self.root, "system.slice", "sharedbox-backup.service")
+        if self._snapshot_running(backup):
+            scopes[backup] = "backup"
+        for app in apps:
+            pattern = (app + "/app-t3code.slice/app-t3code-agents.slice/"
+                       "app-t3code-agents-*.slice/t3code-*.scope")
+            for path in glob.iglob(pattern):
+                if re.fullmatch(r"t3code-(?:claude|codex|opencode|acp|gemini)-[0-9a-f]{6,}\.scope",
+                                os.path.basename(path)):
+                    scopes[path] = "agent"
+        # heavy.slice also contains Docker. Follow only a running heavy wrapper
+        # the queue admitted, checking its start time after reading its cgroup.
+        for pid, rec in running.items():
+            if not rec["what"].startswith("heavy ") or rec.get("born") is None:
+                continue
+            uid = rec["uid"]
+            parent = f"user.slice/user-{uid}.slice/user@{uid}.service/heavy.slice"
+            try:
+                with open(f"{self.proc}/{pid}/cgroup", encoding="ascii") as f:
+                    match = re.fullmatch(rf"0::/{re.escape(parent)}/(run-[A-Za-z0-9-]+\.scope)\n?", f.read())
+                if match and session(pid, uid, self.proc)[0] == rec["born"]:
+                    scopes[os.path.join(self.root, parent, match[1])] = "heavy"
+            except (OSError, UnicodeError):
+                continue
+        return scopes
+
+    @staticmethod
+    def _delta(data, previous, field):
+        try:
+            old, new = int(previous[field]), int(data[field])
+            return new - old if 0 <= old < new else 0
+        except (KeyError, ValueError):
+            return 0
+
+    def _scope_io(self, now, elapsed, apps, severe, running, docker_stats):
+        active, busy, current = set(), {}, {}
+        scopes = self._scopes(apps, running) if severe else {}
+        scopes.update(dict.fromkeys(docker_stats, "docker"))
+        for path, workload in scopes.items():
+            try:
+                ino = os.stat(path).st_ino
+            except OSError:
+                continue
+            stats = docker_stats[path] if workload == "docker" else self._fields(path + "/io.stat", {})
+            for dev, data in stats.items():
+                if dev not in severe:
+                    continue
+                key = path, dev, ino
+                current[key] = data
+                if key not in self.scope_samples or not 0 < elapsed <= 15:
+                    continue
+                previous = self.scope_samples[key]
+                ops, size = self._delta(data, previous, "rios"), self._delta(data, previous, "rbytes")
+                if ops and size:
+                    active.add((key, "read"))
+                    if ops >= 2000 * elapsed:
+                        busy[key, "read"] = ("riops", 1000)
+                    elif size >= 2 * self.LIMIT * elapsed:
+                        busy[key, "read"] = ("rbps", self.LIMIT)
+                # Docker already has a separate write budget per drive.
+                # Only a verified heavy job or agent can yield its own writes.
+                if workload in ("agent", "heavy"):
+                    written = self._delta(data, previous, "wbytes")
+                    if written:
+                        active.add((key, "write"))
+                        if workload == "heavy" and written > (self.LIMIT // 2) * elapsed:
+                            busy[key, "write"] = ("wbps", self.LIMIT // 2)
+                        elif workload == "agent" and written >= 2 * self.LIMIT * elapsed:
+                            busy[key, "write"] = ("wbps", self.LIMIT)
+                # Even moderate reads can stall a shared drive. Preserve
+                # the stronger read rules and a heavy job's write priority.
+                if (workload in ("backup", "heavy", "docker") and ops
+                        and size > (self.LIMIT // 2) * elapsed and (key, "read") not in busy):
+                    busy[key, "read"] = ("rbps", self.LIMIT // 2)
+        for key, (until, field, _) in list(self.scope_limits.items()):
+            direction = "write" if field == "wbps" else "read"
+            if (key, direction) not in active or now >= until:
+                self._release_scope(key)
+        # Require two samples in the same direction. A mixed workload gets
+        # one intervention per cooldown, in the priority order above.
+        self.scope_retry = {k: t for k, t in self.scope_retry.items() if t > now}
+        for candidate, (field, rate) in busy.items():
+            key, _ = candidate
+            if candidate not in self.scope_busy or key in self.scope_retry or key in self.scope_limits:
+                continue
+            path, dev, _ = key
+            if self._set(path, dev, "max", rate, field):
+                self.scope_limits[key] = (now + 20, field, rate)
+                self.scope_retry[key] = now + 120
+        self.scope_samples, self.scope_busy = current, set(busy)
+
+    def _write_budgets(self, now, elapsed, writes, totals, stalled, severe):
+        # Give chat 20 seconds of relief at most once in two minutes per
+        # disk. A quiet disk or missed reading ends the smaller allowance.
+        rates, moderate = {}, {}
+        if 0 < elapsed <= 15:
+            for key in self.limited:
+                dev = key[1]
+                rates[dev] = rates.get(dev, 0) + writes.get(key, 0)
+            # A disk below the normal 16 MiB/s threshold may never have
+            # had a lease. Count only sustained writers on the same device
+            # across two severe samples. Respect operator-owned limits.
+            for key, speed in writes.items():
+                path, dev = key
+                if (dev in severe and dev not in rates and speed >= 1 << 20
+                        and self.LIMIT // 2 < totals[dev] <= self.LIMIT
+                        and (limits := self._fields(path + "/io.max")) is not None
+                        and limits.get(dev, {}).get("wbps", "max") == "max"):
+                    moderate[key] = speed
+        sustained = {}
+        continuous = moderate.keys() & self.moderate.keys()
+        for key in continuous:
+            dev = key[1]
+            sustained[dev] = sustained.get(dev, 0) + min(moderate[key], self.moderate[key])
+        self.moderate = moderate
+        active = {dev for dev, rate in rates.items() if rate > 0 and dev in stalled}
+        busy = {dev for dev in active & severe if rates[dev] >= self.LIMIT // 2}
+        self.write_relief = {dev: end for dev, end in self.write_relief.items() if end > now and dev in active}
+        self.write_retry = {dev: end for dev, end in self.write_retry.items() if end > now}
+        fresh = {dev for dev, rate in sustained.items() if rate > self.LIMIT // 2}
+        for dev in ((busy & self.severe_writes) | fresh) - self.write_retry.keys():
+            self.write_relief[dev] = now + 20
+            self.write_retry[dev] = now + 120
+        self.severe_writes = busy
+        starts = {key for key in continuous if key[1] in self.write_relief}
+        return {dev: self.LIMIT // 2 for dev in self.write_relief}, starts
+
+    def release(self, now=None):
+        if self.leases:
+            self.leases.retry()
+        for key, (until, _, _) in list(self.scope_limits.items()):
+            if now is None or now >= until:
+                self._release_scope(key)
+        for dev, until in list(self.read_limits.items()):
+            if now is None or now >= until:
+                self._release_read(dev)
+        for (path, dev), (until, rate) in list(self.limited.items()):
+            if now is None or now >= until:
+                self._set(path, dev, rate, "max")
+                del self.limited[path, dev]
+
+    def measure(self, now, groups, running=None):
+        import glob
+        jobs = [g for g in groups if os.path.basename(g).startswith("docker-")]
+        reads = {}
+        for dev, fields in self._fields(self.janitor + "/io.stat", {}).items():
+            try:
+                reads[dev] = int(fields["rios"])
+            except (KeyError, ValueError):
+                continue
+        # Agent and check scopes can compete even without Docker or a quota scan.
+        app_dirs = glob.glob(self.root + "/user.slice/user-*.slice/user@*.service/app.slice")
+        chats = {os.path.join(app, unit) for app in app_dirs
+                 for unit in ("sb-t3.service", "sb-dream-code.service")}
+        chats.add(os.path.join(self.root, "system.slice", "treehouse-dream.service"))
+        current, stalled, severe, writes = {}, set(), set(), {}
+        elapsed = now - self.last if self.last is not None else 0
+        docker_stats, stalls = {}, {}
+        for path in (*chats, *jobs):
+            chat = path in chats
+            if chat:
+                full = self._fields(path + "/io.pressure", {}).get("full", {})
+                try:
+                    pressure = float(full.get("avg10", "0"))
+                except ValueError:
+                    pressure = 0
+                # avg10 can lag through two consecutive stalls. Compare the
+                # cumulative full wait (microseconds) over the same interval
+                # as the device counters. Ignore gaps and counter resets.
+                total = full.get("total", "")
+                if total.isdecimal() and len(total) <= 20:
+                    stalls[path] = int(total)
+                    if path in self.chat_stalls and 1 <= elapsed <= 15:
+                        delta = stalls[path] - self.chat_stalls[path]
+                        if 0 < delta <= elapsed * 1_000_000:
+                            pressure = max(pressure, delta / (elapsed * 10_000))
+            stats = self._fields(path + "/io.stat", {})
+            if not chat and severe:
+                docker_stats[path] = stats
+            for dev, fields in stats.items():
+                try:
+                    written = int(fields["wbytes"])
+                    current[path, dev] = written + (int(fields["rbytes"]) if chat else 0)
+                    old = self.previous.get((path, dev))
+                    if old is None or elapsed <= 0:
+                        continue
+                    if chat:
+                        if pressure >= 10 and current[path, dev] > old:
+                            stalled.add(dev)
+                            if pressure >= 25:
+                                severe.add(dev)
+                    elif written > old:
+                        writes[path, dev] = (written - old) / elapsed
+                except (ValueError, KeyError):
+                    continue
+        self._scope_io(now, elapsed, app_dirs, severe, running or {}, docker_stats)
+        self._quota_reads(now, elapsed, reads, stalled)
+        # One allowance per drive. Otherwise three builds could sustain three times the limit.
+        # Two consecutive busy samples avoid short bursts. Exclude externally managed writers
+        # from a split and leave their existing limits intact, including on shutdown.
+        totals = {}
+        for (_, dev), rate in writes.items():
+            totals[dev] = totals.get(dev, 0) + rate
+        budgets, starts = self._write_budgets(now, elapsed, writes, totals, stalled, severe)
+        # Store the observed total so a short relief window cannot turn
+        # one later spike into two samples above the normal threshold.
+        busy = {key: totals[key[1]] for key, rate in writes.items()
+                if key[1] in stalled and totals[key[1]] > budgets.get(key[1], self.LIMIT) and rate >= 1024 * 1024}
+        for key, (until, rate) in list(self.limited.items()):
+            if key in self.temporary:
+                # A temporary lease must never acquire a rolling 30-second
+                # expiry just because the writer is still active.
+                if key[1] in budgets and key in writes:
+                    continue
+            elif key in current:
+                # A trickle of log writes must not reserve an equal share
+                # forever. Keep a saturated share even on a crowded drive
+                # where the limit itself approaches the entry threshold.
+                if key[1] in stalled and writes.get(key, 0) >= min(1 << 20, rate / 2):
+                    self.limited[key] = (now + 30, rate)
+                continue
+            self._set(*key, rate, "max")
+            del self.limited[key]
+        self.release(now)
+        self.temporary.intersection_update(self.limited)
+        for key in busy.keys() & self.busy.keys():
+            threshold = self.LIMIT if busy[key] > self.LIMIT else self.LIMIT // 2
+            if self.busy[key] > threshold:
+                starts.add(key)
+        for key in starts:
+            dev = key[1]
+            if key in self.limited:
+                continue
+            rate = budgets.get(dev, self.LIMIT)
+            if self._set(*key, "max", rate):
+                if totals[dev] <= self.LIMIT:
+                    self.limited[key] = (self.write_relief[dev], rate)
+                    self.temporary.add(key)
+                else:
+                    self.limited[key] = (now + 30, rate)
+        counts = {}
+        for _, dev in self.limited:
+            counts[dev] = counts.get(dev, 0) + 1
+        for key, (until, rate) in list(self.limited.items()):
+            share = budgets.get(key[1], self.LIMIT) // counts[key[1]]
+            if share != rate:
+                if self._set(*key, rate, share):
+                    self.limited[key] = (until, share)
+                else:
+                    del self.limited[key]
+        self.previous, self.last, self.busy = current, now, busy
+        self.chat_stalls = stalls
+
+
 class Meter:
     """Cores used between two looks, over a changing set of things that each count CPU seconds."""
 
@@ -612,7 +997,7 @@ def queue_full(snap, now_ts, max_age=60):
     queue isn't running) is never full."""
     if not isinstance(snap, dict) or not 0 <= now_ts - (snap.get("ts") or 0) <= max_age or not snap.get("slots"):
         return False
-    return bool(snap.get("waiting")) or (snap.get("holding") or 0) >= snap["slots"]
+    return bool(snap.get("pressure") or snap.get("waiting")) or (snap.get("holding") or 0) >= snap["slots"]
 
 
 def checks_summary(snap, now_ts=None):
@@ -623,7 +1008,9 @@ def checks_summary(snap, now_ts=None):
     if not isinstance(snap, dict) or not 0 <= now_ts - (snap.get("ts") or 0) <= 60 or not snap.get("slots"):
         return None
     waiting = snap.get("waiting") or 0
-    return {"slots": int(snap["slots"]), "holding": int(snap.get("holding") or 0),
+    # Peers (including older versions) must see no spare capacity, even between checks.
+    held = snap["slots"] if snap.get("pressure") else snap.get("holding") or 0
+    return {"slots": int(snap["slots"]), "holding": int(held),
             "waiting": len(waiting) if isinstance(waiting, list) else int(waiting)}
 
 
@@ -659,9 +1046,11 @@ def overflow_peer(argv, rows, me, times, wait):
 
 def overflow(argv, snap, now):
     """Only the automatic fallback for pure checks. The explicit --anywhere path stays in box run."""
+    if os.environ.get("TREEHOUSE_ROUTE") == "local":
+        return ""
     if not snap or snap.get("mode") != "on":
         return "--anywhere" if queue_full(snap, now) or overloaded() else ""
-    if not checks_summary(snap, now) or kind(argv) != "pure" or os.environ.get("TREEHOUSE_ROUTE") == "local":
+    if not checks_summary(snap, now) or kind(argv) != "pure":
         return ""
     w = weight(argv, classify(argv) or "check", os.cpu_count(), snap["slots"])
     if not queue_full(snap, now) and snap["holding"] + w <= snap["slots"]:
@@ -716,8 +1105,10 @@ def summary(snap, now):
     counts = checks_summary(snap, now)
     if not counts:
         return "The check queue is off or has no recent report."
-    lines = [f"This machine is using {counts['holding']} of {counts['slots']} slots. "
+    lines = [f"This machine is using {snap.get('holding') or 0} of {counts['slots']} slots. "
              f"The queue has {counts['waiting']} waiting."]
+    if snap.get("pressure"):
+        lines.append(f"The machine is low on {snap['pressure']}. Checks are taking turns one at a time.")
     if snap.get("mode") == "report":
         c = snap["comparison"]
         lines.append(f"The new rules would change {c['different']} of {c['decisions']} decisions since the queue started.")

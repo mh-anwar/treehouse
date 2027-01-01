@@ -3,6 +3,7 @@ Description=treehouse check queue: test runs, type checks, lints and builds take
 
 [Service]
 ExecStart=/usr/lib/sharedbox/sharedbox-checkq
+ExecStopPost=-/usr/lib/sharedbox/sharedbox-checkq-release
 OOMScoreAdjust=-900
 ManagedOOMPreference=omit
 CPUWeight=200
