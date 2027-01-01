@@ -1,5 +1,6 @@
 """Invites: one-time links, and accounts made for an email that Cloudflare then lets in."""
 
+import contextlib
 import json
 import re
 import socket
@@ -104,36 +105,70 @@ def auto_username(cfg, email=None, note=None):
     raise InviteError("couldn't find a free username; give one with --username")
 
 
+def invite_recipient(cfg, email):
+    """Check both kinds of public invite before changing the Access allow list."""
+    if sb.solo(cfg):
+        raise InviteError("This machine is set up for one person (solo mode), so it has no friend accounts.")
+    paused = account_changes_paused()
+    if paused:
+        raise InviteError(paused)
+    if sbfed.role(cfg) == "secondary":
+        raise InviteError("Invite friends on the main machine. Their accounts are copied here within minutes.")
+    pub = sb.public_url(cfg)
+    if not pub or not cf_mode(cfg):
+        raise InviteError("Public access is disabled. Set up Cloudflare or use a Tailscale invite.")
+    email, err = sb.validate_email(email or "")
+    if err:
+        raise InviteError(err)
+    email = (email or "").lower()
+    if not email:
+        raise InviteError("Enter the email your friend will use to sign in.")
+    taken = sb.email_taken(email)
+    if taken:
+        raise InviteError(f"{email} already belongs to the account {taken}")
+    if email in sb.owner_emails(cfg):
+        raise InviteError(f"{email} is the owner sign-in. Enter your friend's email.")
+    return pub, email
+
+
+def _has_live_invite(email):
+    for h, inv in sb.gate_records("invites"):
+        if inv.get("hash") != h or str(inv.get("email") or "").lower() != email:
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            if float(inv.get("expires")) >= time.time():
+                return True
+    return False
+
+
+@contextlib.contextmanager
+def _invite_access(cfg, email):
+    # Serialize the allow-list change with account creation or link issuance. A failed
+    # attempt must finish rolling back before a second attempt can allow the same email.
+    with account_lock():
+        taken = sb.email_taken(email)
+        if taken:
+            raise InviteError(f"{email} already belongs to the account {taken}")
+        err = cf_access(cfg, add=[email], quiet=True)
+        if err:
+            raise InviteError(f"couldn't allow {email} in Cloudflare Access: {err}")
+        try:
+            yield
+        except InviteError:
+            # An earlier, still usable one-time link also needs Access.
+            if not _has_live_invite(email):
+                cf_access(cfg, remove=[email], quiet=True)
+            raise
+
+
 def invite_account(cfg, days=None, note=None, by=None, email=None, username=None):
     """Create the friend's account now (public front door on) and return what to send them: a dict with
     message, username, link, id, email, expires, summary.
 
     cloudflare: the account is bound to `email`, which goes on the Access allow list; signing in with it is
     the whole login."""
-    if sb.solo(cfg):
-        raise InviteError("This machine is set up for one person (solo mode), so it has no friend accounts.")
-    if account_changes_paused():
-        raise InviteError(account_changes_paused())
-    if sbfed.role(cfg) == "secondary":
-        raise InviteError("this is a secondary box (BOX_ROLE=secondary): invite on the primary box; "
-                          "the account is copied here within minutes")
-    pub = sb.public_url(cfg)
-    if not pub or not cf_mode(cfg):
-        raise InviteError("Public access is disabled; set up Cloudflare, or use a Tailscale invite.")
-    days = max(1, min(int(days or sb.cfg_int(cfg, "INVITE_DAYS")), 30))
+    pub, email = invite_recipient(cfg, email)
     note = sb.printable(note or "")[:120]
-    email, err = sb.validate_email(email or "")
-    if err:
-        raise InviteError(err)
-    email = (email or "").lower()
-    if not email:
-        raise InviteError("this machine uses Cloudflare Access: give the friend's email, e.g. "
-                          "--email sam@example.com (they log in with it)")
-    taken = sb.email_taken(email) if email else None
-    if taken:
-        raise InviteError(f"{email} already belongs to the account {taken}")
-    if email in sb.owner_emails(cfg):
-        raise InviteError(f"{email} is the owner sign-in: an invite needs the friend's email")
     if username:
         username = username.strip().lower()
         if username in sb.registry().get("users", {}):
@@ -141,33 +176,28 @@ def invite_account(cfg, days=None, note=None, by=None, email=None, username=None
         err = sb.validate_username(username, cfg)
         if err:
             raise InviteError(err)
-    else:
-        username = auto_username(cfg, email, note)
-    err = cf_access(cfg, add=[email], quiet=True)
-    if err:
-        raise InviteError(f"couldn't allow {email} in Cloudflare Access: {err}")
     # an invite is an approval by the owner, so JOIN_MODE doesn't apply; MAX_USERS does (inside create_user)
-    with account_lock():  # the record is finished in one go: a sign-up or a hand-over package never sees half of it
-        rec, err = create_user(cfg, username, "", login="cloudflare", email=email or None)
-        if not err:
-            reg = sb.registry()
-            if username in reg["users"]:  # first visit to / goes to the portal (log in to an AI) instead of T3
-                reg["users"][username].update(welcome=True, invited_by=by or "root",
-                                              **({"note": note} if note else {}))
-                save_registry(reg)
-    if err:
-        cf_access(cfg, remove=[email], quiet=True)
-        raise InviteError(f"couldn't create the account {username}: {err}")
-    hello = ("Hey! I've set you up on my coding machine. You get your own AI coding agent (Claude, ChatGPT or Google Antigravity) "
-             "that\nbuilds things for you in your browser and keeps running when you close your laptop. "
-             "Works on your phone too.\n" + SUBSCRIPTION_LINE)
+    with _invite_access(cfg, email):
+        try:
+            username = username or auto_username(cfg, email, note)
+            rec, err = create_user(cfg, username, "", login="cloudflare", email=email)
+        except InviteError as exc:
+            err = str(exc)
+        if err:
+            raise InviteError(f"couldn't create the account: {err}")
+        reg = sb.registry()
+        if username in reg["users"]:
+            reg["users"][username].update(welcome=True, invited_by=by or "root",
+                                          **({"note": note} if note else {}))
+            save_registry(reg)
     sb.log_event("invite_created", by, account=username, email=email, note=note)
-    message = f"""{hello}
-
-Open {pub}/ on any device, enter {email}, and type the code Cloudflare emails you. That's it.
-The first time, it walks you through logging in to your AI, then "Open T3 in this browser". Your username is {username}.
-Stuck? Ask the agent, or text me."""
-    return {"ok": True, "message": message, "username": username, "link": f"{pub}/", "id": "",
+    # Access selects the account. This reusable address has no identity, session or pairing token in it.
+    link = pub + "/"
+    start = 'On your dashboard, sign in to your own AI account and choose "Open T3 in this browser".'
+    message = f"""Your account is ready. Open {link} and sign in with {email}.
+{start} Your username is {username}.
+{SUBSCRIPTION_LINE}"""
+    return {"ok": True, "message": message, "username": username, "link": link, "id": "",
             "email": email, "expires": None,
             "summary": f"account {username} created for {email} and allowed in Cloudflare Access; "
                        f"undo: box friends remove {username}"}
@@ -180,41 +210,19 @@ class InviteError(Exception):
 def public_invite(cfg, days=None, note=None, by=None, email=None):
     """Mint a one-time invite; returns (message to paste, hash, expiry). In cloudflare mode the invite is
     bound to `email`, which is first added to the Access allow list."""
-    pub = sb.public_url(cfg)
-    if account_changes_paused():
-        raise InviteError(account_changes_paused())
-    if not pub:
-        raise InviteError("Public access is disabled; set up Cloudflare.")
+    pub, email = invite_recipient(cfg, email)
     days = max(1, min(int(days or sb.cfg_int(cfg, "INVITE_DAYS")), 30))
-    fields = {}
-    email, err = sb.validate_email(email or "")
-    if err or not email:
-        raise InviteError("this machine uses Cloudflare Access: give the friend's email, e.g. "
-                          "--email sam@example.com (they log in with it)")
-    email = email.lower()
-    taken = sb.email_taken(email)
-    if taken:
-        raise InviteError(f"{email} already belongs to the account {taken}")
-    err = cf_access(cfg, add=[email], quiet=True)
-    if err:
-        raise InviteError(f"couldn't allow {email} in Cloudflare Access: {err}")
-    fields["email"] = email
-    with account_lock():  # a hand-over package is built under this lock: an invite is in it, or refused
-        if account_changes_paused():
-            cf_access(cfg, remove=[email], quiet=True)
-            raise InviteError(account_changes_paused())
-        tok, h = gate_mint("invites", days * 86400, note=sb.printable(note or "")[:120], by=by or "root", **fields)
-    sb.log_event("invite_created", by, invite=h[:12], note=note or "", email=fields.get("email"))
-    return (f"""Hey! I've set you up on my coding machine. You get your own AI coding agent (Claude, ChatGPT or Google Antigravity) that
-builds things for you in your browser and keeps running when you close your laptop. Works on your phone too.
-{SUBSCRIPTION_LINE}
+    with _invite_access(cfg, email):
+        paused = account_changes_paused()
+        if paused:
+            raise InviteError(paused)
+        tok, h = gate_mint("invites", days * 86400, note=sb.printable(note or "")[:120], by=by or "root", email=email)
+    sb.log_event("invite_created", by, invite=h[:12], note=note or "", email=email)
+    return (f"""Open this link and sign in with {email}. It works once for {days} {'day' if days == 1 else 'days'}.
+{pub}/i/{tok}
 
-1. Open this link (it works once, for the next {days} days):
-   {pub}/i/{tok}
-2. It asks for your email: use {email}. You'll get a code by email; type it in.
-3. Pick a username, then click through: log in to your AI, then "Open T3 in this browser". That's it.
-
-Later, on any device, just open {pub}/ and sign in with {email} again. Stuck? Ask the agent, or text me.""",
+Choose Create my account. Your dashboard opens next. Sign in to your own AI account to start working.
+{SUBSCRIPTION_LINE}""",
             h, int(time.time()) + days * 86400)
 
 

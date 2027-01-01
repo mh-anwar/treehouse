@@ -284,7 +284,7 @@ def build_parser():
     x.add_argument("--email", help="the friend's email (required when the machine uses Cloudflare Access)")
     x.add_argument("--username", help="the new account's name (default: picked for you)")
     x.add_argument("--no-create", action="store_true",
-                   help="old style: an invite link and the friend picks a username on a signup form")
+                   help="make an expiring, one-use link so the friend can create the account later")
     x.set_defaults(fn=cmd_invite)
     x = s.add_parser("friends", help="(owner) list, remove, suspend/resume friends; emails, invites, requests, issues, update")
     x.add_argument("action", nargs="?", default="list",
