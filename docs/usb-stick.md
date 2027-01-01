@@ -24,13 +24,17 @@ On a treehouse machine `treehouse-stick` is already there. Anywhere else (Python
     python3 nix/tools/treehouse-stick look --json
 
 Use the checkout the person gave you, or clone https://github.com/mh-anwar/treehouse into a fresh
-folder. On Windows use native `py -3` or `python`. If missing, use `winget install --id Python.Python.3.13 -e --scope user`.
+folder. Without Git, download the standalone script from
+https://raw.githubusercontent.com/mh-anwar/treehouse/main/nix/tools/treehouse-stick as
+`treehouse-stick.py` and use that path instead. On Windows use native `py -3` or `python`. If missing, use `winget install --id Python.Python.3.13 -e --scope user`.
 On Linux without Python use the same temporary uv setup as on macOS. Use this same script, account and
 working folder throughout. Start with a fresh private plan directory (`--dir PATH` before the command)
 to avoid carrying over an earlier sign-in.
 
-It changes nothing. No Python on a Mac: `curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/tmp/uv
-INSTALLER_NO_MODIFY_PATH=1 sh`, then `/tmp/uv/uv run --python 3.13 treehouse-stick.py ...`.
+Discovery changes nothing. Without Python on a Mac or Linux, create a private temporary directory
+with `mktemp -d`, then use `curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=DIR
+INSTALLER_NO_MODIFY_PATH=1 sh` and `DIR/uv run --python 3.13 nix/tools/treehouse-stick ...`, replacing
+DIR with that directory.
 
 `sticks` are the ones that can be used, with what is on them now; `refused` says why others can't. No stick there: ask
 for one of 4 GB or more and look again. If macOS says the stick isn't readable, the person clicks **Ignore**, never
@@ -123,6 +127,8 @@ then, except for source files you supplied yourself. Not going on with a plan: `
    setup, shows a Tailscale code if sign-in is needed, and says **READY** in the end, or **READY, BUT SOMETHING IS MISSING** with
    what is missing.
 
+![A machine waiting for internet](img/installer-retry.png)
+
 ## 5. Check, then hand over
 Use the chosen owner and host in place of the example names. Once it is in Tailscale, check
 `ssh ada@oakbox treehouse-screen --json` until `kind` is `ready` (`partly`: fix what
@@ -138,6 +144,8 @@ After installation the machine uses its own private Wi-Fi configuration with any
 adapter. Normal updates keep that configuration. An existing treehouse installation starts from its own
 drive when the stick is left in. To get installer improvements on an older stick, make a new one with
 the updated image. An update to the installed machine leaves the stick unchanged.
+
+![First sign-in on the default installation](img/installer-ready.png)
 
 ## Moving one USB Wi-Fi adapter between machines
 
@@ -158,6 +166,8 @@ hardware and, if the machine has stopped answering, an adapter to check. If one 
 the record and owner disk alert can suggest a healthy drive of the same kind with enough room and no
 detected partitions or filesystem. A sighting does not prove a part is free or a drive is blank.
 Check the fit, contents and current health first. Never unplug a working machine's only connection.
+
+![An owner record with a worn drive and a possible replacement](img/installer-parts.png)
 
 ## Choosing the installation drive
 
