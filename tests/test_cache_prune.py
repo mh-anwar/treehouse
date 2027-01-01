@@ -26,11 +26,34 @@ class CacheRetention(unittest.TestCase):
         tool = Path(home, ".cache", "unknown")
         tool.parent.mkdir()
         tool.write_text("new")
+        pip = tool.parent / "pip"
+        pip.mkdir()
+        (pip / "wheel").write_text("cached")
         plan = dict(cache_ttl_days=30, tmp_ttl_days=2, tmp_dirs=[str(temp)], usage=2, budget=1,
                     project_ttl_days=20, warn_days=3, archive_days=14)
-        with mock.patch.dict(os.environ, HOME=home), mock.patch.object(time, "time", return_value=time.time() + 3 * DAY):
-            self.assertEqual(sbclean.run_pass(plan)["deleted"], [])
+        with mock.patch.dict(os.environ, HOME=home), mock.patch.object(sbclean, "_tool_running", return_value=False):
+            self.assertFalse(sbclean.run_pass(plan)["deleted"])
+            with mock.patch.object(time, "time", return_value=time.time() + 3 * DAY):
+                self.assertEqual([r["path"] for r in sbclean.run_pass(plan)["deleted"]], [str(pip)])
         self.assertTrue(tool.exists() and repo.exists())
+
+
+    def test_pressure_uses_native_prunes_and_keeps_busy_stores(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        uv, pnpm = Path(home, ".cache/uv"), Path(home, ".local/share/pnpm/store")
+        for store in (uv, pnpm):
+            store.mkdir(parents=True)
+        plan = dict(cache_ttl_days=30, tmp_ttl_days=2, tmp_dirs=[], disk_pressure=True)
+        with mock.patch.object(sbclean, "_tool", side_effect=lambda _, name: (name, "")), \
+                mock.patch.object(sbclean, "_tool_running", return_value=False), \
+                mock.patch.object(sbclean, "my_paths", return_value=set()), mock.patch.object(sbclean.subprocess, "run") as run:
+            sbclean.clean_caches(plan, home, time.time(), set(), True)
+            run.assert_not_called()
+            sbclean.clean_caches(plan, home, time.time(), {str(uv)}, False)
+            self.assertEqual([c.args[0] for c in run.call_args_list], [["pnpm", "store", "prune"]])
+            run.reset_mock()
+            sbclean.clean_caches(plan, home, time.time(), set(), False)
+            self.assertCountEqual([c.args[0] for c in run.call_args_list], [["pnpm", "store", "prune"], ["uv", "cache", "prune"]])
 
 
 class NestedCaches(unittest.TestCase):

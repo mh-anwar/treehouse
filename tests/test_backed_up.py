@@ -118,12 +118,16 @@ class BackedUp(unittest.TestCase):
             f.write("project")
         plan = {"project_ttl_days": 20, "warn_days": 3, "cache_ttl_days": 30, "tmp_ttl_days": 3, "tmp_dirs": [],
                 "archive_days": 14, "usage": 10**12, "budget": 1, "over_budget_delete": True}
+        self._ignore("node_modules/")
         archive = os.path.join(sbclean.archive_root(home), "old-2026-01-01")
         os.makedirs(archive)
         git(archive, "clone", "-q", self.remote, "old")
         with open(os.path.join(archive, sbclean.ARCHIVE_META), "w") as f:
             f.write('{"name":"old","archived_at":1}')
-        draft = os.path.join(archive, "old", "draft.txt")
+        modules = os.path.join(archive, "old", "web", "node_modules")
+        os.makedirs(modules)
+        open(os.path.join(modules, ".modules.yaml"), "w").close()
+        draft = os.path.join(modules, ".env")
         with open(draft, "w") as f:
             f.write("only here")
         with mock.patch.dict(os.environ, HOME=home):
@@ -144,7 +148,33 @@ class BackedUp(unittest.TestCase):
             with mock.patch.object(sbclean, "tree_size", side_effect=edit_while_measuring):
                 self.assertEqual(sbclean.run_pass(plan)["deleted"], [])
             os.unlink(draft)
-            self.assertEqual(sbclean.run_pass(plan)["deleted"][0]["path"], archive)
+            self.assertEqual([r["path"] for r in sbclean.run_pass(plan)["deleted"]], [archive])
+
+    def test_space_pressure_reclaims_only_idle_ignored_builds(self):
+        self._ignore("target/", ".venv/", "__pycache__/", ".next/", "node_modules/")
+        home = os.path.dirname(self.repo)
+        plan = dict(project_ttl_days=20, warn_days=3, cache_ttl_days=30, tmp_ttl_days=2, tmp_dirs=[],
+                    disk_pressure=True, usage=1, budget=10)
+        for d, marker in (("target", "CACHEDIR.TAG"), (".venv", "pyvenv.cfg"), ("__pycache__", "a.pyc"),
+                          (".next", "BUILD_ID"), ("node_modules", ".package-lock.json")):
+            os.mkdir(os.path.join(self.repo, d))
+            open(os.path.join(self.repo, d, marker), "w").close()
+        secret = os.path.join(self.repo, ".venv", "local.sqlite")
+        open(secret, "w").close()
+        with mock.patch.dict(os.environ, HOME=home), mock.patch.object(sbclean, "my_paths", return_value=set()) as paths:
+            self.assertFalse(sbclean.run_pass(plan)["deleted"])
+            with mock.patch.object(time, "time", return_value=time.time() + 3 * 86400):
+                paths.return_value = {self.repo + "/src"}
+                self.assertFalse(sbclean.run_pass(plan)["deleted"])
+                paths.return_value = set()
+                dry = sbclean.run_pass(dict(plan, dry_run=True))["deleted"]
+                self.assertEqual({os.path.basename(r["path"]) for r in dry}, {"target", "__pycache__", ".next", "node_modules"})
+                # The earlier check only covered a server that was already running at the start of the pass.
+                paths.side_effect = [set()] + [{self.repo + "/src"}] * 4
+                self.assertFalse(sbclean.run_pass(plan)["deleted"])
+                paths.side_effect = None
+                self.assertEqual(sbclean.run_pass(dict(plan, disk_pressure=False, usage=20))["deleted"], dry)
+                self.assertTrue(os.path.exists(secret))
 
     def test_no_remote(self):
         git(self.repo, "remote", "remove", "origin")

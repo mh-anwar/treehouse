@@ -399,6 +399,7 @@ class JanitorBusy(unittest.TestCase):
                 self.assertEqual(owner["cache_ttl_days"], friend["cache_ttl_days"])
                 self.assertEqual(friend["worktree_idle_days"], days)
                 self.assertEqual(friend["project_ttl_days"], int(j.sb.DEFAULTS["PROJECT_TTL_DAYS"]))
+                self.assertTrue(friend.get("disk_pressure") and owner.get("disk_pressure"))
                 self.assertEqual(friend["cache_ttl_days"], int(j.sb.DEFAULTS["CACHE_TTL_DAYS"]))
 
     def test_tmp_leftovers_go_sooner_on_a_low_disk(self):

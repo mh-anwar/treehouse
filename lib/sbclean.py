@@ -342,6 +342,83 @@ def _regenerable(rel):
     return any(x in REGENERABLE for x in parts) or rel.endswith(REGENERABLE_SUFFIXES) or parts[-1:] == [".DS_Store"]
 
 
+# Only whole ignored directories qualify. Use a tool signature as well as the name.
+# Sibling manifests identify projects even when a build was interrupted.
+BUILD_MARKERS = {
+    "node_modules": (".package-lock.json", ".modules.yaml", ".yarn-integrity", ".yarn-state.yml",
+                     "../package-lock.json", "../pnpm-lock.yaml", "../yarn.lock", "../bun.lock", "../bun.lockb"),
+    ".venv": ("pyvenv.cfg",), "venv": ("pyvenv.cfg",),
+    "target": ("CACHEDIR.TAG", "../Cargo.toml", "../pom.xml"),
+    ".next": ("BUILD_ID", "build-manifest.json", "routes-manifest.json"),
+    ".nuxt": ("nuxt.d.ts", "nuxt.json"),
+    ".pytest_cache": ("CACHEDIR.TAG",), ".mypy_cache": ("CACHEDIR.TAG",),
+    ".ruff_cache": ("CACHEDIR.TAG",), "__pycache__": (),
+}
+LOCAL_DATA = re.compile(r"^(?:\.env(?:$|[.-])|\.git$)|\.(?:db|sqlite3?|duckdb|mdb|sql|pem|key)(?:$|[-.])", re.I)
+
+
+def rebuildable(path, cutoff=None):
+    """Return releasable blocks, or None on unfamiliar data, recent use or incomplete evidence."""
+    kind = os.path.basename(path)
+    if kind not in BUILD_MARKERS or os.path.realpath(path) != path:
+        return None
+    root = os.lstat(path)
+    if not stat.S_ISDIR(root.st_mode):
+        return None
+    markers = BUILD_MARKERS[kind]
+    if markers and not any((st := _lstat(os.path.join(path, m))) and stat.S_ISREG(st.st_mode) for m in markers):
+        return None
+    if os.path.ismount(path) or (cutoff is not None and root.st_mtime >= cutoff):
+        return None
+    stack, size = [path], 0
+    while stack:
+        folder = stack.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                st = entry.stat(follow_symlinks=False)
+                if LOCAL_DATA.search(entry.name) or (cutoff is not None and st.st_mtime >= cutoff):
+                    return None
+                if kind == "__pycache__" and not entry.name.endswith((".pyc", ".pyo")):
+                    return None
+                if stat.S_ISDIR(st.st_mode):
+                    if st.st_dev != root.st_dev:
+                        return None
+                    stack.append(entry.path)
+                elif not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    return None
+                elif cutoff is not None and st.st_atime >= cutoff:
+                    return None
+                elif folder == path and kind in ("node_modules", ".venv", "venv", "target") and (
+                        entry.name not in markers and entry.name not in (".gitignore", ".rustc_info.json", ".lock", "lib64")):
+                    return None
+                if stat.S_ISDIR(st.st_mode) or st.st_nlink == 1:
+                    size += st.st_blocks * 512
+    after = os.lstat(path)
+    return size if os.path.samestat(root, after) and root.st_mtime_ns == after.st_mtime_ns else None
+
+
+def prune_builds(home, project, now, dry):
+    """Under pressure only, after a day unused. Recheck Git and live references after sizing."""
+    rows = []
+    try:
+        _, ignored = _local_changes(project)
+        for rel in ignored:
+            path = os.path.join(project, rel.rstrip("/"))
+            size = rebuildable(path, now - DAY)
+            if size is None:
+                continue
+            # Never remove tracked files, even if they were added to an ignored tree during the walk.
+            if (_git(project, "--literal-pathspecs", "ls-files", "-z", "--", rel)
+                    or not _git(project, "check-ignore", "--", rel).strip()
+                    or _inside(project, protected_paths(home, my_paths()))):
+                continue
+            n = remove(path, dry, size=size)
+            rows.append({"path": path, "bytes": n, "reason": "unused build output"})
+    except (OSError, subprocess.SubprocessError, RuntimeError, UnicodeError):
+        pass  # incomplete inventory or a concurrent change
+    return rows
+
+
 def _local_changes(path):
     """A clean status can hide edits to assume-unchanged or skip-worktree files. Keep those checkouts.
     Use NUL separators so quoting, whitespace and newlines in ignored names cannot change the verdict."""
@@ -370,7 +447,9 @@ def backed_up(path, *, deleting=False):
         if deleting and os.path.lexists(os.path.join(path, ".git", "modules")):
             return False  # submodules can have ignored data and private refs of their own
         dirty, ignored = _local_changes(path)
-        if dirty or (deleting and ignored) or any(not _regenerable(rel) for rel in ignored):
+        if dirty or any(not _regenerable(rel) for rel in ignored):
+            return False
+        if deleting and any(rebuildable(os.path.join(path, rel.rstrip("/"))) is None for rel in ignored):
             return False
         if _git(path, "rev-list", "HEAD", "--branches", "--not", "--remotes").strip():  # HEAD: detached commits
             return False
@@ -472,7 +551,7 @@ def worktree_verdict(path, now, idle_days, cwds, t3_recent):
         for rel in ignored:
             # git worktree remove silently discards ignored files, even a database inside a build folder.
             here = os.path.join(path, rel.rstrip("/"))
-            if _is_real_dir(here) and _empty_tree(here):
+            if _is_real_dir(here) and (rebuildable(here) is not None or _empty_tree(here)):
                 continue
             if not _same_file(here, os.path.join(main, rel)):
                 return False, f"ignored files without a verified copy ({rel[:60]})"
@@ -724,18 +803,21 @@ def _cache_root(home, rel):
 
 
 def clean_caches(plan, home, now, cwds, dry):
-    """Old entries follow the configured lifetime even when a disk or account runs out of space."""
+    """Only known tool caches age faster under disk pressure."""
+    import sbweekly
     cache_ttl = plan["cache_ttl_days"] * DAY
     tmp_ttl = plan["tmp_ttl_days"] * DAY
     deleted = []
 
-    def rm(path, reason, ttl=None):
+    def rm(path, reason, ttl=None, tools=()):
         size = None
         if ttl is not None:
             if _inside(path, cwds):
                 return
             size, newest = _usage(path, keep_git=True, cutoff=now - ttl)
             if size is None or now - newest <= ttl:
+                return
+            if tools and (any(_tool_running(name) for name in tools) or _inside(path, my_paths())):
                 return
         try:
             n = remove(path, dry, size=size)
@@ -746,9 +828,19 @@ def clean_caches(plan, home, now, cwds, dry):
         return n
 
     nested = {os.path.join(home, r) for r in CACHE_NESTED}
+    tools = {os.path.join(home, rel): names for rel, _, names in sbweekly.DIR_TARGETS}
+    if plan.get("disk_pressure"):
+        # Let package managers decide which entries are unused. Never clean a whole shared store.
+        for name, args, rel in (("uv", ["cache", "prune"], sbweekly.UV_DIR),
+                                ("pnpm", ["store", "prune"], sbweekly.PNPM_STORE)):
+            store = os.path.join(home, rel)
+            nested.add(store)
+            if (_cache_root(home, rel) and not _inside(store, cwds) and not _tool_running(name)
+                    and not _inside(store, my_paths())):
+                deleted += sbweekly._native(home, name, args, rel, dry, f"{name} prune")
     for rel in CACHE_DIRS + CACHE_NESTED:
         d = os.path.join(home, rel)
-        if not _cache_root(home, rel):
+        if (plan.get("disk_pressure") and rel == sbweekly.PNPM_STORE) or not _cache_root(home, rel):
             continue
         try:
             entries = list(os.scandir(d))
@@ -757,9 +849,8 @@ def clean_caches(plan, home, now, cwds, dry):
         for e in entries:
             if e.path in nested or e.is_symlink():
                 continue
-            if e.path == os.path.join(home, ".cache/go-build") and _tool_running("go"):
-                continue
-            rm(e.path, "cache", cache_ttl)
+            names = tools.get(e.path, tools.get(d, ()))
+            rm(e.path, "cache", min(cache_ttl, DAY) if names and plan.get("disk_pressure") else cache_ttl, names)
 
     # 2. /tmp and /var/tmp leftovers owned by me
     me = os.getuid()
@@ -945,7 +1036,9 @@ def run_pass(plan):
     warn = plan["warn_days"] * DAY
     usage = plan.get("usage", 0)
     budget = plan.get("budget")
-    over = budget is not None and usage > budget
+    over = budget is not None and usage is not None and usage > budget
+    if over:
+        plan = dict(plan, disk_pressure=True)
     deleted = []
     cwds = protected_paths(home, my_paths())
 
@@ -956,7 +1049,7 @@ def run_pass(plan):
     projects = []
     for name, path in find_projects(home):
         active = _inside(path, cwds)
-        if plan.get("defer_project_details"):
+        if plan.get("defer_project_details") and not plan.get("disk_pressure"):
             # A protected project cannot move. For the rest one recent entry
             # rules out both the warning and the move. Only a complete walk
             # may produce an archive candidate or a size for its report.
@@ -1004,11 +1097,14 @@ def run_pass(plan):
         if now > a["until"]:
             expire(a, f"archived project {a['name']} expired ({archive_days}d)")
 
-    freed = sum(d["bytes"] for d in deleted)
     archived = []
     for p in projects:
         if p["active"] or p.get("details_deferred"):
             continue
+        if plan.get("disk_pressure") and p["idle_s"] > DAY:
+            removed = prune_builds(home, p["path"], now, dry)
+            deleted.extend(removed)
+            p["size"] = max(0, p["size"] - sum(r["bytes"] for r in removed))
         if p["idle_s"] > ttl and p["backed_up"]:   # unrounded: rounding to 0.1 day put some exactly on the TTL
             # Move intact. Even a node_modules or target directory can contain tracked or unique files.
             if not backed_up(p["path"]) or _inside(p["path"], protected_paths(home, my_paths())):
@@ -1030,7 +1126,7 @@ def run_pass(plan):
     # ARCHIVE_MIN_KEEP_S stay too: they sit in the same home, so archiving frees nothing, and deleting what this
     # pass just archived would leave no time at all for `box restore`.
     if over and plan.get("over_budget_delete"):
-        est = usage - freed
+        est = usage - sum(d["bytes"] for d in deleted)
         for a in sorted(archives, key=lambda a: a["archived_at"]):
             if est <= budget or now - a["archived_at"] < ARCHIVE_MIN_KEEP_S:
                 break

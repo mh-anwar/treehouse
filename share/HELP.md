@@ -44,11 +44,14 @@ Never ask for passwords or tokens in chat.
   A linked worktree keeps the main checkout in place.
   Folders that aren't git repos are never archived. `box status` warns {warn} days ahead.
 - Archived = moved to `~/.sharedbox/archive/<name>-<date>/`, **restorable for {archive_days} days: `box restore NAME`**
-  (`box restore` lists them). The machine checks again before deleting an archive. Local changes, ignored files
+  (`box restore` lists them). The machine checks again before deleting an archive. Local changes, unrecognized ignored files
   or a running program keep it. If the user asks where a project went, check `box restore` first.
 - `~/services/<name>/`: code for long-running servers. `~/keep/`: must-keep files. Never auto-deleted.
 - Caches (`~/.cache`, `~/.npm`, `~/.gradle/caches`, …) unused for {cache_ttl} days are deleted.
-  Over budget, older archives can go early. Project folders such as `target/` and `node_modules/` stay intact.
+  When the disk runs low or your account is over budget, recognized tool caches can go after one unused day.
+  Treehouse also asks idle uv and pnpm to prune their stores. In inactive friend projects, whole ignored
+  build folders such as `node_modules/`, `.venv/` and `target/` can go after a day if tool markers identify
+  them. Local databases and environment files keep them. Over budget, older archives can go early.
 - `/tmp` files older than {tmp_ttl} days are deleted (after 1 day while the disk is low).{scratch_note}
 - Once a week caches that rebuild themselves are cleared too (`box help clean`).
 - Paths from the user's computer (`~/Downloads`, `C:\...`) don't exist here and the clipboard isn't shared. To hand
@@ -69,7 +72,7 @@ Never touched: Docker volumes (database data), running containers, images in use
 repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now (npm, go, pip, chrome, ...) waits for next week.
 - One exception: the git worktrees agents leave behind (`<repo>/.claude/worktrees/`, `~/.t3/worktrees/`,
   `~/.codex/worktrees/`). One goes only when nothing in it exists anywhere else: nothing running in it, no changed or
-  new files, ignored files only if identical copies exist in the main checkout, every commit on a remote and
+  new files, ignored files only if rebuildable or identical to copies in the main checkout, every commit on a remote and
   unused for a week by default. A registered server keeps it. A T3 worktree stays if the thread was used in
   the last 30 days or the machine can't read the thread list. Its branch stays.
   `box worktrees` shows what happens to each and why; `box worktrees clean` does it now.
@@ -589,8 +592,8 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   anything with `--volumes` (it deletes their data). The weekly cleanup already clears old build cache and untagged
   images (`box help clean`).
 - Never stop a database yourself because a task seems done; the user decides that. Treehouse stops database
-  containers (and their whole Supabase or compose stack) after {db_idle} with no database clients, connected workers,
-  active Docker commands or agents working on their project. Even an internal worker connection counts.
+  containers (and their whole Supabase or compose stack) after {db_idle} with no outside clients, workers connected outside
+  the stack, active Docker commands or agents working on their project. Internal TCP traffic alone is fine.
   The data stays. To bring it back, use `docker start NAME`,
   `supabase start` or `docker compose start`. If the user wants one always on, add its container or stack name
   on its own line to `~/.config/treehouse/keep-running`.

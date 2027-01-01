@@ -63,6 +63,9 @@ class Worktrees(unittest.TestCase):
     def test_only_worktrees_with_nothing_unique_go(self):
         clean = self.wt("clean")
         os.makedirs(os.path.join(clean, "node_modules", "x"))           # build output: no loss
+        for rel in ("node_modules/.package-lock.json", "node_modules/x/index.js"):
+            with open(os.path.join(clean, rel), "w") as f:
+                f.write("{}")
         unpushed = self.wt("unpushed")
         with open(os.path.join(unpushed, "a.txt"), "w") as f:
             f.write("work\n")
@@ -134,6 +137,7 @@ class Worktrees(unittest.TestCase):
             f.write("hidden changes")
         ignored = self.wt("ignored")
         os.makedirs(os.path.join(ignored, "node_modules"))
+        open(os.path.join(ignored, "node_modules", ".package-lock.json"), "w").close()
         with open(os.path.join(ignored, "node_modules", "local.db"), "w") as f:
             f.write("unique")
         pinned = self.wt("pinned")

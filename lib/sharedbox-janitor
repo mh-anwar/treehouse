@@ -743,7 +743,7 @@ def cmd_run(cfg, a):
                 "defer_project_details": (not a.user and not a.dry_run and not st.get("details_deferred")
                                           and sb.read_psi("io", include_recent=True).get("full", 0) >= 25),
                 "project_ttl_days": sb.cfg_int(cfg, "PROJECT_TTL_DAYS"),
-                "cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS"),
+                **cache_plan(cfg, low or critical, over),
                 "tmp_ttl_days": tmp_ttl_days(cfg, low),
                 "warn_days": sb.cfg_int(cfg, "WARN_DAYS"),
                 "archive_days": sb.cfg_int(cfg, "ARCHIVE_DAYS"),
@@ -803,6 +803,10 @@ def tmp_ttl_days(cfg, low):
     return min(days, TMP_LOW_DAYS) if low else days
 
 
+def cache_plan(cfg, low, over=False):
+    return {"disk_pressure": bool(low or over), "cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS")}
+
+
 def owner_cache_passes(cfg, users, a, low):
     """The owner accounts get no budget and no project archiving, but caches nothing has used for
     CACHE_TTL_DAYS still apply."""
@@ -810,7 +814,7 @@ def owner_cache_passes(cfg, users, a, low):
     owner = sb.owner_account(cfg)
     if owner:
         names.add(owner.pw_name)
-    plan = {"cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS"), "tmp_ttl_days": tmp_ttl_days(cfg, low),
+    plan = {**cache_plan(cfg, low), "tmp_ttl_days": tmp_ttl_days(cfg, low),
             "dry_run": a.dry_run}
     for name in sorted(names - set(users)):
         if a.user and name != a.user:
