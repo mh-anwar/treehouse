@@ -139,3 +139,34 @@ becomes `sharedbox-heavy-run`, which starts nothing before its turn. A live star
 even when it reuses a launcher process. Only scans check process age. They leave older work running
 unless the heavy job is still waiting to start its first child. Shutdown completes the current round
 of admissions before releasing the remaining waiters.
+
+## Disk pressure during builds and backups
+
+Treehouse asks Restic to skip its progress estimate when the installed version supports that option. The estimate walks the source tree a second time. File selection, exclusions and the final snapshot report stay the same. Older versions keep their normal behavior.
+
+The queue compares the chat service’s ten-second average with the fraction of time it
+spent fully stalled during the latest sample (normally five seconds). It uses the higher
+reading and requires chat traffic on the same drive. A reading of 10% can activate the
+shared Docker write budget. At 25%, the queue also checks for severe contention.
+Missing or reset counters and long gaps leave only the ten-second average.
+
+Docker test and build jobs share a 16 MiB/s write budget per drive when two consecutive
+samples exceed that total while chat stalls. Each participating writer must reach 1 MiB/s.
+A job writing less than 1 MiB/s and less than half its share for 30 seconds gives up
+its share, even if it still writes logs. This lets the remaining builds use the capacity.
+Severe stalls can briefly reduce the budget to 8 MiB/s. Existing operator limits take
+precedence. This policy does not apply to databases or servers.
+
+A running `heavy` job can briefly yield its writes when chat is severely stalled.
+The queue verifies the admitted wrapper, account, process start time and individual job scope.
+Two consecutive samples writing more than 8 MiB/s qualify for an 8 MiB/s limit on that job and
+drive. Missing per-job counters or a pre-existing write limit prevent intervention. The limit
+lasts at most 20 seconds during normal operation and ends earlier if contention stops. A job
+can receive only one read or write limit per drive in two minutes. The queue never applies it
+to an entire account or slice. No settings change is required on installation, joining or upgrade.
+
+The queue can temporarily limit reads by the local backup service when Dream or T3 is waiting on the same drive. It checks for the Restic backup command. Database copying, repository setup, pruning and restore do not trigger this limit. Each sample requires disk traffic from chat on that drive and at least 25% full I/O pressure for the chat service. Pressure is measured for the service as a whole, so the drive match is an estimate.
+
+After two busy intervals, the queue limits a reader doing at least 2,000 reads per second to 1,000. Otherwise, a reader doing at least 32 MiB per second can be limited to 16 MiB per second. When chat stalls on the same drive, a Restic backup, an admitted `heavy` job or a Docker build or test job reading above 8 and below 32 MiB per second can briefly yield at 8 MiB per second. For a `heavy` job with sustained writes, the write limit takes priority over this smaller read limit. Docker jobs keep their separate shared write budget. Only one limit applies. Existing limits on the selected field take precedence. The queue normally removes its limit within 20 seconds, earlier if the stall or reads stop. It waits at least two minutes between interventions. It retries a failed reset while the same control group and value remain. An abrupt queue crash can leave that limit in place until the service exits. Disabled and observation-only queues make no changes.
+
+Automatic copies of chat databases in SQLite WAL mode can yield for 40 milliseconds after each 4 MiB during a machine-wide I/O stall. Intentional delays total at most one minute per changed database. The read snapshot stays consistent, which may temporarily increase the size of the write-ahead log. Databases using a rollback journal are copied without pauses to avoid holding up writers.

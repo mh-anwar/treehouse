@@ -8,10 +8,16 @@ import time
 
 import sbcommon as sb
 import sbfed
+import sbt3snapshot
 import sbt3standby
 
 STATE = os.path.join(sb.STATE_DIR, "t3-standby.json")
-LIMIT = 2100
+# The primary and SSH retain their own hard transfer deadline. A large
+# snapshot can still need a full check and a writable drill on the standby.
+VERIFY_SECONDS = sbt3snapshot.OWNER_CHECK_SECONDS
+FETCH_SECONDS = sbt3standby.TRANSFER_SECONDS + VERIFY_SECONDS
+LIMIT = FETCH_SECONDS + VERIFY_SECONDS + 180  # startup, publication and alerts
+LEGACY_LIMIT = 2100
 RETRY = 1200
 DRILL_INTERVAL = 86400
 
@@ -25,6 +31,10 @@ def target(cfg):
     return name if enabled(cfg) and name in sb.boxes(cfg) else ""
 
 
+def _deadline(rec):
+    return rec.get("deadline", rec["attempt"] + LEGACY_LIMIT)
+
+
 def status(cfg, now):
     name = target(cfg)
     if not name:
@@ -32,8 +42,11 @@ def status(cfg, now):
     rec = sb.read_json(STATE, {}) or {}
     if rec.get("standby") != name:
         return {"state": "waiting", "standby": name}
-    if rec["state"] == "running" and now - rec["attempt"] > LIMIT:
-        rec.update(state="failed", error="The last transfer stopped before it finished.")
+    if rec["state"] == "running" and now >= _deadline(rec):
+        # The worker can disappear without recording a result. Use its deadline,
+        # not the time a later maintenance pass discovers the interruption.
+        rec.update(state="failed", finished=_deadline(rec),
+                   error="The last transfer stopped before it finished.")
     if rec["state"] == "saved" and now - rec["saved"] > 7200 * sb.backup_every(cfg):
         rec.update(state="stale", error="The last verified transfer is overdue.")
     return rec
@@ -58,8 +71,9 @@ def _notify(cfg, rec, now):
     rec["notified"] = now
 
 
-def _failed(cfg, rec, now, why):
-    rec.update(state="failed", error=why)
+def _failed(cfg, rec, why):
+    now = int(time.time())
+    rec.update(state="failed", finished=now, error=why)
     sb.write_json_durable(STATE, rec)
     _notify(cfg, rec, now)
     sb.write_json_durable(STATE, rec)
@@ -83,14 +97,20 @@ def _schedule(cfg, requested):
         return "off"
     now = int(time.time())
     rec = status(cfg, now)
-    gap = {"running": LIMIT, "saved": 3600 * sb.backup_every(cfg)}.get(rec["state"], RETRY)
-    if requested and rec["state"] == "saved":
-        gap = RETRY
-    if rec.get("attempt") and 0 <= now - rec["attempt"] < gap:
-        return "busy" if rec["state"] == "running" else "recent"
+    if rec["state"] == "running":
+        return "busy"
     if rec["state"] == "failed" and not rec.get("notified"):
         _notify(cfg, rec, now)
-    rec.update(state="running", attempt=now)
+        sb.write_json_durable(STATE, rec)
+    # A transfer can take longer than RETRY. Space attempts from completion,
+    # while preserving the original capture time for freshness and cadence.
+    finished = rec.get("finished", rec.get("attempt"))  # pre-upgrade records
+    if finished is not None and 0 <= now - finished < RETRY:
+        return "recent"
+    if not requested and rec["state"] == "saved" and 0 <= now - rec["saved"] < 3600 * sb.backup_every(cfg):
+        return "recent"
+    rec.pop("finished", None)
+    rec.update(state="running", attempt=now, deadline=now + LIMIT)
     rec.pop("error", None)
     if requested:
         rec["rehearse"] = True
@@ -103,7 +123,7 @@ def _schedule(cfg, requested):
             return "started"
     except (OSError, subprocess.TimeoutExpired):
         pass
-    _failed(cfg, rec, now, "Could not start the background transfer.")
+    _failed(cfg, rec, "Could not start the background transfer.")
     return "failed"
 
 
@@ -130,6 +150,14 @@ def confirmed_main(boxes, name, now):
 
 
 def refresh(cfg):
+    # systemd can start the worker before the launch command returns. Wait
+    # out that command, then re-read its decision under the same lock. Even
+    # a late worker must finish publishing before a new attempt can begin.
+    with sb.file_lock(STATE + ".lock", wait=20):
+        _refresh(cfg)
+
+
+def _refresh(cfg):
     """Recheck the destination locally, then only follow a single fresh signed primary claim."""
     name = target(cfg)
     now = int(time.time())
@@ -138,10 +166,10 @@ def refresh(cfg):
         return
     boxes = sb.boxes(cfg)
     if sb.tailscale_ip4() != boxes[name] or sbfed.role(cfg, me=name) != "secondary":
-        return _failed(cfg, rec, now, "Could not confirm this machine is the selected standby.")
+        return _failed(cfg, rec, "Could not confirm this machine is the selected standby.")
     source = confirmed_main(boxes, name, now)
     if not source:
-        return _failed(cfg, rec, now, "No single current main machine could be confirmed.")
+        return _failed(cfg, rec, "No single current main machine could be confirmed.")
     if rec.get("source") != source:
         rec.pop("saved", None)
         rec.pop("drill", None)
@@ -149,23 +177,33 @@ def refresh(cfg):
     rec["source"] = source
     owner = sb.owner_account(cfg)
     if not owner or not owner.pw_uid:
-        return _failed(cfg, rec, now, "There is no site owner account to receive the history.")
+        return _failed(cfg, rec, "There is no site owner account to receive the history.")
     last = rec.get("drill") or {}
     due = rec.pop("rehearse", False) or not (last.get("ok") and type(last.get("capture")) is int and 0 <= now - last["capture"] < DRILL_INTERVAL)
     cmd = _owner_command(owner, "fetch", source, drill=due)
+    # Leave systemd time to record the outcome even after a delayed launch.
+    budget = min(FETCH_SECONDS + (VERIFY_SECONDS if due else 0),
+                 _deadline(rec) - int(time.time()) - 120)
+    if budget <= 0:
+        return _failed(cfg, rec, "The standby worker started too late to check the history.")
     try:
         code = subprocess.run(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=1900).returncode
-    except (OSError, subprocess.TimeoutExpired):
+                              stderr=subprocess.DEVNULL, timeout=budget).returncode
+    except subprocess.TimeoutExpired:
+        return _failed(cfg, rec, "The standby ran out of time while copying or checking the history.")
+    except OSError:
         code = 1
+    if code == sbt3standby.TRANSFER_TIMEOUT:
+        return _failed(cfg, rec, "The history transfer exceeded 30 minutes. Check disk load and the connection between machines.")
     if code == sbt3standby.BUSY:
-        rec.update(state="deferred", error="The standby history is in use. Maintenance will retry in at least 20 minutes.")
+        rec.update(state="deferred", finished=int(time.time()),
+                   error="The standby history is in use. Maintenance will retry in at least 20 minutes.")
         sb.write_json_durable(STATE, rec)
         return
     if code and not (due and code == sbt3standby.DRILL_FAILED):
-        return _failed(cfg, rec, int(time.time()), f"Could not fetch and verify the history from {source}. "
+        return _failed(cfg, rec, f"Could not fetch and verify the history from {source}. "
                        "Check the owner account's SSH link, available space and the source history.")
-    rec.update(state="saved", saved=rec["attempt"])
+    rec.update(state="saved", saved=rec["attempt"], finished=int(time.time()))
     if due:
         rec["drill"] = {"capture": rec["saved"], "ok": code == 0}
     if code == sbt3standby.DRILL_FAILED:

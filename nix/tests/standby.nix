@@ -83,9 +83,22 @@ pkgs.testers.runNixOSTest {
         oakbox.fail("su - dave -c 'box copies check birchbox'")
         oakbox.fail("su - dave -c 'box copies refresh'")
         oakbox.fail("su - ada -c 'box copies refresh'")
-        # Advance the retry window on the fixture without expiring the signed machine records.
-        oakbox.succeed("python3 - <<'PY'\nimport json\np='/var/lib/sharedbox/t3-standby.json'\n"
-                       "s=json.load(open(p))\ns['attempt']-=1201\njson.dump(s, open(p,'w'))\nPY")
+        # A slow copy can have an old start time and still have just finished.
+        def age_field(field):
+            oakbox.succeed("python3 - <<'PY'\nimport json\np='/var/lib/sharedbox/t3-standby.json'\n"
+                           f"s=json.load(open(p))\ns['{field}']-=1201\njson.dump(s, open(p,'w'))\nPY")
+        age_field("attempt")
+        oakbox.fail("su - ada -c 'box copies refresh'")
+        age_field("finished")
+        # Keep the first transfer on the legacy journal. Refresh from a WAL
+        # database and check that recovery includes the later message.
+        birchbox.succeed("""su - ada -c 'python3 -' <<'PY'
+    import sqlite3
+    db = sqlite3.connect(".t3/userdata/statev2.sqlite")
+    assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(1,'assistant')")
+    db.commit()
+    PY""")
         oakbox.succeed("su - ada -c 'box copies refresh'")
         oakbox.wait_until_fails("systemctl is-active sharedbox-t3-standby.service", timeout=90)
         latest = json.loads(oakbox.succeed("cat /var/lib/sharedbox/t3-standby.json"))
@@ -96,6 +109,11 @@ pkgs.testers.runNixOSTest {
         birchbox.crash()
         result = json.loads(oakbox.succeed("su - ada -c 'box copies recover birchbox --json'"))
         assert result["ok"] and "/.treehouse-standby/birchbox/recovered-" in result["home"], result
-        oakbox.succeed("test -s " + result["home"] + "/.t3/userdata/statev2.sqlite")
+        saved_db = result["home"] + "/.t3/userdata/statev2.sqlite"
+        oakbox.succeed(f"""su - ada -c 'python3 -' <<'PY'
+    import sqlite3
+    db = sqlite3.connect("file:{saved_db}?mode=ro", uri=True)
+    assert db.execute("SELECT role FROM orchestration_v2_projection_messages ORDER BY rowid").fetchall() == [('user',), ('assistant',)]
+    PY""")
   '';
 }

@@ -1,6 +1,7 @@
 """Root may schedule a verified fetch only on the named standby, never promote it."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -37,6 +38,31 @@ class Refresh(unittest.TestCase):
     def status(self):
         return r.status(self.cfg, self.clock())
 
+    def slow_fetch(self, code=0, *, duration=1500):
+        # Model the same timeout as the real subprocess. Scheduling and alert delivery are immediate.
+        def run(argv, **kwargs):
+            if "fetch" in argv:
+                self.clock.return_value += min(duration, kwargs["timeout"])
+                if duration > kwargs["timeout"]:
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                self.assertEqual(self.status()["state"], "running")
+                return SimpleNamespace(returncode=code)
+            return self.run.return_value
+
+        self.run.side_effect = run
+        try:
+            r.refresh(self.cfg)
+        finally:
+            self.run.side_effect = None
+
+    def retry_after_cooldown(self, *, requested=False):
+        self.clock.return_value += 1199
+        for manual in (requested, not requested):
+            self.assertEqual(r.schedule(self.cfg, requested=manual), "recent")
+        self.clock.return_value += 1
+        self.docs["oak"]["ts"] = self.clock()
+        self.assertEqual(r.schedule(self.cfg, requested=requested), "started")
+
     def test_never_guesses_a_destination_on_install_join_upgrade_or_takeover(self):
         for cfg in [{}, {"SUCCESSOR_COPIES": "on"}, dict(self.cfg, SUCCESSOR_STANDBY="removed"),
                     dict(self.cfg, SUCCESSOR_COPIES="off"), dict(self.cfg, SUCCESSOR_STANDBY="ash"),
@@ -48,10 +74,13 @@ class Refresh(unittest.TestCase):
     def test_follows_the_only_current_main_at_the_backup_rate_as_owner(self):
         r.schedule(self.cfg)
         self.assertEqual(self.status()["state"], "running")
-        self.assertIn("--property=RuntimeMaxSec=2100", self.run.call_args.args[0])
+        # A 29-minute transfer and 12 minutes of checks must fit both the
+        # owner process and the enclosing service. Neither alters capture time.
+        service = next(arg for arg in self.run.call_args.args[0] if "RuntimeMaxSec=" in arg)
+        self.assertGreater(int(service.rsplit("=", 1)[1]), 41 * 60)
         r.schedule(self.cfg)
         self.assertEqual(self.run.call_count, 1)
-        r.refresh(self.cfg)
+        self.slow_fetch(duration=41 * 60)
         argv = self.run.call_args.args[0]
         self.assertIn("--reuid=1200", argv)
         self.assertIn("--regid=1201", argv)
@@ -59,12 +88,14 @@ class Refresh(unittest.TestCase):
         self.assertIn("SHAREDBOX_PRIMARY_SNAPSHOT=1", argv)
         self.assertEqual(argv[-3:], ["copies", "fetch", "oak"])
         self.assertEqual(self.status()["state"], "saved")
-        self.clock.return_value += 3599
+        self.assertEqual(self.status()["saved"], 100000)
+        self.clock.return_value = 103599  # The hourly cadence still starts at capture.
         r.schedule(self.cfg)
         self.assertEqual(self.run.call_count, 2)
         self.clock.return_value += 1
-        r.schedule(self.cfg)
-        self.assertEqual(self.run.call_count, 3)
+        self.assertEqual(r.schedule(self.cfg), "recent")  # 19 minutes since verification finished.
+        self.clock.return_value += 60
+        self.assertEqual(r.schedule(self.cfg), "started")
 
     def test_no_automatic_copy_before_roster_has_selected_a_main(self):
         self.book.return_value = {}
@@ -95,16 +126,11 @@ class Refresh(unittest.TestCase):
 
     def test_failed_fetch_is_rate_limited_alerts_once_and_clears_on_success(self):
         r.schedule(self.cfg)
-        self.run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0)]
-        r.refresh(self.cfg)
-        self.assertEqual(self.status()["notified"], 100000)
+        self.slow_fetch(r.sbt3standby.TRANSFER_TIMEOUT)
+        self.assertIn("30 minutes", self.status()["error"])
+        self.assertEqual(self.status()["notified"], self.clock())
         self.assertIn("could not", self.run.call_args.kwargs["input"])
-        self.run.side_effect = None
-        self.clock.return_value += 1199
-        r.schedule(self.cfg)
-        self.assertEqual(self.run.call_count, 3)
-        self.clock.return_value += 1
-        r.schedule(self.cfg)
+        self.retry_after_cooldown()
         self.owner.return_value = None
         r.refresh(self.cfg)
         self.assertEqual(self.run.call_count, 4)
@@ -120,13 +146,45 @@ class Refresh(unittest.TestCase):
 
     def test_worker_rechecks_local_address_and_survives_interruption(self):
         r.schedule(self.cfg)
-        self.clock.return_value += r.LIMIT + 1
+        self.clock.return_value += r.LIMIT - 1
+        self.assertEqual(r.schedule(self.cfg, requested=True), "busy")
+        self.clock.return_value += 1
         self.assertEqual(self.status()["state"], "failed")
-        r.schedule(self.cfg)
+        self.assertEqual(r.schedule(self.cfg), "recent")
+        self.retry_after_cooldown(requested=True)
+        self.assertEqual(sum(call.args[0][-1] == "emergency" for call in self.run.call_args_list), 1)
         self.ip.return_value = "100.64.0.3"
         r.refresh(self.cfg)
         self.assertEqual(self.status()["state"], "failed")
         self.assertFalse(any("fetch" in call.args[0] for call in self.run.call_args_list))
+
+    def test_interrupted_upgrade_uses_the_deadline_of_the_original_service(self):
+        sb.write_json(r.STATE, {"state": "running", "standby": "elm", "attempt": self.clock()})
+        self.clock.return_value += 2100
+        self.assertEqual(self.status()["state"], "failed")
+        self.assertEqual(r.schedule(self.cfg), "recent")
+        self.retry_after_cooldown()
+        self.slow_fetch(duration=24 * 3600)
+        self.assertEqual(self.status()["state"], "failed")
+        self.assertNotIn("saved", self.status())
+        self.assertIn("time", self.status()["error"])
+        self.assertLess(self.clock() - self.status()["attempt"], r.LIMIT)
+        self.retry_after_cooldown()
+
+    def test_late_worker_keeps_its_slot_until_publication(self):
+        # A delayed worker can still be publishing when the deadline passes.
+        # A concurrent refresh must not replace the record under it.
+        def finish_late(argv, **kwargs):
+            if "fetch" in argv:
+                self.clock.return_value += r.LIMIT
+                self.assertEqual(r.schedule(self.cfg, requested=True), "busy")
+            return SimpleNamespace(returncode=0)
+
+        r.schedule(self.cfg)
+        self.run.side_effect = finish_late
+        r.refresh(self.cfg)
+        self.assertEqual(self.status()["saved"], 100000)
+        self.assertEqual(r.schedule(self.cfg, requested=True), "recent")
 
     def test_only_recent_reports_for_this_main_count_and_local_file_is_rechecked(self):
         import sbfed
@@ -193,11 +251,9 @@ class Refresh(unittest.TestCase):
             self.assertEqual(r.schedule(self.cfg, requested=True), "busy")
         self.run.assert_not_called()
         r.schedule(self.cfg)
-        r.refresh(self.cfg)
-        self.assertEqual(r.schedule(self.cfg, requested=True), "recent")
-        self.clock.return_value += 1200
-        self.docs["oak"]["ts"] = self.clock()
-        self.assertEqual(r.schedule(self.cfg, requested=True), "started")
+        self.slow_fetch()
+        self.retry_after_cooldown(requested=True)
+        capture = self.clock()
         self.assertEqual(r.schedule(self.cfg), "busy")
         self.assertEqual(r.schedule(self.cfg, requested=True), "busy")
         r.refresh(self.cfg)
@@ -208,16 +264,16 @@ class Refresh(unittest.TestCase):
         self.book.return_value = {}
         r.refresh(self.cfg)
         self.assertEqual(self.status()["state"], "failed")
-        self.assertEqual(self.status()["saved"], 101200)
+        self.assertEqual(self.status()["saved"], capture)
 
     def test_busy_is_deferred_without_alert_or_overwriting_last_capture(self):
         r.schedule(self.cfg)
-        self.run.return_value.returncode = r.sbt3standby.BUSY
-        r.refresh(self.cfg)
+        self.slow_fetch(r.sbt3standby.BUSY)
         self.assertEqual(self.status()["state"], "deferred")
         self.assertNotIn("drill", self.status())
         self.assertNotIn("saved", self.status())
         self.assertEqual(self.run.call_count, 2)
+        self.retry_after_cooldown(requested=True)
 
     def test_restore_failure_keeps_transfer_and_retries_at_next_backup(self):
         r.schedule(self.cfg)

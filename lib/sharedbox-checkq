@@ -130,6 +130,11 @@ class Daemon:
         self.queue = q.Queue(q.slots(cfg, os.cpu_count()), sb.cfg_int(cfg, "CHECK_HOLD_MAX_MIN") * 60 or 1800,
                              mode=cfg.get("CHECK_FAIR", "report"), headroom=cfg.get("CHECK_HEADROOM") == "on",
                              difference=difference)
+        try:
+            self.critical_pct = float(cfg.get("DISK_CRITICAL_FREE_PCT", sb.DEFAULTS["DISK_CRITICAL_FREE_PCT"]))
+        except (TypeError, ValueError):
+            self.critical_pct = float(sb.DEFAULTS["DISK_CRITICAL_FREE_PCT"])
+        self.sample_pressure(time.monotonic())
         self.generation = time.monotonic_ns()
         self.views = {}
         self.recovery = None
@@ -141,11 +146,28 @@ class Daemon:
         self.ncpu = os.cpu_count() or 1
         self.meter, self.measured, self.vms = q.Meter(), 0.0, set()
         self.builders = nix_builders()
+        self.disk_guard = q.ChatDiskGuard() if self.queue.slots and not (observe or only_test) else None
+
+    def sample_pressure(self, now):
+        # /home can be a separate filesystem. A missing reading must never take the queue down.
+        disks = []
+        for path in ("/", "/home"):
+            try:
+                disks.append(sb.disk_free(path))
+            except OSError:
+                pass
+        # Catch a burst before it fills the minute average. Only full stalls affect admission.
+        self.queue.measure_pressure(now, sb.meminfo(), sb.read_psi("memory").get("some", 0), disks, self.critical_pct,
+                                    io_full=sb.read_psi("io", include_recent=True).get("full", 0))
 
     def measure(self, now):
         """Every 5 s: the cores Nix builds, VMs and job containers really use, as slots."""
         self.measured = now
-        used = {cg: q.cores_used(cg) for cg in q.job_cgroups()}
+        self.sample_pressure(now)
+        groups = q.job_cgroups()
+        if self.disk_guard:
+            self.disk_guard.measure(now, groups, self.queue.running)
+        used = {cg: q.cores_used(cg) for cg in groups}
         self.vms = {p for p in self.vms if os.path.exists(f"/proc/{p}")}
         used.update({p: q.pid_cpu(p, tick=os.sysconf("SC_CLK_TCK")) for p in self.vms})
         self.queue.others = round(self.meter.cores(now, used) * self.queue.slots / self.ncpu)
@@ -213,7 +235,7 @@ class Daemon:
             return
         w = q.weight(argv, what, self.ncpu, self.queue.slots)
         born, foreground = q.session(pid, st["uid"])
-        verdict = self.queue.add(pid, st["uid"], what, now, w, interactive=foreground,
+        verdict = self.queue.add(pid, st["uid"], what, now, w, interactive=foreground, born=born,
                                  frees=env.get("TREEHOUSE_FREES"), priority=env.get("TREEHOUSE_PRIORITY"))
         if verdict == "wait":
             # A live exec may reuse a long-lived launcher. Only a scan can find an already active check.
@@ -229,7 +251,6 @@ class Daemon:
                 if pid not in self.queue.waiting:  # resume can admit more when a waiter has gone
                     self.write_state(now)
                     return
-            self.queue.waiting[pid]["born"] = born
             if self.observe:
                 log(f"would queue check (weight {w})")
                 self.queue.release(pid, now)
@@ -350,6 +371,9 @@ class Daemon:
 
     def run(self):
         self.recover()
+        # Clean up an unclean exit even when this upgrade disables new checks.
+        if not (self.observe or self.only_test):
+            (self.disk_guard or q.ChatDiskGuard()).recover()
         self.write_state(time.monotonic())
         if len(sb.boxes(sb.load_config())) > 1:
             threading.Thread(target=self.watch_peers, daemon=True).start()
@@ -390,6 +414,8 @@ class Daemon:
                     last = now
         finally:
             self.release_all()
+            if self.disk_guard:
+                self.disk_guard.release()
             self.write_state(time.monotonic())
 
 

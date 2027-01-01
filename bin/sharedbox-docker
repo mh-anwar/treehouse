@@ -6,6 +6,7 @@
 # runs, or detached with --rm. Databases and other services (detached without --rm, or with a restart policy) and
 # every other docker command pass straight through. For job containers, flags the caller didn't give get defaults:
 #   --memory DOCKER_JOB_MEM (auto: a quarter of the RAM, at least 4g)   --memory-swap = --memory
+#   --ulimit core=0:0 (the host crash collector writes outside the job's disk budget; override for debugging)
 #   --oom-score-adj 900 (when memory runs out, the job goes before anything else)
 #   --cgroup-parent heavy.slice (with `heavy` commands: system Docker's jobs together get 60% of RAM soft, 75% hard)
 # A --memory above DOCKER_JOB_MEM is lowered to it. Then it waits until fewer than DOCKER_JOB_SLOTS job containers
@@ -13,14 +14,14 @@
 # Settings: /etc/sharedbox/sharedbox.conf. TREEHOUSE_DOCKER_JOBS=off (or BOXCAP_OFF=1) skips it all for one command;
 # TREEHOUSE_DOCKER_EXPRESS=1 (or BOXCAP_EXPRESS=1) lets a check of a few minutes use up to 2 slots beyond the limit.
 
-# The real docker: the first candidate that isn't this script. Where /usr/bin is answered from the caller's PATH
-# (envfs on NixOS), /usr/bin/docker IS this script (/usr/local/bin comes first), and exec'ing it would loop forever.
+# Prefer the NixOS system profile. envfs can resolve /usr/bin/docker to this
+# wrapper or another generation that would queue the same job a second time.
 # An exec keeps the process id: seeing our own id again means two copies of this script are exec'ing each other.
 [ "${TREEHOUSE_DOCKER_PID:-}" = "$$" ] && { echo "docker: Docker isn't installed (box help docker)" >&2; exit 127; }
 export TREEHOUSE_DOCKER_PID=$$
 self=$(readlink -f "$0" 2>/dev/null || echo "$0")
 REAL=
-for c in "${TREEHOUSE_REAL_DOCKER:-/usr/bin/docker}" /run/current-system/sw/bin/docker /bin/docker; do
+for c in "${TREEHOUSE_REAL_DOCKER:-}" /run/current-system/sw/bin/docker /usr/bin/docker /bin/docker; do
   [ -x "$c" ] && [ "$(readlink -f "$c" 2>/dev/null || echo "$c")" != "$self" ] && { REAL=$c; break; }
 done
 [ -n "$REAL" ] || { echo "docker: Docker isn't installed (box help docker)" >&2; exit 127; }
@@ -50,7 +51,7 @@ case "$MEM" in ''|auto) g=$(( mem_kb / 4194304 )); [ "$g" -lt 4 ] && g=4; MEM=${
 # options up to the image name: note the ones that matter
 BOOL_LONG=" --detach --interactive --tty --rm --init --privileged --read-only --publish-all --no-healthcheck --oom-kill-disable --disable-content-trust --quiet --help --sig-proxy --use-api-socket "
 args=("$@"); i=0; n=${#args[@]}
-detach= rm= restart= mem= swap= cgp= adj= cidfile= memat=()
+detach= rm= restart= mem= swap= cgp= adj= core= cidfile= memat=()
 while [ $i -lt $n ]; do
   a=${args[$i]}
   case "$a" in
@@ -70,6 +71,7 @@ while [ $i -lt $n ]; do
     --memory-swap) swap=$v; memat+=("$vi:$vf:$k") ;;
     --cgroup-parent) cgp=$v ;;
     --oom-score-adj) adj=$v ;;
+    --ulimit) [[ "$v" == core=* ]] && core=1 ;;
     --cidfile) cidfile=$v ;;
   esac
   i=$((i+1))
@@ -99,6 +101,7 @@ fi
 [ -z "$swap" ] && extra+=(--memory-swap "$mem")
 [ -z "$cgp" ] && extra+=(--cgroup-parent "$SLICE")
 [ -z "$adj" ] && extra+=(--oom-score-adj 900)
+[ -z "$core" ] && extra+=(--ulimit core=0:0)
 
 # create never starts anything: no slot needed. 0 slots: no limit.
 if [ "${pre[-1]}" = create ] || [ "$SLOTS" -eq 0 ]; then exec "$REAL" "${pre[@]}" "${extra[@]}" "$@"; fi
@@ -112,6 +115,20 @@ count() {
   echo $c
 }
 
+# Match the disk guard's 10% full avg10 threshold on the chat service itself. A busy drive or
+# some background IO alone is not a reason to wait. Missing/inaccessible readings give no signal.
+chat_stalled() {
+  local file kind recent
+  for file in "$CG"/system.slice/treehouse-dream.service/io.pressure \
+              "$CG"/user.slice/user-*.slice/user@*.service/app.slice/{sb-t3,sb-dream-code}.service/io.pressure; do
+    [ -r "$file" ] || continue
+    while read -r kind recent _; do
+      [[ $kind == full && $recent =~ ^avg10=([1-9][0-9](\.[0-9]+)?|100(\.0+)?)$ ]] && return 0
+    done 2>/dev/null < "$file"
+  done
+  return 1
+}
+
 LIMIT=$SLOTS
 if [ -n "${BOXCAP_EXPRESS:-}${TREEHOUSE_DOCKER_EXPRESS:-}" ]; then LIMIT=$((SLOTS + 2)); fi
 LOCK=${TREEHOUSE_DOCKER_LOCK:-/run/lock/treehouse-docker-jobs.lock}
@@ -120,9 +137,22 @@ LOCK=${TREEHOUSE_DOCKER_LOCK:-/run/lock/treehouse-docker-jobs.lock}
 { exec 8<"$LOCK"; } 2>/dev/null || exec 8>>"${TMPDIR:-/tmp}/treehouse-docker-jobs-$(id -u).lock"
 flock -w 600 8
 waited=0
-while [ "$(count)" -ge "$LIMIT" ]; do
-  [ $waited -eq 0 ] && echo "docker: $LIMIT test/build containers already run on $(hostname); waiting for one to finish (TREEHOUSE_DOCKER_EXPRESS=1 for a check of a few minutes)" >&2
-  flock -u 8; sleep $((3 + RANDOM % 5)); waited=1; flock -w 600 8
+deferred=0
+while :; do
+  running=$(count)
+  if [ "$running" -ge "$LIMIT" ]; then
+    [ $waited -eq 0 ] && echo "docker: $LIMIT test/build containers already run on $(hostname); waiting for one to finish (TREEHOUSE_DOCKER_EXPRESS=1 for a check of a few minutes)" >&2
+    waited=1
+    delay=$((3 + RANDOM % 5))
+  elif [ "$running" -gt 0 ] && [ "$LIMIT" = "$SLOTS" ] && [ "$deferred" -lt 12 ] && chat_stalled; then
+    # Leave the first job and express checks alone. Bound the extra wait even if slots fill between samples.
+    [ $deferred -eq 0 ] && echo "docker: chat is waiting on disk; delaying this extra job for up to 12 seconds" >&2
+    delay=2
+    deferred=$((deferred + delay))
+  else
+    break
+  fi
+  flock -u 8; sleep "$delay"; flock -w 600 8
 done
 
 if [ -n "$detach" ]; then  # detached --rm job: returns once started

@@ -92,9 +92,33 @@ For an extended outage the owner can use `box copies recover-older oak` for the 
 and keep integrity checks. Inspect the separate restored home before use. Recent work may be absent.
 
 Only `fetch` needs the source online. It asks the site owner account there for a fresh SQLite
-online backup, including committed changes still in the write-ahead log. Both machines must have
-this version of treehouse, each other's Tailscale addresses in `BOXES`, and working SSH with a known
-host key. The standby needs Linux user extended attributes for the saved checksum and capture time.
+online backup, including committed changes still in the write-ahead log. The main machine calculates
+the checksum while sending the snapshot. The standby waits for the checksum, the end of the stream
+and successful SSH exit before publishing. If either machine uses the older transfer format, the
+main machine reads the snapshot once more to put the checksum at the start. Both machines need
+`box copies`, each other's Tailscale addresses in `BOXES`, and working SSH with a known host key.
+The standby needs Linux user extended attributes for the saved checksum and capture time.
+
+A current main sends one history at a time. With a WAL database, a SQLite shell that supports
+`sqlite_dbpage` and a standby that verifies the complete snapshot, the main streams logical pages
+from one read transaction. It checks for conversations and sends committed pages in order.
+New messages can arrive during the transfer and belong to the next snapshot. The main needs
+no second database file. The standby still needs room for the full incoming database.
+
+The transaction can delay reuse of the write-ahead log. Even during a network stall, the sender
+checks about once a second for more than 256 MiB of log growth, less than 1 GiB of free space
+on the source drive or replacement of the live file. Any of those conditions stops the transfer.
+These are sampled thresholds. Rapid writes can cross them between checks.
+
+Older installations, rollback journals and systems missing the SQLite page reader use the
+staged online backup. This path needs space for a full copy on the main. Both paths stop
+on a closed SSH output or the 30-minute transfer deadline. No settings change is needed on
+a fresh installation, when joining a group or during a rolling upgrade.
+
+Treehouse marks temporary outgoing, incoming and rehearsal directories so a simultaneous
+automatic backup skips their contents. Saved generations and recovered homes remain eligible
+for backup.
+The standby always verifies the stored bytes and checks the database before replacing a saved copy.
 The copy is private to the account and can contain sensitive data. Use a trusted standby.
 
 A failed transfer, a checksum mismatch, insufficient space, an older capture or fewer conversations
@@ -127,12 +151,29 @@ settings leaves the schedule off. Turning copies off stops new transfers and lea
 
 Before planned work on the main, the site owner can request an extra copy and restore test
 with `box copies refresh` on the configured standby. It takes no source name. It uses the same
-signed machine list, refuses overlapping work and waits at least 20 minutes between attempts.
+signed machine list, refuses overlapping work and waits at least 20 minutes after the previous attempt finishes.
 A successful request means the job started. Check `box copies status --json` for a new `saved`
 time and a passing drill with the same capture time before relying on it.
 
-The standby refreshes at the local backup interval. A failed transfer retries after at least 20 minutes.
-A background job has a 35-minute limit. The standby relays failures to the main machine with a local
+The standby refreshes at the local backup interval, measured from the start of a successful copy.
+A failed or busy transfer leaves at least 20 minutes of quiet time after it ends. If a worker
+disappears without reporting a result, the quiet time begins at the deadline recorded when it started.
+For jobs already running before the upgrade, that deadline is 35 minutes after launch.
+
+The connection closes after 30 minutes. The standby allows another 15 minutes to check the
+received history and a further 15 minutes when a writable restore test is due. The service has
+a 63-minute limit including startup and reporting. A connection timeout and an overall job
+timeout have separate status messages. Check the latest successful capture before relying on a
+standby, even if a new file is present. An interrupted restore test can leave a file without a
+completed report.
+
+A scheduled test compares the restored database with the checksum from the same transfer before
+opening it for writing. After rolling back the test write it verifies the checksum and runs the
+full database check again. The next transfer can reclaim marked scratch space left by a killed
+worker while holding the same lock. Unrecognized directories and recovered homes are left alone.
+
+The standby continues to report the original capture time when a transfer takes a long time.
+The standby relays failures to the main machine with a local
 mail or inbox fallback, at most once per day while a failure continues. `box copies status --json` on
 the standby shows the latest attempt and last successful capture time. Use `box copies check oak` to
 recheck the file itself.
