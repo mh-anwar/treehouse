@@ -229,6 +229,8 @@ plain words what it was.
   something that runs has changed.
 - Manage: `box serve logs NAME`, `box serve restart|stop|start|rm NAME`. A keep-running server only stops with
   `box serve stop NAME --force`, and only when its owner asked.
+- After ten failures in ten minutes a server stays down (`box serve logs NAME` says why). One that failed because the machine had
+  just started and had no network yet is started again by itself, within about ten minutes of being online.
 - The user also sees and controls these on their page {portal} (Servers tab), with Keep running and hackathon buttons.
 - Their T3 isn't one of these (it starts when they open it). {t3_ports_line}
 - Never from a temporary folder (a T3 worktree under ~/.t3/worktrees, /tmp): it gets deleted and the server then
