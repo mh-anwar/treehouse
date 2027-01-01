@@ -3,6 +3,7 @@ their project; never under a keep-running entry. Stdlib only, no root, no Docker
     python3 -m unittest discover -s tests -v"""
 
 import io
+import json
 import contextlib
 import os
 import sys
@@ -20,32 +21,46 @@ import sbdbidle as d  # noqa: E402
 H = 3600
 
 
-def member(name="pg", started=0.0, labels=None, ips=("172.19.0.6",)):
+def member(name="pg", started=1.0, labels=None, ips=("172.19.0.6",)):
     return {"id": name + "-id", "name": name, "image": "postgres:17", "pid": 0, "started": started,
-            "network": "bridge", "ips": list(ips), "labels": labels or {}}
+            "network": "bridge", "ips": list(ips), "labels": labels or {}, "exec_quiet": True}
 
 
 class Decide(unittest.TestCase):
-    def test_full_quiet_period_after_first_sighting(self):
+    def test_full_observed_quiet_period_after_first_sighting_or_upgrade(self):
         now = 1_000_000.0
-        rec, stop = d.decide({}, "s", [member()], 0, 0.0, now, 2)
-        self.assertFalse(stop)                       # never on first sight, however old the container
+        rec = {"used": now - 5 * H}  # older release without sample times
+        for step in range(13):
+            rec, stop = d.decide(rec, "s", [member()], 0, 0, now + step * 600, 2)
+            self.assertEqual(stop, step == 12)
         self.assertEqual(rec["used"], now)
-        _, stop = d.decide(rec, "s", [member()], 0, 0.0, now + 1.9 * H, 2)
-        self.assertFalse(stop)
-        _, stop = d.decide(rec, "s", [member()], 0, 0.0, now + 2 * H, 2)
-        self.assertTrue(stop)
+        later = now + 2 * H + 600
+        old = {k: rec[k] for k in ("used", "sample", "generation")}
+        for previous in (old, dict(old, sockets=d.SOCKET_SAMPLE), dict(old, sockets_and_exec=2)):
+            self.assertFalse(d.decide(previous, "s", [member()], 0, 0, later, 2)[1])
+        unknown = d.decide(rec, "s", [member()], None, 0, later, 2)[0]
+        self.assertEqual(d.decide(unknown, "s", [member()], 0, 0, later + 600, 2)[0]["used"], later + 600)
+        for m, clients, agent, hours, keep in [
+            (member(), 1, 0, 2, set()), (member(), None, 0, 2, set()),
+            (member(), 0, later - H, 2, set()), (member(started=later - H), 0, 0, 2, set()),
+            (member(), 0, 0, 2, {"pg"}), (member(), 0, 0, 2, {"s"}), (member(), 0, 0, 2, None),
+            (member(), 0, 0, 0, set()), (dict(member(), protected=True), 0, 0, 2, set()),
+            (dict(member(), id="replacement"), 0, 0, 2, set()),
+        ]:
+            with self.subTest(m=m, clients=clients, agent=agent, hours=hours, keep=keep):
+                reset, stop = d.decide(rec, "s", [m], clients, agent, later, hours, keep)
+                self.assertFalse(stop)
+                self.assertFalse(d.decide(reset, "s", [m], 0, 0, later + 600, 2)[1])
+        self.assertFalse(d.decide(rec, "s", [member()], 0, 0, later + H, 2)[1])
+        self.assertTrue(d.decide(rec, "s", [member()], 0, later - 3 * H, later, 2)[1])
 
-    def test_clients_agents_restarts_and_keep_reset_or_block(self):
-        now, prev = 1_000_000.0, {"used": 1_000_000.0 - 5 * H}
-        self.assertFalse(d.decide(prev, "s", [member()], 1, 0.0, now, 2)[1])      # a client is connected
-        self.assertFalse(d.decide(prev, "s", [member()], None, 0.0, now, 2)[1])   # can't tell: in use
-        self.assertFalse(d.decide(prev, "s", [member()], 0, now - H, now, 2)[1])  # agent worked on it 1 h ago
-        self.assertFalse(d.decide(prev, "s", [member(started=now - H)], 0, 0.0, now, 2)[1])  # restarted 1 h ago
-        self.assertFalse(d.decide(prev, "s", [member()], 0, 0.0, now, 2, keep={"s"})[1])
-        self.assertFalse(d.decide(prev, "s", [member("pg")], 0, 0.0, now, 2, keep={"pg"})[1])
-        self.assertFalse(d.decide(prev, "s", [member()], 0, 0.0, now, 0)[1])      # DB_IDLE_STOP_HOURS=0
-        self.assertTrue(d.decide(prev, "s", [member()], 0, now - 3 * H, now, 2)[1])
+    def test_auto_remove_and_persistent_containers_are_protected(self):
+        host = {"AutoRemove": False, "RestartPolicy": {"Name": "unless-stopped"}}
+        self.assertFalse(d.protected_container(host, {}))
+        for options, labels in [({}, {}), (dict(host, AutoRemove=True), {}),
+                                (dict(host, RestartPolicy={"Name": "always"}), {}),
+                                (host, {"treehouse.keep-running": "yes"}), (host, {"treehouse.importance": "important"})]:
+            self.assertTrue(d.protected_container(options, labels))
 
 
 class Keys(unittest.TestCase):
@@ -75,30 +90,110 @@ class Keys(unittest.TestCase):
 
 
 class Clients(unittest.TestCase):
+    UNIX = b"Num       RefCount Protocol Flags    Type St Inode Path\n"
     TCP = ("  sl  local_address rem_address   st\n"
            "   0: 00000000:6989 00000000:0000 0A\n"      # listening 27017
            "   1: 020011AC:6989 010011AC:C6DC 01\n"      # 172.17.0.2:27017 <- 172.17.0.1 (outside): counts
            "   2: 0100007F:6989 0100007F:9C40 01\n"      # loopback (mongot <-> mongod): doesn't
-           "   3: 020011AC:6989 030011AC:1F90 01\n"      # from 172.17.0.3, a member of the stack: doesn't
+           "   3: 020011AC:6989 030011AC:1F90 01\n"      # from 172.17.0.3, a member of the stack: counts
            "   4: 020011AC:9C41 08080808:01BB 01\n")     # outgoing to the internet: not a client
 
-    def test_only_outside_clients_count(self):
+    def test_clients_inside_and_outside_the_stack_count(self):
         m = [dict(member("mongo", ips=("172.17.0.2",)), pid=4242),
              dict(member("app", ips=("172.17.0.3",)), pid=4243)]
         real_open = open
 
         def fake_open(path, *a, **k):
             if path in ("/proc/4242/net/tcp", "/proc/4243/net/tcp"):
-                import io
-                return io.StringIO(self.TCP if "4242" in path else "  sl\n")
+                return io.StringIO(self.TCP if "4242" in path else "  sl  local_address rem_address   st\n"
+                                   "  0: 00000000:6989 00000000:0000 0A\n")
+            if path.endswith("/net/unix"):
+                return io.BytesIO(self.UNIX)
             if path.endswith("/net/tcp6"):
-                raise OSError
+                return io.StringIO("  sl  local_address remote_address   st\n")
             return real_open(path, *a, **k)
 
         with mock.patch("builtins.open", fake_open), mock.patch.object(d, "_netns", lambda pid: f"net:[{pid}]"):
-            self.assertEqual(d.outside_clients(m), 1)
+            self.assertEqual(d.outside_clients(m), 2)
+        with mock.patch("builtins.open", side_effect=PermissionError), mock.patch.object(d, "_netns", lambda pid: f"net:[{pid}]"):
+            self.assertIsNone(d.outside_clients(m))
         host = [dict(member("h"), pid=4242, network="host")]
         self.assertIsNone(d.outside_clients(host))                # shares the machine's network: can't tell
+
+    def test_exec_or_an_outbound_worker_interrupts_the_stack_quiet_window(self):
+        def inspect(extra):
+            labels = {"com.docker.compose.project": "shop"}
+            host = {"AutoRemove": False, "RestartPolicy": {"Name": "no"}, "NetworkMode": "bridge"}
+            data = [dict(Id=name, Name=name, HostConfig=host, Config=dict(Image=image, Labels=labels),
+                         NetworkSettings={"Networks": {"app": {"IPAddress": f"172.17.0.{i}"}}},
+                         State=dict(Pid=i, StartedAt="1970-01-01T00:00:01Z"), **fields)
+                    for i, (name, image, fields) in enumerate(
+                        [("db", "postgres:17", {"ExecIDs": None}), ("api", "app", extra)], 42)]
+            with mock.patch.object(d, "_docker", side_effect=[(0, "db api", ""), (0, json.dumps(data), "")]):
+                return d.stacks("docker", "/fake")["shop"]
+
+        def observe(prev, members, now):
+            return d.decide(prev, "shop", members, d.outside_clients(members), 0, now, 0.25)
+
+        quiet = inspect({"ExecIDs": []})
+        db = [(("", 5432), ("", 0), "0A")]
+        worker = []
+        with mock.patch.object(d, "_netns", side_effect=str), mock.patch.object(d, "unix_quiet", return_value=True), \
+                mock.patch.object(d, "tcp_sockets", side_effect=lambda pid: db if pid == 42 else worker):
+            first = observe({}, quiet, 600)[0]
+            almost = observe(first, quiet, 1200)[0]
+            self.assertTrue(observe(almost, quiet, 1800)[1])
+            for extra in ({"ExecIDs": ["import"]}, {}, {"ExecIDs": "invalid"}):
+                with self.subTest(extra=extra):
+                    rec, stop = observe(almost, inspect(extra), 1800)
+                    self.assertFalse(stop)
+                    for now in (2400, 3000, 3600):
+                        rec, stop = observe(rec, quiet, now)
+                        self.assertEqual(stop, now == 3600)
+
+            # A queue worker can be active without ever opening a listening port.
+            for peer in ("127.0.0.1", "172.17.0.42", "192.0.2.10"):
+                worker[:] = [(("", 45001), (peer, 443), "01")]
+                self.assertFalse(observe(almost, quiet, 1800)[1], peer)
+            rec, stop = observe(almost, quiet, 1800)
+            self.assertFalse(stop)
+            worker.pop()
+            rec, stop = observe(rec, quiet, 2400)
+            self.assertFalse(stop)
+            self.assertTrue(observe(rec, quiet, 3000)[1])
+
+    def test_named_unix_clients_protect_an_otherwise_quiet_database(self):
+        members = [dict(member(), pid=42)]
+        listening = b"0000000000000000: 00000002 00000000 00010000 0001 01 123 /run/db socket\n"
+        internal = b"0000000000000000: 00000003 00000000 00000000 0001 03 124\n"
+        quiet = self.UNIX + listening + internal
+        with mock.patch.object(d, "_netns", lambda pid: f"net:[{pid}]"), \
+                mock.patch.object(d, "tcp_sockets", return_value=[(("", 5432), ("", 0), "0A")]), \
+                mock.patch.object(d, "_private_unix_listener", return_value=True) as private:
+            for data, expected in (
+                    (quiet, 0),
+                    (quiet + b"0000000000000000: 00000003 00000000 00000000 0001 02     0 /run/db socket\n", None),
+                    (quiet + b"0000000000000000: 00000003 00000000 00000000 0001 03 125 /run/db socket\n", None),
+                    (quiet + b"truncated", None), (b"", None)):
+                with self.subTest(data=data), mock.patch("builtins.open", return_value=io.BytesIO(data)):
+                    self.assertEqual(d.outside_clients(members), expected)
+            with mock.patch("builtins.open", side_effect=PermissionError):
+                self.assertIsNone(d.outside_clients(members))
+            # A mounted socket can have a client in a separate network namespace.
+            private.return_value = False
+            with mock.patch("builtins.open", return_value=io.BytesIO(quiet)):
+                self.assertIsNone(d.outside_clients(members))
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine in ("x86_64", "aarch64"), "NixOS openat2 ABI")
+    def test_listener_paths_are_resolved_in_the_container_root(self):
+        import socket
+        with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as server:
+            server.bind(os.path.join(root, "database.sock"))
+            os.symlink("/database.sock", os.path.join(root, "local"))
+            os.symlink(os.path.join(root, "database.sock"), os.path.join(root, "outside"))
+            self.assertTrue(d._private_unix_listener(root, b"/local"))
+            self.assertFalse(d._private_unix_listener(root, b"/outside"))
+            self.assertFalse(d._private_unix_listener(root, b"database.sock"))
 
 
 class Scope(unittest.TestCase):
@@ -129,7 +224,9 @@ class Scope(unittest.TestCase):
 
         found = {"app": mine, "immich": homeserver, "pg": plain}
         stopped = []
-        old = time.time() - 10 * H
+        now = time.time()
+        record = d.decide({}, "app", mine, 0, 0, now - 600, 2)[0]
+        record["used"] = now - 10 * H
         with mock.patch.object(d, "docker_bin", lambda: "/usr/bin/docker"), \
                 mock.patch.object(d, "accounts", lambda cfg, users: accts), \
                 mock.patch.object(d, "own_socket", lambda p, uid: False), \
@@ -139,11 +236,19 @@ class Scope(unittest.TestCase):
                 mock.patch.object(d, "outside_clients", lambda m: 0), \
                 mock.patch.object(d, "last_agent_write", lambda *a: 0.0), \
                 mock.patch.object(d, "busy_here", lambda *a: False), \
-                mock.patch.object(d.sb, "read_json", lambda *a: {f"system/{k}": {"used": old} for k in found}), \
+                mock.patch.object(d.sb, "read_json", lambda *a: {f"system/{k}": record for k in found}), \
                 mock.patch.object(d, "_docker", lambda exe, sock, args, timeout=60: stopped.append(args) or (0, "", "")), \
                 mock.patch.object(d.sb, "write_json", lambda *a, **k: None), \
                 mock.patch.object(d.sb, "log_event", lambda *a, **k: None):
-            acts = d.run({"DB_IDLE_STOP_HOURS": "2"}, [])
+            with mock.patch.object(d, "outside_clients", side_effect=[0, 1]):
+                self.assertEqual(d.run({"DB_IDLE_STOP_HOURS": "2"}, [], now=now), [])
+                self.assertEqual(stopped, [])
+            # A local backup starts between the initial observation and final inspection.
+            fresh = {"app": [dict(mine[0], exec_quiet=False)]}
+            with mock.patch.object(d, "stacks", side_effect=[found, fresh]):
+                self.assertEqual(d.run({"DB_IDLE_STOP_HOURS": "2"}, [], now=now), [])
+                self.assertEqual(stopped, [])
+            acts = d.run({"DB_IDLE_STOP_HOURS": "2"}, [], now=now)
         self.assertEqual([a[1] for a in acts], ["app"])
         self.assertEqual(len(stopped), 1)
 
@@ -180,6 +285,15 @@ class Scope(unittest.TestCase):
                 saved = save.call_args.args[1].get("amy/pg", {})
                 self.assertFalse(d.decide(saved, "pg", [member()], 0, 0, now + 600, 2)[1])
                 self.assertIn("docker", err.getvalue())
+
+    def test_running_service_protects_its_project_between_connections(self):
+        with mock.patch.object(d.sbrunning, "running", return_value=[{"name": "api", "stop": "server"}]), \
+                mock.patch.object(d.sbrunning, "server_meta", return_value={"project": "notes"}), \
+                mock.patch.object(d.sb, "busy_agents", return_value={}) as sample:
+            cache = {}
+            self.assertTrue(d.busy_here(self.pw, {"notes"}, cache))
+            self.assertFalse(d.busy_here(self.pw, {"other"}, cache))
+            sample.assert_called_once()
 
     def test_socket_must_be_the_accounts_own(self):
         import socket as so

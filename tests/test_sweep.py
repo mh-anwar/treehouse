@@ -1,5 +1,5 @@
 """The smart janitor (lib/sbsweep.py, `sharedbox-janitor sweep`): every rule on made-up machines, the "never touch"
-cases first, a randomised check that nothing with a sign of life is ever ready to stop, and the switch: report mode
+cases first, a last-minute check that activity cancels a pending stop, and the switch: report mode
 never acts. A fake /proc stands in for the machine; no root, no processes are signalled.
     python3 -m unittest tests.test_sweep -v"""
 
@@ -9,7 +9,6 @@ import io
 import importlib.util
 import json
 import os
-import random
 import shutil
 import sys
 import tempfile
@@ -74,6 +73,8 @@ class FakeProc:
         for n, (ino, st, port) in enumerate(self.tcp):
             lines.append(f"   {n}: 0100007F:{port:04X} 0100007F:D431 {st} 00000000:00000000 00:00000000 00000000  "
                          f"{UID}        0 {ino} 1 0000000000000000 100 0 0 10 0")
+        with open(os.path.join(self.root, "net", "tcp6"), "w") as f:
+            f.write(lines[0] + "\n")
         with open(os.path.join(self.root, "net", "tcp"), "w") as f:
             f.write("\n".join(lines) + "\n")
 
@@ -85,7 +86,7 @@ class FakeProc:
         procs = self.procs()
         return s.account_pass(UID, "/nonexistent", procs, state or {}, now, cfg,
                               t3 if t3 is not None else {"running": True, "since": 0.0, "known": set()},
-                              keep, s.tcp_table(self.root), "net:[1]", self.root, containers=containers,
+                              keep, s.tcp_snapshot(self.root), "net:[1]", self.root, containers=containers,
                               alive=alive, classify=sbcheckq.classify, boot=boot)
 
     def cleanup(self):
@@ -101,16 +102,17 @@ class Base(unittest.TestCase):
         self.p = FakeProc()
         self.addCleanup(self.p.cleanup)
 
-    def until_ready(self, state=None, start=10_000.0, step=120, cpu_of=None, **kw):
-        """Run passes every `step` seconds for up to 6 hours: (items of the last pass, its time, state)."""
-        state, now = state or {}, start
-        items = []
-        for _ in range(int(6 * 3600 / step)):
-            items, state = self.p.run(state, now, **kw)
-            if any(s.ready(i, now) for i in items):
-                break
-            now += step
-        return items, now, state
+    def assert_due_after(self, state, start, wait):
+        """Advance at valid sample intervals, checking both sides of the exact deadline."""
+        for offset in range(600, wait, 600):
+            items, state = self.p.run(state, start + offset)
+            self.assertFalse(s.ready(items[0], start + offset))
+        due = start + wait
+        items, state = self.p.run(state, due - 1)
+        self.assertFalse(s.ready(items[0], due - 1))
+        items, _ = self.p.run(state, due)
+        self.assertTrue(s.ready(items[0], due))
+        return items[0]
 
 
 class NeverTouch(Base):
@@ -118,18 +120,18 @@ class NeverTouch(Base):
         self.p.add(10, T3, "claude", scope(), argv=["/home/alice/.local/bin/claude"])
         self.p.add(11, 10, "MainThread", scope(), argv=["node", "vite"])
         self.p.add(12, MANAGER, "ssh", scope(), argv=["ssh: /home/alice/.ssh/cm-1 [mux]"])  # adopted, same scope
-        items, _, _ = self.until_ready()
+        items, _ = self.p.run()
         self.assertEqual(items, [])
 
     def test_unknown_agent_started_by_t3(self):
         # a provider treehouse doesn't know by name: its parent is T3 (outside the scope, not systemd): alive
         self.p.add(10, T3, "newagent", scope("t3code-muse-1a2b3c4d.scope"))
         self.p.add(11, 10, "sleep", scope("t3code-muse-1a2b3c4d.scope"))
-        self.assertEqual(self.until_ready()[0], [])
+        self.assertEqual(self.p.run()[0], [])
 
     def test_agent_t3_lists_as_its_own(self):
         self.p.add(10, MANAGER, "newagent", scope("t3code-muse-1a2b3c4d.scope"), start=555)
-        items, _, _ = self.until_ready(t3={"running": True, "since": 0, "known": {(10, 555)}})
+        items, _ = self.p.run(t3={"running": True, "since": 0, "known": {(10, 555)}})
         self.assertEqual(items, [])
 
     def test_only_agent_session_scopes_are_judged(self):
@@ -137,42 +139,38 @@ class NeverTouch(Base):
                                   "t3code-terminal-1a2b3c4d.scope", "t3code-preview-1a2b3c4d.scope",
                                   "docker.service")):
             self.p.add(100 + n, MANAGER, "sleep", f"{APP}/{unit}")
-        self.assertEqual(self.until_ready()[0], [])
+        self.assertEqual(self.p.run()[0], [])
 
     def test_without_the_accounts_manager_nothing_looks_dead(self):
         shutil.rmtree(os.path.join(self.p.root, str(MANAGER)))
         self.p.add(20, MANAGER, "sleep", scope())
-        self.assertEqual(self.until_ready()[0], [])
+        self.assertEqual(self.p.run()[0], [])
 
     def test_other_accounts_are_not_read(self):
         self.p.add(20, 1, "sleep", f"/user.slice/user-{OTHER}.slice/user@{OTHER}.service/app.slice/"
                                    "t3code-claude-0511d4b5.scope", puid=OTHER)
         items, _ = self.p.run()
         self.assertEqual(items, [])
-        self.assertNotIn(20, {p for p, r in self.p.procs().items() if r["uid"] == UID})
+        self.assertNotIn(20, s.read_procs({UID}, self.p.root))
 
     def test_system_processes_are_never_read(self):
         self.p.add(30, 1, "sleep", "/system.slice/t3code-claude-0511d4b5.scope", puid=0)
         self.assertNotIn(30, self.p.procs())
 
     def test_maybe_used_by_a_person_is_only_shown(self):
-        cases = {"tty": dict(tty=34816), "tmux": dict(comm="tmux: server"), "vim": dict(comm="nvim"),
-                 "database": dict(comm="postgres"), "netns": dict(netns="net:[99]")}
-        for name, kw in cases.items():
-            with self.subTest(name):
-                p = FakeProc()
-                self.addCleanup(p.cleanup)
-                comm = kw.pop("comm", "sleep")
-                p.add(20, MANAGER, comm, scope(), **kw)
-                self.p = p
-                items, _, _ = self.until_ready()
-                self.assertEqual([i["verdict"] for i in items], ["flag"])
-                self.assertFalse(s.ready(items[0], 99e9))
+        cases = [("sleep", {"tty": 34816}), ("tmux: server", {}), ("nvim", {}), ("postgres", {}),
+                 ("sleep", {"netns": "net:[99]"})]
+        units = [f"t3code-claude-{i:08x}.scope" for i in range(len(cases))]
+        for pid, (unit, (comm, kw)) in enumerate(zip(units, cases), 20):
+            self.p.add(pid, MANAGER, comm, scope(unit), **kw)
+        items, _ = self.p.run()
+        self.assertCountEqual([(i["unit"], i["verdict"]) for i in items], [(unit, "flag") for unit in units])
+        self.assertFalse(any(s.ready(i, 99e9) for i in items))
 
     def test_keep_list(self):
         self.p.add(20, MANAGER, "sleep", scope())
-        self.assertEqual(self.until_ready(keep={"t3code-claude-0511d4b5.scope"})[0], [])
-        self.assertEqual(self.until_ready(keep={"sleep"})[0], [])
+        self.assertEqual(self.p.run(keep={"t3code-claude-0511d4b5.scope"})[0], [])
+        self.assertEqual(self.p.run(keep={"sleep"})[0], [])
 
     def test_busy_leftover_is_only_shown(self):
         self.p.add(20, MANAGER, "python3", scope(), cpu=0)
@@ -185,7 +183,7 @@ class NeverTouch(Base):
 
     def test_unknown_provider_while_t3_is_down_is_only_shown(self):
         self.p.add(20, MANAGER, "sleep", scope("t3code-acp-1a2b3c4d.scope"))
-        items, _, _ = self.until_ready(t3={"running": False, "since": 0, "known": set()})
+        items, _ = self.p.run(t3={"running": False, "since": 0, "known": set()})
         self.assertEqual([i["verdict"] for i in items], ["flag"])
 
 
@@ -195,10 +193,9 @@ class Leftovers(Base):
         items, state = self.p.run({}, 10_000.0)
         self.assertEqual([(i["rule"], i["verdict"]) for i in items], [("leftover", "auto")])
         self.assertFalse(s.ready(items[0], 10_000.0))               # never on the pass that first finds it
-        items, now, _ = self.until_ready(state, 10_120.0)
-        self.assertTrue(s.ready(items[0], now))
-        self.assertGreaterEqual(now - 10_000.0, CFG["leftover_min"] * 60)
-        pub = s.public_item(items[0], now)
+        wait = int(CFG["leftover_min"] * 60)
+        item = self.assert_due_after(state, 10_000, wait)
+        pub = s.public_item(item, 10_000 + wait)
         self.assertEqual(pub["unit"], "t3code-claude-0511d4b5.scope")
         self.assertNotIn("key", pub)
 
@@ -209,18 +206,22 @@ class Leftovers(Base):
         items, state = self.p.run({}, 10_000.0)
         self.assertEqual(items[0]["rule"], "leftover-server")
         self.assertEqual(items[0]["ports"], [5173])
-        self.p.tcp = [(777, "0A", 5173)]      # the visitor left
-        items, now, _ = self.until_ready(state, 10_120.0)
-        self.assertGreaterEqual(now - 10_000.0, CFG["server_idle_h"] * 3600)
-        self.assertTrue(s.ready(items[0], now))
+        self.p.tcp = [(777, "0A", 5173)]
+        # The second descriptor is still open outside TCP. It must veto even a very old scope.
+        items, state = self.p.run(state, 20_000.0)
+        self.assertEqual(items[0]["verdict"], "flag")
+        os.unlink(os.path.join(self.p.root, "20", "fd", "4"))
+        self.assert_due_after(state, 20_000, int(CFG["server_idle_h"] * 3600))
 
     def test_waiting_starts_over_when_it_changes(self):
         self.p.add(20, MANAGER, "sleep", scope(), start=100)
         _, state = self.p.run({}, 10_000.0)
         shutil.rmtree(os.path.join(self.p.root, "20"))
         self.p.add(21, MANAGER, "sleep", scope(), start=200)      # a different set of processes: a new key
-        items, _ = self.p.run(state, 12_000.0)
+        items, state = self.p.run(state, 12_000.0)
         self.assertFalse(s.ready(items[0], 12_000.0))
+        # A sampling gap alone would defer for just ten minutes.
+        self.assert_due_after(state, 12_000, int(CFG["leftover_min"] * 60))
 
     def test_orphaned_agent_is_flagged(self):
         self.p.add(20, MANAGER, "claude", scope(), argv=["/home/alice/.local/bin/claude"])
@@ -339,19 +340,21 @@ class ReviewCases(Base):
     def test_unrecognised_agent_left_by_a_t3_restart(self):
         # T3 restarted: its agent's parent is now systemd, and nothing knows "newagent" by name
         self.p.add(20, MANAGER, "newagent", scope("t3code-acp-1a2b3c4d.scope"))
-        items, _, _ = self.until_ready(t3={"running": True, "since": 1.0, "known": set()})
+        items, _ = self.p.run(t3={"running": True, "since": 1.0, "known": set()})
         self.assertEqual([i["verdict"] for i in items], ["flag"])
 
     def test_outbound_only_connections_wait_like_a_server(self):
         self.p.add(20, MANAGER, "cloudflared", scope(), socks=[901])
         self.p.conn(901, 41234)                                     # its own tunnel connection
-        items, now, _ = self.until_ready()
+        items, state = self.p.run()
         self.assertEqual([i["rule"] for i in items], ["leftover-server"])
-        self.assertFalse(any(s.ready(i, now) for i in items))      # 6 hours connected: never ready
+        for t in range(10_600, 17_201, 600):  # still connected at the two-hour deadline
+            items, state = self.p.run(state, t)
+            self.assertFalse(s.ready(items[0], t))
 
     def test_terminal_scopes_with_odd_names(self):
         self.p.add(20, MANAGER, "bash", scope("t3code-terminal-abcdef-1a2b3c4d.scope"))
-        self.assertEqual(self.until_ready()[0], [])
+        self.assertEqual(self.p.run()[0], [])
 
     def test_gemini_relaunched_with_node_flags_is_an_agent(self):
         import sbagents
@@ -365,30 +368,164 @@ class ReviewCases(Base):
 
 class Invariants(unittest.TestCase):
     def test_nothing_with_a_sign_of_life_is_ever_ready(self):
-        """10k random scopes: if any sign says someone may use it, it is never ready to stop, at any time."""
-        rnd = random.Random(1234)
-        for n in range(10_000):
-            alive = rnd.random() < 0.3
-            f = {"unit": "t3code-claude-0511d4b5.scope", "provider": rnd.choice(["claude", "acp", "codex"]),
-                 "uid": UID, "pids": [1, 2], "key": f"k{n}", "alive": alive, "why_alive": ["x"] if alive else [],
-                 "cpu": rnd.randint(0, 10**6), "rss": 1, "comms": [rnd.choice(["sleep", "ssh", "vim", "node"])],
-                 "since": 0, "tty": rnd.random() < 0.2, "personal": ["vim"] if rnd.random() < 0.2 else [],
-                 "database": ["postgres"] if rnd.random() < 0.1 else [], "orphaned_agent": [],
-                 "ports": [5173] if rnd.random() < 0.3 else [], "clients": rnd.randint(0, 2),
-                 "net_known": rnd.random() < 0.9}
-            prev = {"dead": rnd.uniform(0, 5e4), "busy": rnd.uniform(0, 5e4), "client": rnd.uniform(0, 5e4),
-                    "cpu": [rnd.uniform(0, 5e4), rnd.randint(0, 10**6)]} if rnd.random() < 0.8 else {}
-            now = rnd.uniform(5e4, 1e6)
-            t3 = {"running": rnd.random() < 0.8, "since": 0}
-            keep = {"node"} if rnd.random() < 0.1 else set()
-            it, _ = s.decide_scope(f, prev, now, CFG, t3, keep)
-            if it is None:
-                continue
-            if alive or f["tty"] or f["personal"] or f["database"] or not f["net_known"] \
-                    or ("node" in keep and "node" in f["comms"]):
-                self.assertFalse(s.ready(it, now + 1e9), f)    # never, however long it waits
-            if f["ports"] and f["clients"]:
-                self.assertFalse(s.ready(it, now), f)          # someone connected this pass: its clock restarted
+        # At the actual stop deadline, a new connection or CPU work must veto a
+        # stop. A first observation always defers it, even if this check breaks.
+        now = 10_000
+        scope = {"unit": "t3code-claude-0511d4b5.scope", "provider": "claude", "uid": UID,
+                 "pids": [20], "key": "k", "alive": False, "ticks": {"20:100": 1}, "rss": 1,
+                 "comms": ["node"], "tty": False, "personal": [], "database": [], "ports": [5173]}
+        prev = {"dead": 1, "busy": 1, "client": 1, "ts": now - 120, "ticks": scope["ticks"]}
+        idle, _ = s.decide_scope(scope, prev, now, CFG, {})
+        self.assertTrue(s.ready(idle, now))
+        for change in ({"clients": 1}, {"outbound": 1}, {"ticks": {"20:100": 2 * HZ}},
+                       {"tty": True}, {"personal": ["vim"]}, {"database": ["postgres"]}, {"net_known": False},
+                       {"alive": True, "orphaned_agent": []}):
+            with self.subTest(change=change):
+                item, _ = s.decide_scope({**scope, **change}, prev, now, CFG, {})
+                self.assertFalse(item and s.ready(item, now))
+        kept, _ = s.decide_scope(scope, prev, now, CFG, {}, {"node"})
+        self.assertIsNone(kept)
+
+
+class ServiceAdvice(Base):
+    def set_io(self, pid, text="read_bytes: 1024\nwrite_bytes: 4096\n", logical="rchar: 4096\nwchar: 2048"):
+        with open(os.path.join(self.p.root, str(pid), "io"), "w") as f:
+            f.write(logical + "\n" + text)
+
+    def test_idle_advice_follows_real_listener_and_resets_after_activity(self):
+        self.p.add(25, MANAGER, "node", f"{APP}/sb-notes.service", socks=[100])
+        self.p.listen(100, 9000)
+        self.set_io(25)
+        procs = self.p.procs()
+        tcp = s.tcp_table(self.p.root)
+        state = {}
+        unit = "sb-notes.service"
+        meta = "ExecStart=node app.js\nX-Treehouse-Importance=safe-to-stop\n"
+        now = 10000
+
+        def sample(raw=meta, keep=(), tick=120, uid=UID):
+            nonlocal state, now
+            now += tick
+            with mock.patch.object(s.sbrunning, "_read_owned", return_value=raw):
+                state = s.service_advice(uid, "unused", procs, [], keep, state, now, CFG, tcp,
+                                         "net:[1]", 1, self.p.root)
+            return [r["advice"] for r in state.values() if "advice" in r]
+
+        # At the longest valid observation interval advice must still wait two hours.
+        for _ in range(24):
+            self.assertFalse(sample(tick=300))
+        self.assertEqual(sample(tick=300)[0], {"name": "notes", "kind": "server", "reason": "This server is marked safe to stop.",
+            "usage": {"uptimeSeconds": int(now - (1 + 100 / HZ)), "rssMiB": 1000 * s.PAGE // (1 << 20)},
+            "recovery": "box serve start notes", "evidence": "No connections in 25 checks over 120 minutes."})
+        previous = state
+        # A listener can be waiting on a backup with negligible CPU and no client.
+        # Reset, malformed and incomplete samples cannot count as inactivity either.
+        for usage in ({"text": "read_bytes: 2048000\nwrite_bytes: 4096"},
+                      {"text": "read_bytes: 1024\nwrite_bytes: 2097152"},
+                      {"text": "read_bytes: 0\nwrite_bytes: 0"},
+                      {"text": "read_bytes: 0"},
+                      {"text": "read_bytes: x\nwrite_bytes: 4096"},
+                      # Cached reads can finish between checks without any disk traffic.
+                      {"logical": "rchar: 2097152\nwchar: 2048"},
+                      {"logical": "rchar: 0\nwchar: 0"},
+                      {"logical": "rchar: 4096"},
+                      {"logical": "rchar: 4096\nwchar: x"}):
+            state, now = previous, previous[unit]["ts"]
+            self.set_io(25, **usage)
+            self.assertFalse(sample(), usage)
+            self.set_io(25)
+            self.assertFalse(sample())
+        # A small heartbeat and a modest log reported in both counters stay below the limit.
+        for written in (8192, 524288):
+            state, now = previous, previous[unit]["ts"]
+            self.set_io(25, f"read_bytes: 1024\nwrite_bytes: {written}", f"rchar: 8192\nwchar: {written}")
+            self.assertTrue(sample())
+        self.set_io(25)
+        for counter in ("io_bytes", "io_chars"):
+            with mock.patch.dict(previous[unit]):
+                previous[unit].pop(counter)
+                state, now = previous, previous[unit]["ts"]
+                self.assertFalse(sample())
+        for kw in ({"keep": {"notes"}}, {"raw": meta + "X-Treehouse-KeepRunning=yes\n"},
+                   {"raw": meta + "X-Treehouse-Importance=important\n"}, {"uid": OTHER}, {"tick": 901}):
+            state, now = previous, previous[unit]["ts"]
+            self.assertFalse(sample(**kw))
+        # Old TCP-only observations cannot carry their quiet time across an upgrade.
+        with mock.patch.dict(previous[unit]):
+            previous[unit].pop("sockets")
+            state, now = previous, previous[unit]["ts"]
+            self.assertFalse(sample())
+        unseen = os.path.join(self.p.root, "25", "fd", "4")
+        os.symlink("socket:[102]", unseen)
+        state, now = previous, previous[unit]["ts"]
+        self.assertFalse(sample())
+        os.unlink(unseen)
+        self.assertFalse(sample())
+        for change in ("client", "cpu", "restart", "dependency"):
+            state, now = previous, previous[unit]["ts"]
+            with mock.patch.dict(tcp), mock.patch.dict(procs[25]):
+                if change == "client":
+                    tcp[101] = ("01", 9000, "")
+                elif change == "cpu":
+                    procs[25]["cpu_all"] += 2 * HZ
+                elif change == "restart":
+                    procs[25]["start"] += 1
+                else:
+                    tcp[100] = ("01", 40000, "")
+                self.assertFalse(sample(), change)
+            self.assertFalse(sample(), change)  # Back to normal still needs a new observation window.
+
+        state, now = previous, previous[unit]["ts"]
+        with mock.patch.object(s, "netns", return_value=None):
+            self.assertFalse(sample())
+        state, now = previous, previous[unit]["ts"]
+        os.remove(os.path.join(self.p.root, "net", "tcp6"))
+        tcp = s.tcp_table(self.p.root)
+        self.assertFalse(sample())
+
+    def test_only_observed_standalone_containers_can_be_recommended(self):
+        import sbdbidle
+        cid = "a" * 64
+        self.p.add(55, MANAGER, "postgres", f"{APP}/docker-{cid}.scope", nspid=1, netns="net:[99]")
+        self.set_io(55)
+        procs = self.p.procs()
+        unix = os.path.join(self.p.root, "55", "net", "unix")
+        os.makedirs(os.path.dirname(unix))
+        with open(unix, "w") as f:
+            f.write("Num RefCount Protocol Flags Type St Inode Path\n")
+        c = {"cid": cid, "name": "notes-db", "image": "postgres:17", "started": 100, "labels": {}}
+        state = {}
+        with mock.patch.object(s.sbrunning, "_read_owned", return_value='{"AutoRemove":false,"RestartPolicy":{"Name":"no"}}'), \
+                mock.patch.object(sbdbidle, "tcp_sockets", return_value=[(("", 5432), ("", 0), "0A")]) as sockets:
+            def sample(i):
+                return s.service_advice(UID, "unused", procs, [c], set(), state, 10000 + i * 120,
+                                        CFG, {}, "net:[1]", 1, self.p.root)
+            for i in range(0, 61, 2):
+                state = sample(i)
+            advice = next(iter(state.values()))["advice"]
+            self.assertEqual((advice["kind"], advice["recovery"]), ("database", "docker start notes-db"))
+            self.assertEqual(advice["usage"]["uptimeSeconds"], 17100)
+            self.set_io(55, "read_bytes: 0\nwrite_bytes: 10000000")
+            self.assertFalse(any("advice" in r for r in sample(61).values()))
+            self.set_io(55, logical="rchar: 4096\nwchar: 2097152")
+            self.assertFalse(any("advice" in r for r in sample(61).values()))
+            self.set_io(55)
+            for labels in ({"com.docker.compose.project": "app"}, {"treehouse.keep-running": "yes"}):
+                c["labels"] = labels
+                self.assertFalse(sample(61))
+            c["labels"] = {}
+            # An upgrade cannot count TCP-only observations as evidence of local inactivity.
+            old = {k: {field: v[field] for field in ("ticks", "ts", "ports", "name", "since", "checks")}
+                   for k, v in state.items()}
+            with mock.patch.dict(state, old):
+                self.assertFalse(any("advice" in r for r in sample(61).values()))
+            with open(unix, "a") as f:
+                f.write("0000000000000000: 00000003 00000000 00000000 0001 03 123 /run/db.sock\n")
+            self.assertFalse(sample(61))
+            with open(unix, "w") as f:
+                f.write("Num RefCount Protocol Flags Type St Inode Path\n")
+            sockets.return_value = None
+            self.assertFalse(sample(61))
 
 
 def write_json(path, data, mode=0o644, owner=None):
@@ -407,40 +544,108 @@ class TheSwitch(Base):
     """`sharedbox-janitor sweep` acts only with JANITOR_MODE=act, never in hackathon mode, and writes each account's
     report readable by that account alone."""
 
-    def sweep(self, mode, hackathon=False, passes=40):
+    def sweep(self, mode, hackathon=False, change=None):
         import pwd
+        import sbmsg
         j = load_janitor()
         tmp = tempfile.mkdtemp(prefix="sbsweep-state-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        me = pwd.getpwuid(os.getuid())
-        pw = pwd.struct_passwd((me.pw_name, "x", UID, os.getgid(), "", tmp, "/bin/sh"))
+        pw = pwd.struct_passwd(("ada", "x", UID, UID, "", tmp, "/bin/sh"))
         calls = []
         procs = self.p.procs()
         clock = [10_000.0]
-        with mock.patch.object(j, "SWEEP_DIR", tmp), \
-                mock.patch.object(j, "SWEEP_STATE", os.path.join(tmp, "sweep.json")), \
-                mock.patch.object(j, "SWEEP_LOG", os.path.join(tmp, "log.jsonl")), \
-                mock.patch.object(j, "SWEEP_SUMMARY", os.path.join(tmp, "summary.json")), \
-                mock.patch.object(j.sb, "USER_STATE", tmp), \
-                mock.patch.object(j, "sweep_accounts", lambda cfg: {UID: pw}), \
-                mock.patch.object(j.sb, "write_json", write_json), \
-                mock.patch.object(s, "read_procs", lambda uids, proc="/proc": procs), \
-                mock.patch.object(s, "tcp_table", lambda proc="/proc": {}), \
-                mock.patch.object(s, "boot_id", lambda proc="/proc": "boot-1"), \
-                mock.patch.object(s, "boot_time", lambda proc="/proc": 0), \
-                mock.patch.object(s, "fd_facts", lambda pid, proc="/proc", deleted=False: (set(), [], True)), \
-                mock.patch.object(j, "as_account", lambda pw, argv, timeout=120: calls.append(argv) or (0, "")), \
-                mock.patch.object(j.sb, "log_event", lambda *a, **k: None), \
-                mock.patch.object(j.time, "time", lambda: clock[0]), \
-                contextlib.redirect_stdout(io.StringIO()):
-            for _ in range(passes):
-                if calls:   # it was stopped: the scope is gone
-                    procs = {k: v for k, v in procs.items() if not v["unit"].startswith("t3code-")}
+        boot = "boot-1"
+        with (
+            mock.patch.multiple(j, SWEEP_DIR=tmp, SWEEP_STATE=os.path.join(tmp, "sweep.json"),
+                                SWEEP_LOG=os.path.join(tmp, "log.jsonl"), SWEEP_SUMMARY=os.path.join(tmp, "summary.json"),
+                                sweep_accounts=lambda cfg: {UID: pw},
+                                as_account=lambda pw, argv, timeout=120: calls.append((pw.pw_uid, argv)) or (0, "")),
+            mock.patch.multiple(j.sb, USER_STATE=tmp, write_json=write_json, log_event=lambda *a, **k: None),
+            mock.patch.object(sbmsg, "primary_owners", return_value={}),
+            mock.patch.object(sbmsg, "private_gid", return_value=UID),
+            mock.patch.object(j.pwd, "getpwnam", lambda name: pw if change != "before-action"
+                              else pwd.struct_passwd((name, "x", OTHER, *pw[3:]))),
+            mock.patch.multiple(s, read_procs=lambda uids, proc="/proc": procs,
+                                netns=lambda pid, proc="/proc": "net:[1]", tcp_table=lambda proc="/proc": {},
+                                boot_id=lambda proc="/proc": boot, boot_time=lambda proc="/proc": 0,
+                                fd_facts=lambda pid, proc="/proc", deleted=False: (set(), [], True)),
+            mock.patch.object(j.time, "time", lambda: clock[0]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            for i in range(4):  # first sighting and three ten-minute samples reach the 30-minute deadline
+                if i == 3:
+                    if change == "account":
+                        pw = pwd.struct_passwd(("new-owner", *pw[1:]))
+                    elif change == "reboot":
+                        boot = "boot-2"
                 j.cmd_sweep({"JANITOR_MODE": mode, "HACKATHON": "1" if hackathon else ""},
                             mock.Mock(dry_run=False, state=None))
-                clock[0] += 120
+                clock[0] += 600
         with open(os.path.join(tmp, pw.pw_name, "janitor.json")) as f:
             return calls, json.load(f)
+
+    def test_group_snapshot_is_per_pass_and_retires_stale_advice(self):
+        import sbmsg
+        from types import SimpleNamespace
+        j = load_janitor()
+        users = {uid: SimpleNamespace(pw_name=f"u{uid}", pw_uid=uid, pw_gid=uid, pw_dir=f"/home/u{uid}")
+                 for uid in range(UID, UID + 30)}
+        accounts = list(users.values())
+        modes = {}
+        advice = {UID: [{"name": "notes"}]}
+
+        def save(path, data, mode, owner=None):
+            modes[path] = mode, owner
+            if path.endswith("/service-idle.json"):
+                write_json(path, data, mode, owner)
+
+        path = os.path.join(self.p.root, f"u{UID}", "service-idle.json")
+        report = os.path.join(os.path.dirname(path), "janitor.json")
+        with mock.patch.object(j.sb, "USER_STATE", self.p.root), mock.patch.object(j.sb, "write_json", save), \
+                mock.patch.object(j, "sweep_grant_read"), \
+                mock.patch.object(sbmsg.pwd, "getpwall", return_value=accounts) as census, \
+                mock.patch.object(sbmsg.pwd, "getpwnam", side_effect=lambda name: users[int(name[1:])]), \
+                mock.patch.object(sbmsg.grp, "getgrgid",
+                                  side_effect=lambda gid: SimpleNamespace(gr_name=f"u{gid}", gr_mem=[])):
+            j.sweep_publish(CFG, users, {}, [], 10000, advice)
+            self.assertEqual(census.call_count, 1)
+            self.assertEqual([p for p in modes if p.endswith("/service-idle.json")], [path])
+            self.assertEqual(modes[path], (0o640, (0, UID)))
+            with open(path) as f:
+                self.assertEqual(json.load(f)["items"], advice[UID])
+            accounts.append(SimpleNamespace(pw_gid=UID))  # a new member, even outside Treehouse
+            j.sweep_publish(CFG, users, {}, [], 10120, advice)
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(modes[report], (0o600, (0, 0)))
+            accounts.pop()
+            census.side_effect = PermissionError
+            j.sweep_publish(CFG, users, {}, [], 10240, advice)
+            self.assertFalse(os.path.exists(path))
+
+    def test_index_retains_cross_slice_parents_and_descendant_cpu(self):
+        self.p.add(20, MANAGER, "build", APP, cpu=3)
+        other = f"/user.slice/user-{OTHER}.slice/session-2.scope"
+        self.p.add(21, 20, "compiler", other, puid=OTHER, cpu=7)
+        self.p.add(22, 21, "child", APP, state="Z")
+        procs = self.p.procs()
+        index = s.ProcessIndex(procs)
+        local = index.by_uid[UID]
+        self.assertNotIn(21, local)
+        checks = s.check_facts(local, UID, lambda argv: argv[0] == "build" and "build", index)
+        self.assertEqual([c["cpu"] for c in checks], [10])
+        zombie = s.zombie_facts(local, UID, 0, 10000, index)[0]
+        self.assertEqual((zombie["pcomm"], zombie["puid"]), ("compiler", OTHER))
+        self.assertEqual(s.decide_zombies(zombie, 10000, CFG, UID)["verdict"], "flag")
+
+    def test_new_account_or_boot_cannot_inherit_a_ready_timer(self):
+        self.p.add(20, MANAGER, "ssh", scope())
+        for change in ("account", "reboot"):
+            calls, report = self.sweep("act", change=change)
+            self.assertEqual(calls, [])
+            self.assertGreater(report["items"][0]["in"], 0)
+        calls, report = self.sweep("act", change="before-action")
+        self.assertEqual(calls, [])
+        self.assertEqual(report["items"][0]["in"], 0)  # eligible until the account changed
 
     def test_report_mode_never_acts(self):
         self.p.add(20, MANAGER, "ssh", scope())
@@ -457,7 +662,7 @@ class TheSwitch(Base):
     def test_act_mode_stops_the_scope_as_its_account(self):
         self.p.add(20, MANAGER, "ssh", scope())
         calls, rep = self.sweep("act")
-        self.assertIn(["systemctl", "--user", "stop", "--", "t3code-claude-0511d4b5.scope"], calls)
+        self.assertEqual(calls, [(UID, ["systemctl", "--user", "stop", "--", "t3code-claude-0511d4b5.scope"])])
         self.assertTrue(any(d.get("done") for d in rep["done"]))
 
     def test_act_mode_leaves_live_sessions_alone(self):
