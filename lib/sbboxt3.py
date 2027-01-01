@@ -70,7 +70,9 @@ def t3_db_state():
             day_ago = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 86400))
             try:  # a 'running' turn older than a day is a leftover from a crash
                 running = bool(con.execute(
-                    "SELECT 1 FROM orchestration_v2_projection_provider_turns WHERE status = 'running' "
+                    # The IN predicate selects T3's live-turn partial index. Keep the narrower status check.
+                    "SELECT 1 FROM orchestration_v2_projection_provider_turns "
+                    "WHERE status IN ('starting','running','waiting') AND status = 'running' "
                     "AND completed_at IS NULL AND started_at > ? LIMIT 1", (day_ago,)).fetchone())
             except sqlite3.Error:
                 pass

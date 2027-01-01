@@ -1160,13 +1160,21 @@ def read_cgroup(path):
     }
 
 
-def read_psi(kind):
-    """{'some': avg60, 'full': avg60} from /proc/pressure/<kind>."""
+def read_psi(kind, *, include_recent=False):
+    """Read avg60 from /proc/pressure/<kind>. Include recent stalls by taking the larger of avg10 and avg60."""
     out = {}
     for line in (_read(f"/proc/pressure/{kind}") or "").splitlines():
         parts = line.split()
-        vals = dict(p.split("=") for p in parts[1:])
-        out[parts[0]] = float(vals.get("avg60", 0))
+        if not parts:
+            continue
+        vals = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+        for window in (("avg60", "avg10") if include_recent else ("avg60",)):
+            try:
+                value = float(vals.get(window, 0))
+            except ValueError:
+                continue
+            if 0 <= value <= 100:
+                out[parts[0]] = max(out.get(parts[0], 0), value)
     return out
 
 
