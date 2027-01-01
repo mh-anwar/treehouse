@@ -171,6 +171,7 @@ def drives(lsblk_json):
                     "size": int(dev.get("size") or 0), "kind": kind,
                     **({"fstype": own["fstype"], "uuid": own.get("uuid", ""), "mounts": own.get("mounts", [])}
                        if own.get("fstype") else {}),
+                    "unused": "pttype" in dev and not (parts or own.get("fstype") or own.get("mounts") or dev.get("pttype")),
                     "parts": parts[:24]})
     return out[:16]
 
@@ -184,6 +185,8 @@ def smart(dev, out_text):
     for key, pat in (("wear", r"Percentage Used:\s+(\d+)%"), ("hours", r"Power On Hours:\s+([\d,]+)"),
                      ("hours", r"Power_On_Hours\s+\S+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)"),
                      ("media_errors", r"Media and Data Integrity Errors:\s+([\d,]+)"),
+                     ("pending", r"Current_Pending_Sector(?:\s+\S+){7}\s+(\d+)"),
+                     ("uncorrectable", r"Offline_Uncorrectable(?:\s+\S+){7}\s+(\d+)"),
                      ("reallocated", r"Reallocated_Sector_Ct\s+\S+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\d+)")):
         m = re.search(pat, out_text or "")
         if m and key not in r:
@@ -303,6 +306,83 @@ def usb_wifi_history(saved, found=None, now=None):
             if changed or not old or now - old["last_seen"] >= SLOW_EVERY:
                 entries[model, mac] = {"usb": model, "mac": mac, "last_seen": now, "in_sample": True}
     return sorted(entries.values(), key=lambda x: (-x["last_seen"], x["usb"], x["mac"]))[:MAX_USB_WIFI]
+
+
+def remember_drives(rec, saved):
+    """Retain only the last positive observation of a removed drive. Never copy partitions or labels."""
+    if not isinstance(saved, dict) or saved.get("machine") != rec.get("machine"):
+        return
+    present = {drive_id(d) for d in rec["drives"]}
+    old = {}
+    for d in saved.get("drives", []) + saved.get("past_drives", []):
+        key = drive_id(d)
+        if key and key not in present and key not in old:
+            old[key] = {k: d[k] for k in ("kind", "model", "serial", "size", "smart", "unused") if k in d}
+            old[key]["last_seen"] = d.get("last_seen", saved.get("ts"))
+    if old:
+        rec["past_drives"] = list(old.values())[:16]
+        while rec["past_drives"] and len(json.dumps(rec)) > MAX_RECORD_BYTES:
+            rec["past_drives"].pop()
+        if not rec["past_drives"]:
+            del rec["past_drives"]
+
+
+def drive_id(d):
+    serial, model = d.get("serial"), d.get("model")
+    if (isinstance(serial, str) and len(serial) >= 4 and len(set(serial)) > 1
+            and isinstance(model, str) and model and type(d.get("size")) is int and 0 < d["size"] < 2**64):
+        return model, serial, d["size"]
+
+
+def drive_warning(d):
+    h = d.get("smart") or {}
+    if h.get("health") and h["health"] not in ("OK", "PASSED"):
+        return "failed its health check"
+    if any(_num(h.get(k)) > 0 for k in ("media_errors", "reallocated", "pending", "uncorrectable")):
+        return "reported damaged sectors"
+    if _num(h.get("wear")) >= 90:
+        return f"{h['wear']}% worn"
+    return ""
+
+
+def drive_sightings(doc, now):
+    """A tie or a conflicting serial is never a reason to suggest pulling a drive."""
+    latest = {}
+    for machine, m in sorted(doc["machines"].items()):
+        rec = m.get("record") or {}
+        for d in rec.get("drives", []) + rec.get("past_drives", []):
+            key, ts = drive_id(d), d.get("last_seen", rec.get("ts"))
+            if not key or type(ts) is not int or not 0 < ts <= now:
+                continue
+            prior = latest.get(key)
+            if not prior or ts > prior[0]:
+                latest[key] = ts, machine, d
+            elif ts == prior[0] and prior[1] != machine:
+                latest[key] = ts, prior[1] + ", " + machine, dict(d, unused=False)
+    return sorted(latest.values(), key=lambda row: -row[0])
+
+
+def drive_label(d):
+    return f"{d.get('model') or d.get('dev')} ({size(d.get('size'))}, serial ending {str(d.get('serial') or '')[-6:]})"
+
+
+def replacement(doc, name, now):
+    """Only suggest checking an apparently unused, healthy drive of the right class and capacity."""
+    if not isinstance(doc, dict) or doc.get("owner") is not True:
+        return ""
+    rec = ((doc.get("machines") or {}).get(name) or {}).get("record") or {}
+    bad = [d for d in rec.get("drives", []) if drive_warning(d)]
+    if len(bad) != 1 or not drive_id(bad[0]):
+        return ""
+    target = bad[0]
+    for ts, where, d in drive_sightings(doc, now):
+        if (d.get("unused") is True and d.get("kind") in ("SSD", "hard disk", "NVMe")
+                and d.get("kind") == target.get("kind") and d["size"] >= target["size"]
+                and drive_id(d) != drive_id(target) and not drive_warning(d)
+                and (d.get("smart") or {}).get("health") in ("OK", "PASSED")):
+            return (f"Before buying a replacement for {drive_label(target)}, check {drive_label(d)}, "
+                    f"last seen on {where} at {when(ts)}. Verify fit, health and contents before use.")
+    return ""
 
 
 def usb_wifi_lines(doc, now, machine=None):
@@ -476,6 +556,7 @@ def public_copy(rec):
 _FLAT = dict
 _SHAPE = {
     "about": _FLAT, "hardware": _FLAT,
+    "past_drives": [{"smart": _FLAT}],
     "drives": [{"smart": _FLAT, "mounts": [str], "parts": [{"mounts": [str]}]}],
     "mounts": [_FLAT], "fstab": [_FLAT],
     "boot": {"grub": _FLAT, "initrd": [{"waits": [str], "missing": [str]}], "efi": [str]},
@@ -572,7 +653,7 @@ def view(rec, account, owner):
         i.pop("mac", None)
     net.pop("wifi_ssid", None)
     net.pop("wake_mac", None)
-    for k in ("fstab", "devices", "key", "usb_wifi"):
+    for k in ("fstab", "devices", "key", "usb_wifi", "past_drives"):
         r.pop(k, None)
     acc = r.get("access") or {}
     acc.pop("host_keys", None)
@@ -777,6 +858,13 @@ def render(doc, name, now=None, account=""):
         L += ["", "## Bring it back", ""]
         others = [n for n in doc.get("machines") or {} if n != name]
         L += [f"{i}. {s}" for i, s in enumerate(recovery(rec, others, stale), 1)]
+        cards = usb_wifi_lines(doc, now)
+        if cards:
+            L += ["", "If the connection failed, try a cable or check this adapter. Leave it in place if another machine needs it.",
+                  cards[0]]
+    hint = replacement(doc, name, now)
+    if hint:
+        L += ["", hint]
     L += ["", "## Hardware", ""]
     line = " ".join(x for x in (hw.get("vendor"), hw.get("model")) if x) or "unknown"
     L.append(f"- {line}" + (f" ({hw['chassis']})" if hw.get("chassis") else "")
@@ -927,6 +1015,15 @@ def summary(doc, now=None):
     for lp in laptops_of(doc):
         L.append(f"- laptop {lp['name']} ({lp['account']}): reported {ago(lp.get('ts'), now)}")
     L.extend(usb_wifi_lines(doc, now))
+    if doc.get("owner") is True:
+        for ts, where, d in drive_sightings(doc, now):
+            note = drive_warning(d) or ("no partitions or filesystem detected" if d.get("unused") is True else "")
+            if note or "last_seen" in d:
+                L.append(f"- {drive_label(d)} last seen on {where} at {when(ts)}" + (f", {note}" if note else ""))
+        for name in sorted(doc["machines"]):
+            hint = replacement(doc, name, now)
+            if hint:
+                L.append(f"- {name}: {hint}")
     return "\n".join(L)
 
 
@@ -958,7 +1055,7 @@ def collect_slow(drive_list, boot_dir="/boot", run=_run, run_rc=_run_rc):
 def slow_key(boot_dir="/boot"):
     """Changes when a startup file or the drives change, so a kernel update or a new drive refreshes at once."""
     parts = []
-    for d in (boot_dir, "/dev/disk/by-uuid"):
+    for d in (boot_dir, "/dev/disk/by-uuid", "/dev/disk/by-id"):
         try:
             for f in sorted(os.listdir(d)):
                 parts.append(f"{f}:{int(os.lstat(os.path.join(d, f)).st_mtime)}")
@@ -1030,17 +1127,21 @@ def collect(sb, cfg, me, role, state_dir, extra=None, now=None):
     about["version"] = clean(upd.get("version") if upd.get("version") and upd.get("commit_full") == runs else runs[:12], 40)
     hw = hardware(cpuinfo=_read("/proc/cpuinfo", 1 << 20), meminfo=_read("/proc/meminfo", 8192))
     dl = drives(_run(["lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,ROTA,FSTYPE,UUID,PARTUUID,"
-                                                 "LABEL,MOUNTPOINTS"]))
+                                                 "LABEL,MOUNTPOINTS,PTTYPE"]))
     slow_path = os.path.join(state_dir, REL, "slow.json")
     slow = sb.read_json(slow_path, {}) or {}
-    key = slow_key()
+    identities = {d["dev"]: drive_id(d) for d in dl if drive_id(d)}
+    key = slow_key() + digest(identities)
     if not isinstance(slow, dict):
         slow = {}
     if slow.get("key") != key or now - _num(slow.get("ts")) > SLOW_EVERY:
         fresh = collect_slow(dl)
         old = slow.get("smart") if isinstance(slow.get("smart"), dict) else {}
-        devs = {d["dev"] for d in dl}  # a sleeping drive keeps its last health
-        fresh["smart"] = {**{k: v for k, v in old.items() if k in devs}, **fresh["smart"]}
+        # /dev/sdb can be a different disk after a swap. Only retain a sleeping disk's own health.
+        prior = slow.get("identities") or {}
+        fresh["identities"] = {dev: list(k) for dev, k in identities.items()}
+        fresh["smart"] = {**{dev: old[dev] for dev, k in fresh["identities"].items()
+                             if dev in old and prior.get(dev) == k}, **fresh["smart"]}
         slow = {"key": key, "ts": int(now), **fresh}
         os.makedirs(os.path.dirname(slow_path), mode=0o755, exist_ok=True)
         sb.write_json(slow_path, slow, mode=0o600)

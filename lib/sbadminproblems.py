@@ -109,6 +109,15 @@ def tell_owner(cfg, req, now=None):
             if on == sbfed.self_name(sb.boxes(cfg), sb.tailscale_ip4(), socket.gethostname()):
                 link = sbwarn.sign_in_link()
         title, text = sbproblems.plain(kind, on, str(req.get("why") or ""), link, own_server)
+        if kind in ("disk-errors", "disk-health"):
+            import sbrecord
+            try:
+                doc = sb.read_json(sbrecord.view_path(sb.STATE_DIR, own.pw_name), {})
+                hint = sbrecord.replacement(doc, on, now)
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                hint = ""  # an incomplete record must never suppress the warning
+            if hint:
+                text += " " + hint
         sbmsg.deliver_system(own.pw_name, title[:60], {"context": text, "via": "problems", "problem": key[:6]}, level="high",
                              as_root=os.geteuid() == 0)
         asked[key] = now

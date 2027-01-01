@@ -150,6 +150,15 @@ The adapter carries no setup answers. Prepare and approve a new plan for each ma
 `--wifi` on each one that needs Wi-Fi. Use a fresh one-time Tailscale key for unattended setup and
 a fresh joining code if using one. A stick whose answers were cleared asks questions on the next PC.
 
+## Finding a spare
+
+On any linked machine, use the owner account and run `box record`. It lists the most recent sightings
+of USB Wi-Fi adapters and removed drives, including wear warnings. `box record NAME` shows installed
+hardware and, if the machine has stopped answering, an adapter to check. If one drive reports trouble,
+the record and owner disk alert can suggest a healthy drive of the same kind with enough room and no
+detected partitions or filesystem. A sighting does not prove a part is free or a drive is blank.
+Check the fit, contents and current health first. Never unplug a working machine's only connection.
+
 ## Choosing the installation drive
 
 A named drive must match exactly one eligible disk, including at the final check. The full model must match
