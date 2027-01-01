@@ -405,17 +405,34 @@ class ThreadSuccessorProtocol(unittest.TestCase):
             rows = sbrouterusage.read_state(home)["subs"]["claude-1"]["refusal_state"]["out"]
             self.assertEqual([(r["scope"], r["until"]) for r in rows], [("model", now + 3600), ("account", now + 3600)])
 
-    def test_short_limit_left_to_t3_dead_account_switches_and_idempotent(self):
+    def test_short_or_expired_limits_never_move_threads_or_start_another_wait(self):
+        failed = sbroutermoves._iso_ts("2026-12-22T20:00:00Z")
+        reset = failed + 4 * 3600 + 18 * 60
+        pool_error = {"class": "usage_limit", "code": "api_error_429", "resetAt": reset,
+                      "message": "All credentials for model claude-opus-4 are cooling down"}
+        for now, failure, waiting in ((reset - 600, pool_error, True), (reset, pool_error, False),
+                                      (reset + 60, pool_error, False), (failed + 3601, dict(pool_error, resetAt=None), False),
+                                      (failed + 300, {"class": "provider_error", "code": "api_error_429"}, True)):
+            with self.subTest(now=now, failure=failure), tempfile.TemporaryDirectory() as home, \
+                    unittest.mock.patch.dict(os.environ, T3CODE_HOME=os.path.join(home, ".t3")):
+                self._make_db(home, failure)
+                pool = sub("claude-1", 0.5, 48, billing="proxy")
+                other = sub("claude-2", 0.9, 96)
+                sbrouterusage.save_state(home, {"subs": {"claude-1": pool, "claude-2": other}})
+                run = unittest.mock.Mock(return_value=(0, {"threadId": "unexpected"}, ""))
+                result = sbroutermoves.tick(home, {"ROUTER_SUCCESSOR": "on"}, now, t3_exec=run)
+                self.assertTrue(result["ok"])
+                run.assert_not_called()
+                self.assertEqual([r["action"] for r in result["results"]], ["wait_t3"] if waiting else [])
+                for plans in (sbrouterusage.read_state(home)["subs"], sbrouterusage.summary_for_peer(home, now=now)):
+                    self.assertEqual(sbrouter.refusal_state(plans["claude-1"], now, "claude-opus-4")[0], "ok")
+
+    def test_dead_account_switches_and_idempotent(self):
         with tempfile.TemporaryDirectory() as home:
             old = os.environ.get("T3CODE_HOME")
             os.environ["T3CODE_HOME"] = os.path.join(home, ".t3")
             try:
                 now = sbroutermoves._iso_ts("2026-12-22T20:05:00Z")
-                # Short limit (< 20 min) -> wait_t3
-                c_short = sbroutermoves.classify_failure(
-                    {"class": "usage_limit", "code": "api_error_429", "resetAt": "2026-12-22T20:15:00Z"}, now)
-                self.assertEqual(c_short["action"], "wait_t3")
-
                 # Dead account (403 plan ended)
                 self._make_db(home, {"class": "provider_error", "code": "api_error_403",
                                      "message": "Your plan has ended or payment is past due"})

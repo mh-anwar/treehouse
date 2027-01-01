@@ -43,10 +43,10 @@ class Rooms:
         self.sb, self.multi, self.me, self.peers = sb, sbmulti, me, peers
         cfg = sb.load_config()
         self.speeds, self.port = sbmulti.speeds(cfg), cfg.get("WEB_PORT", "8090")
-        self.asked, self.others = 0.0, {}
+        self.asked, self.others, self.wifi = 0.0, {}, False
 
     def here(self):
-        return self.multi.score(self.multi.local_summary(self.sb, self.me), self.speeds.get(self.me, 1.0))
+        return self.multi.score(self.multi.local_summary(self.sb, self.me), self.speeds.get(self.me, 1.0), local=True)
 
     def all(self):
         if time.time() - self.asked > KEEP_S:
@@ -59,8 +59,16 @@ class Rooms:
                 t.start()
             for t in ts:
                 t.join(ASK_S + 0.5)
-            self.others = {n: self.multi.score(d, self.speeds.get(n, 1.0)) for n, d in dict(got).items()
-                           if d and not nr.low_disk(d)}
+            source = {"link": self.multi.local_link()}
+            self.wifi = self.multi.link_kind(source) == "wifi"
+            self.others = {}
+            for n, d in dict(got).items():
+                if not d or d.get("nix_defer") is True or self.multi.transfer_reason(source, d, bulk=False):
+                    continue
+                # A cable may have come or gone since the signed roster was published.
+                if self.multi.link_kind(d) != "unknown":
+                    self.peers[n]["wifi"] = self.multi.link_kind(d) == "wifi"
+                self.others[n] = self.multi.score(d, self.speeds.get(n, 1.0))
             self.asked = time.time()
         return dict(self.others, **{self.me: self.here()})
 
@@ -121,7 +129,7 @@ def main():
     if not builders or not peers or not me:              # `--builders ''`, or no other machine
         say("# decline-permanently")
         return 0
-    jobs, rooms, wifi = nr.Jobs(), None, nr.on_wifi()
+    jobs, rooms = nr.Jobs(), None
     while True:
         try:
             if wire.string() != "try":
@@ -144,7 +152,7 @@ def main():
 
                     def hand_out(st, free=free, targets=targets):
                         now = time.time()
-                        m = nr.choose(job, me, free, targets, st["jobs"], now, system, features, st["lost"], wifi)
+                        m = nr.choose(job, me, free, targets, st["jobs"], now, system, features, st["lost"], rooms.wifi)
                         st["jobs"].append({"m": m or me, "cores": job["cores"], "t": now, "pid": os.getpid() if m else 0})
                         return m
                     name, proc = place(jobs, hand_out, argv, settings, targets, asked)
@@ -174,7 +182,7 @@ def main():
 
             def anywhere(st, targets=targets):
                 free, now = dict(rooms.all(), **{me: 0.0}), time.time()
-                m = nr.choose(dict(job, small=False), me, free, targets, st["jobs"], now, system, features, st["lost"], wifi)
+                m = nr.choose(dict(job, small=False), me, free, targets, st["jobs"], now, system, features, st["lost"], rooms.wifi)
                 if m:
                     st["jobs"].append({"m": m, "cores": job["cores"], "t": now, "pid": os.getpid()})
                 return m

@@ -299,12 +299,15 @@ def provider_instances(home, proc_env=None):
         driver = str(v.get("driver") or "")
         if driver not in ("claudeAgent", "codex", "antigravity"):
             continue
-        hp = str(v.get("homePath") or "").strip()
-        exp_hp = os.path.expanduser(hp) if hp else ""
         env_map = {}
         for e in v.get("environment") or []:
             if isinstance(e, dict) and e.get("name"):
                 env_map[str(e["name"])] = str(e.get("value") or "")
+        # Usage and account fingerprints must read the same profile as the provider and the billing check.
+        env_key = {"codex": "CODEX_HOME", "claudeAgent": "CLAUDE_CONFIG_DIR", "antigravity": "ANTIGRAVITY_HOME"}[driver]
+        inherited = proc_env if proc_env is not None else os.environ
+        hp = str(v.get("homePath") or "").strip() or str(env_map.get(env_key, inherited.get(env_key)) or "").strip()
+        exp_hp = os.path.expanduser(hp) if hp else ""
         billing = detect_billing(driver, home, home_path=exp_hp, env_map=env_map, proc_env=proc_env)
         out[sid] = {"id": sid, "driver": driver, "label": str(v.get("displayName") or sid),
                     "home_path": exp_hp, "env_names": sorted(env_map), "billing": billing}

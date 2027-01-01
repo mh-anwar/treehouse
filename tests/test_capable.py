@@ -184,6 +184,79 @@ class Start(unittest.TestCase):
 
     # ---- filter first, score after
 
+    def test_link_quality_and_large_transfers_in_explanations_and_starts(self):
+        with self.assertRaises(c.Unclear):
+            c.parse(block(transfer="sometimes"))
+        for data, why in (({"wifi": True}, "Wi-Fi"), ({"link": {"kind": "wired", "at": 800}}, "out of date"),
+                          ({"reply_ms": 600}, "slowly"), ({"disk_free_b": 1 << 30}, "disk space")):
+            self.again()
+            w = World()
+            w.data["oakbox"].update(data)
+            e, _ = self.go(w, text=block(transfer="large"))
+            self.assertEqual(e["to"], "elmbox")
+            self.assertIn(why, e["rejected"]["oakbox"])
+            with mock.patch.object(p.time, "time", return_value=1000.0):
+                result = p.explain(w, c.needs(shell=True), base.ROOT)
+            self.assertEqual(result["to"], "elmbox")
+        self.again()
+        w = World()
+        w.data["oakbox"]["wifi"] = True
+        w.said["oakbox"]["project"] = ""
+        self.assertEqual(self.to(w), "elmbox")
+        self.assertFalse(w.jobs)
+
+    def test_large_transfer_refused_when_here_is_full_and_no_peer_has_a_suitable_link(self):
+        for hot, load, reason in ((True, 0, "past its limits"), (False, 8, "no room")):
+            with self.subTest(hot=hot, load=load):
+                self.again()
+                w = World(hot=hot)
+                w.data["birchbox"].update(load1=load, load5=load)
+                w.data["oakbox"]["link"] = {"kind": "wired", "at": 909}
+                w.data["elmbox"]["wifi"] = True
+                with mock.patch.object(p.time, "time", return_value=1000.0):
+                    result = p.explain(w, c.needs(transfer="large"), base.ROOT)
+                e, out = self.go(w, text=block(transfer="large"))
+                self.assertEqual((result["to"], e["to"], self.rows()), ("", "", []))
+                self.assertEqual(result["summary"]["refused"], 3)
+                self.assertEqual(out["permissionDecision"], "deny")
+                self.assertIn("out of date", e["rejected"]["oakbox"])
+                self.assertIn("Wi-Fi", e["rejected"]["elmbox"])
+                self.assertIn(reason, e["rejected"]["birchbox"])
+                self.assertIn(reason, out["permissionDecisionReason"])
+                self.assertFalse(w.jobs)
+                w.data["oakbox"]["link"]["at"] = 1001
+                self.assertEqual(self.to(w, now=1001, text=block(transfer="large")), "oakbox")
+
+    def test_missing_pressure_readings_do_not_hide_a_known_limit(self):
+        w = World()
+        w.data["oakbox"] = {"ncpu": 24, "load1": 1, "psi_mem": 12}
+        e, _ = self.go(w, text=block(transfer="large"))
+        self.assertEqual(e["to"], "elmbox")
+        self.assertIn("past its limits", e["rejected"]["oakbox"])
+        self.again()
+        w.cfg = {"BALANCE_MEM_PSI": "0"}
+        self.assertEqual(self.to(w, text=block(transfer="large")), "oakbox")
+
+    def test_large_transfer_respects_explicit_placement_on_wifi(self):
+        w = World(hot=True)
+        w.data["oakbox"]["wifi"] = True
+        e, out = self.go(w, text=block(transfer="large"), target={"environmentId": "e-oak"})
+        self.assertEqual((e["to"], out["updatedInput"]["target"], w.asks), ("oakbox", {"environmentId": "e-oak"}, []))
+
+    def test_auto_never_relies_on_cached_matching_billing_or_guessed_allowances(self):
+        w = World(cfg={"ROUTER": "1"})
+        for said in w.said.values():
+            said["sign_ins"]["claudeAgent"]["allowance"] = "a" * 16
+        self.assertEqual(self.to(w), "oakbox")
+        for i, mismatch in enumerate((dict(allowance="b" * 16), dict(allowance=""), dict(allowance="invalid"), dict(billing="proxy"))):
+            w.said["oakbox"]["sign_ins"]["claudeAgent"] = sign_in(**mismatch)
+            e, out = self.go(w, text=block() + str(i), now=1001 + i)
+            self.assertIn("same account", e["rejected"]["oakbox"])
+            self.assertNotIn("b" * 16, json.dumps([e, out]))
+            self.assertNotEqual(e["to"], "oakbox")
+        w.said["birchbox"]["sign_ins"] = {}
+        self.assertFalse(self.to(w, text=block() + "missing"))
+
     def test_the_fastest_machine_loses_when_it_cant_run_it(self):
         def broken(**kw):
             w = World()
@@ -293,6 +366,7 @@ class Start(unittest.TestCase):
         e, out = self.go(w, text=block(tools="node"))
         text = out["permissionDecisionReason"]
         self.assertEqual((e["to"], out["permissionDecision"], self.rows()), ("", "deny", []))
+        self.assertIn("refused", p.report_text({**p.report(w), "decisions": [e]}))
         for want in ("birchbox (here): node isn't installed", "oakbox: node isn't installed", "elmbox: not known", "make the call again"):
             self.assertIn(want, text)
         e, out = self.go(w, text=block(tools="node"))        # it insists, and that start counts like any other
@@ -774,8 +848,12 @@ class Start(unittest.TestCase):
 
     def test_two_machines_on_one_allowance_dont_double_it(self):
         w = World(cfg={"ROUTER": "1"})
-        for n, left, resets in (("birchbox", 0.12, 90000), ("oakbox", 0.12, 90000), ("elmbox", 0.9, 50000)):
-            w.said[n]["sign_ins"]["claudeAgent"]["plan"] = plan(left, resets)
+        for n in ("birchbox", "oakbox"):
+            w.said[n]["sign_ins"]["claudeAgent"] = sign_in(allowance="a" * 16, plan=plan(0.12, 90000))
+        # The other plan must be known here too before Auto can pick it on elmbox.
+        w.said["elmbox"]["sign_ins"] = {}
+        for n in ("birchbox", "elmbox"):
+            w.said[n]["sign_ins"]["second"] = sign_in(allowance="b" * 16, plan=plan(0.9, 50000))
         got = [self.to(w, text=block(project=SHOP) + str(i)) for i in range(4)]
         self.assertEqual(got[0], "oakbox")                   # room for one more on the shared plan...
         self.assertEqual(got[-1], "elmbox")                  # ...and not for another, on either machine that uses it
@@ -916,7 +994,7 @@ class Start(unittest.TestCase):
                 {"kind": "week", "left": left, "resets_at": 90000, "read_at": 990}]}
         sbrouterusage.save_state(w.home, {"subs": subs})
         with mock.patch.object(p, "ready_logins", return_value={"work": "claudeAgent", "spare": "claudeAgent"}):
-            for text, sid in ((block(), "spare"), (block(provider="work"), None), (block(provider="claude"), "spare")):
+            for text, sid in ((block(), "spare"), (block(provider="work"), "work"), (block(provider="claude"), "spare")):
                 for stays in ("", " Run it on this machine"):
                     self.again()
                     _, out = self.go(w, text=text + stays)
@@ -946,7 +1024,8 @@ class Start(unittest.TestCase):
     def test_the_router_may_take_another_sign_in_but_never_a_forbidden_one(self):
         w = World(cfg={"ROUTER": "1"})
         for d in w.said.values():
-            d["sign_ins"]["second"] = sign_in()
+            d["sign_ins"]["second"] = sign_in(allowance="b" * 16)
+            d["sign_ins"]["claudeAgent"]["allowance"] = "c" * 16
         first = w.said["oakbox"]["sign_ins"]["claudeAgent"]
         first["paused"] = {"until": 5000, "at": 900}
         first["allowance"] = "a" * 16

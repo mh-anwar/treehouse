@@ -51,7 +51,8 @@ score(s)    = lasts(s, longest_window) / max(time_until_reset_longest, 1 h)
 A background tick scans T3's read-only database for threads whose latest run failed:
 
 - **Short limits (< 20 min)** are left to T3's built-in retry so the existing prompt cache is preserved instead of
-  throwing away cached context.
+  throwing away cached context. An expired reset never starts a new hold or an automatic handoff.
+  Without a reset time, the one-hour estimate starts when the request failed, even if the first scan is later.
 - **Long limits (>= 20 min)** wait 2 minutes, then report (default) or continue on another flat-rate subscription
   when `box router successor on` is enabled. Behind a proxy, the model can select one account. The router records
   a quota refusal against that model on this machine and linked machines. On upgrade the next pass narrows an
@@ -77,7 +78,8 @@ planned restart off. A wrong call-off is far worse than a missed one, and the ru
 
 - **What is used up.** Every run that ended on a usage limit in the last 8 days, until its reset time. For a direct sign-in the
   whole account; only the refused model behind a proxy (the model decides which account is asked), when the message names a model, or
-  when another model worked on that sign-in since. A later turn of the same model that worked ends it. A usage reading counts from
+  when another model worked on that sign-in since. The start notice and `box paused` use the same scope.
+  A sibling's start leaves the pinned model's wait intact. A later turn of the same model that worked ends it. A usage reading counts from
   the moment it was taken, and a turn that worked after it beats it. A limit belongs to the account it happened on: when a
   sign-in changes hands, what was known about it ends, and one from before treehouse knew the account is reported without its hash.
   A limit in the minutes between the change and the next look is missed. Kept in `~/.sharedbox/pauses.json` (0600).

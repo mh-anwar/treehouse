@@ -369,6 +369,20 @@ class NotStarted(Base):
         self.assertIn("another provider", note)
         self.assertEqual(sbpause.start_note(m.home, "parent", "codex", "", NOW), "")
 
+    def test_a_sibling_start_neither_inherits_nor_clears_the_pool_wait(self):
+        m = self.machine(proxy="http://127.0.0.1:8317")
+        pinned = "pro/claude-opus-5-6"
+        reset = NOW + 4 * H + 18 * 60
+        m.delegate("limited", inst="pool", model=pinned, at=NOW - 900, reset=reset, armed=False)
+        for name, model in (("retry", pinned), ("sibling", "all")):
+            m.delegate(name, inst="pool", model=model, at=NOW - 600, status="starting")
+        self.assertEqual(sbpause.start_note(m.home, "parent", "pool", "all", NOW), "")
+        self.assertIn(pinned, sbpause.start_note(m.home, "parent", "pool", pinned, NOW))
+        self.assertEqual([w["thread"] for w in sbpause.overview(m.home, NOW)["held"]], ["retry"])
+        m.run("sibling", "completed", NOW - 300, n=2, inst="pool", model="all")
+        self.assertEqual([w["thread"] for w in sbpause.overview(m.home, NOW)["held"]], ["retry"])
+        self.assertFalse(sbpause.overview(m.home, reset)["held"])
+
     def test_a_delegate_that_started_since_proves_t3_holds_nothing(self):
         m = self.machine()
         m.delegate("child", armed=False)
@@ -787,6 +801,27 @@ class Readings(Base):
     def account(self, m, uuid):
         with open(os.path.join(m.home, ".claude.json"), "w") as f:
             json.dump({"oauthAccount": {"accountUuid": uuid}}, f)
+
+    def test_profile_overrides_never_borrow_the_default_fingerprint(self):
+        m = self.machine(account="default")
+        profile = os.path.join(m.home, "second")
+        os.mkdir(profile)
+        instances = {}
+        for driver, variable in (("codex", "CODEX_HOME"), ("claudeAgent", "CLAUDE_CONFIG_DIR")):
+            instances[driver + "-profile"] = {"driver": driver, "environment": [{"name": variable, "value": profile}]}
+        instances["override"] = {"driver": "claudeAgent", "environment": [{"name": "CLAUDE_CODE_OAUTH_TOKEN", "value": "example"}]}
+        with open(os.path.join(m.home, ".t3", "userdata", "settings.json"), "w") as f:
+            json.dump({"providerInstances": instances}, f)
+        with open(os.path.join(profile, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": {"accountUuid": "second"}}, f)
+        with open(os.path.join(profile, "auth.json"), "w") as f:
+            json.dump({"tokens": {"account_id": "second", "access_token": "example"}}, f)
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(sbpause.allowance(m.home, "override"), "")
+            for driver in ("codex", "claudeAgent"):
+                expected = sbpause._hash("allowance " + driver, "second")
+                self.assertEqual(sbpause.allowance(m.home, driver + "-profile"), expected)
+                self.assertNotEqual(sbpause.allowance(m.home, driver), expected)
 
     def test_a_limit_stays_with_its_account(self):
         m = self.machine(account="ada")

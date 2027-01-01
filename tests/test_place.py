@@ -199,10 +199,31 @@ class Place(unittest.TestCase):
         self.stays("no recent sign-in check", FakeWorld(), target={"model": "big-model"})
         self.assertEqual(self.go(task="another")[0]["to"], "oakbox")
 
-    def test_router_does_not_substitute_an_incompatible_provider(self):
+    def auto_world(self):
         w = self.verified()
         w.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
         w.cfg = {"ROUTER": "1"}
+        w.signs = {n: {"claudeAgent": {"driver": "claudeAgent", "billing": "subscription", "never": False,
+                                      "allowance": "a" * 16}} for n in w.boxes}
+        w.check = lambda names, q, wait: {n: {"v": 1, "sign_ins": w.signs[n]} for n in names}
+        return w
+
+    def test_auto_rechecks_an_inherited_sign_in_and_binds_it(self):
+        w = self.auto_world()
+        w.signs["oakbox"]["claudeAgent"]["allowance"] = "b" * 16
+        e, out = self.go(w)
+        self.assertEqual(e["to"], "elmbox")
+        self.assertEqual(out["updatedInput"]["target"]["providerInstanceId"], "claudeAgent")
+        self.assertNotIn("b" * 16, json.dumps([e, out]))
+        del w.signs["elmbox"]["claudeAgent"]["allowance"]
+        self.stays("same account", w, task="second")
+        w.signs["oakbox"]["claudeAgent"]["allowance"] = "a" * 16
+        self.assertEqual(self.go(w, task="third")[0]["to"], "oakbox")
+
+    def test_router_does_not_substitute_an_incompatible_provider(self):
+        w = self.auto_world()
+        for signs in w.signs.values():
+            signs["second"] = {**signs["claudeAgent"], "allowance": "c" * 16}
         for info in w.info.values():
             info["ready"]["second"] = "claudeAgent"
             info["billing"]["second"] = "subscription"
@@ -212,7 +233,34 @@ class Place(unittest.TestCase):
                               for sid, left in (("second", 1.0), ("claudeAgent", 0.4))}
         e, out = self.go(w)
         self.assertEqual(e["to"], "oakbox")
-        self.assertNotIn("providerInstanceId", out["updatedInput"]["target"])
+        self.assertEqual(out["updatedInput"]["target"]["providerInstanceId"], "claudeAgent")
+        w.info["oakbox"]["providers"]["second"]["models"].append("big-model")
+        w.signs["oakbox"]["second"]["allowance"] = "d" * 16
+        self.assertEqual(self.go(w, task="next")[1]["updatedInput"]["target"]["providerInstanceId"], "claudeAgent")
+
+    def test_poor_links_and_low_space_lose_even_when_here_is_full(self):
+        for trouble in (dict(link={"kind": "wifi", "at": 990, "dbm": -80}), dict(reply_ms=350),
+                        dict(link={"kind": "wired", "at": 500}), dict(disk_free_b=2 * GB)):
+            self.state.clear()
+            w = FakeWorld(hot=True)
+            w.data["oakbox"].update(trouble)
+            e, _ = self.go(w)
+            self.assertEqual(e["to"], "elmbox")
+            self.assertIn("oakbox", e["rejected"])
+        w = FakeWorld(hot=True)
+        w.data["birchbox"]["link"] = {"kind": "wifi", "at": 995, "dbm": -79}
+        self.assertEqual(self.go(w, task="bad source")[0]["to"], "birchbox")
+
+    def test_ordinary_work_can_use_wifi_but_a_project_copy_or_database_cannot(self):
+        w = FakeWorld()
+        w.data["oakbox"].update(wifi=True, ncpu=40)
+        self.assertEqual(self.go(w)[0]["to"], "oakbox")
+        w.info["oakbox"]["projects"] = {}
+        self.assertEqual(self.go(w, task="missing")[0]["to"], "elmbox")
+        self.assertFalse(w.jobs)
+        w = self.services(ready=("oakbox", "elmbox"))
+        w.data["oakbox"].update(wifi=True, ncpu=40)
+        self.assertEqual(self.go(w, task="database")[0]["to"], "elmbox")
 
     def test_two_starts_on_a_calm_small_machine_go_to_the_idle_big_one(self):
         """The incident this exists for: 8 calm cores took both sessions while 24 sat idle."""
@@ -810,6 +858,9 @@ class Hook(unittest.TestCase):
 
     def setUp(self):
         self.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
+        # A delayed alarm can ask for a refresh even after the watchdog
+        # answered. Keep all background work inside this fixture.
+        self.background = self.enterContext(mock.patch.object(p.World, "background"))
         self.sb = mock.Mock(boxes=lambda cfg: {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"})
 
     def run_hook(self, stdin='{"tool_name": "mcp__t3__delegate_task", "tool_input": {}}', cfg=None, place=None):
@@ -840,11 +891,10 @@ class Hook(unittest.TestCase):
                     time.sleep(5)
                 except Exception:  # noqa: BLE001 - code on the way that swallows errors must not swallow the deadline
                     time.sleep(5)
-            with mock.patch.object(p.World, "background") as later:
-                self.assertEqual(self.run_hook(place=stuck), "")
+            self.assertEqual(self.run_hook(place=stuck), "")
         self.assertLess(time.monotonic() - t, 2)
         self.assertIn("too long", p.read_log(self.home)[-1]["why"])
-        later.assert_called_once_with("_route-refresh")       # so that the next start doesn't wait for the same thing
+        self.background.assert_called_once_with("_route-refresh")       # so that the next start doesn't wait for the same thing
 
     def test_links_from_hours_ago_do_and_are_read_again_later(self):
         """Reading them takes seconds: a start that waited for it ran out of time, every time."""
@@ -853,17 +903,16 @@ class Hook(unittest.TestCase):
         path = os.path.join(self.home, p.sbbalance.ENVS_REL)
         os.makedirs(os.path.dirname(path))
         env = {"label": "oakbox", "environmentId": "e1", "status": "reachable", "expiresAt": "2099-01-01T00:00:00Z"}
-        with mock.patch.object(p.sbbalance, "t3_envs", side_effect=AssertionError("waited")), \
-                mock.patch.object(p.World, "background") as later:
+        with mock.patch.object(p.sbbalance, "t3_envs", side_effect=AssertionError("waited")):
             self.assertEqual(w.envs(wait=False), {})
             for age, e, want, calls in ((7200, env, {"oakbox": "e1"}, 1), (30, env, {"oakbox": "e1"}, 0),
                                         (90, {**env, "status": "unreachable"}, {}, 1),
                                         (30, {**env, "lastError": "The link to oakbox lost its credential. Link it again."}, {}, 0),
                                         (30, {**env, "expiresAt": "2020-01-01T00:00:00Z"}, {}, 0)):
-                later.reset_mock()
+                self.background.reset_mock()
                 with open(path, "w") as f:
                     json.dump({"ts": time.time() - age, "envs": [e]}, f)
-                self.assertEqual((w.envs(), later.call_count), (want, calls), (age, e))
+                self.assertEqual((w.envs(), self.background.call_count), (want, calls), (age, e))
 
     NEEDS = json.dumps({"tool_name": "mcp__t3__delegate_task", "tool_use_id": "c2", "session_id": "s", "tool_input": {
         "task": "Fix it\n```treehouse-needs\ntools: node\n```"}})
@@ -876,7 +925,7 @@ class Hook(unittest.TestCase):
 
         def boom(*a):
             raise RuntimeError("x")
-        with mock.patch.object(p, "DEADLINE", 0.1), mock.patch.object(p.World, "background"):
+        with mock.patch.object(p, "DEADLINE", 0.1):
             for place in (boom, lambda *a: time.sleep(5)):
                 self.assertEqual(self.run_hook(stdin=json.dumps(named), place=place), "")      # an id alone: T3 here knows it
                 for ev in (self.NEEDS, ):
@@ -926,7 +975,7 @@ class Hook(unittest.TestCase):
             home = tempfile.mkdtemp(dir=sbtestenv.TMP)
             p.with_state(home)(lambda s: s.update(attempts={p.tracked(ev, False)["old"]: time.time() - age}))
             with open(os.path.join(home, p.STATE_REL) + ".lock", "a") as lock, mock.patch.object(p, "DEADLINE", 0.2), \
-                    mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: None, start_note=lambda *a: "", background=lambda *a, **k: None):
+                    mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: None, start_note=lambda *a: ""):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self.assertEqual("deny" in self.hook_in(home, json.dumps(ev)), held)
 
@@ -934,7 +983,7 @@ class Hook(unittest.TestCase):
         """As it always was: the call reaches T3 unchanged each time, and T3 answers with the first result."""
         import fcntl
         fake = FakeWorld()
-        with mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: fake.th, start_note=lambda *a: "", background=lambda *a, **k: None,
+        with mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: fake.th, start_note=lambda *a: "",
                                  envs=lambda w, wait=True: {}, numbers=lambda w, here, skip: [{"name": "birchbox", "data": box(24)}], speeds=lambda w: {},
                                  struggling=lambda w: False, started=mock.Mock(side_effect=AssertionError("asked a machine"))), \
                 mock.patch.object(p, "LEDGER_WAIT", 0.05):
@@ -960,7 +1009,7 @@ class Hook(unittest.TestCase):
     def test_a_timeout_never_lets_the_same_work_start_twice(self):
         """Another hook moved this very request while this one was choosing, and then its time was up."""
         fake = FakeWorld()
-        with mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: fake.th, start_note=lambda *a: "", background=lambda *a, **k: None):
+        with mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: fake.th, start_note=lambda *a: ""):
             for body in ({"task": "Fix it", "clientRequestId": "r1", "target": {"environmentId": "e-oak"}}, {**json.loads(self.NEEDS)["tool_input"],
                                                                                                            "target": {"environmentId": "e-oak"}}):
                 home = tempfile.mkdtemp(dir=sbtestenv.TMP)
@@ -1033,6 +1082,7 @@ class Hook(unittest.TestCase):
         code = ("import sys, io, time, fcntl, os, json; sys.path[:0] = ['tests', 'lib']; import sbtestenv, sbplace as p, types\n"
                 "home = sys.argv[1]; p.DEADLINE, p.LEAVE_BY = 0.6, 0.9; os.makedirs(home + '/.sharedbox', exist_ok=True)\n"
                 "for f in (p.STATE_REL, p.sbstarts.FILE_REL):\n    fd = os.open(os.path.join(home, f) + '.lock', os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                "p.World.background = lambda *a, **k: None\n"
                 "p.World.here = lambda w: 'birchbox'; p.World.thread = p.World.envs = p.World.numbers = lambda *a, **k: time.sleep(60)\n"
                 "sb = types.SimpleNamespace(boxes=lambda cfg: {'birchbox': '100.64.0.1', 'oakbox': '100.64.0.2'}, read_json=lambda p, d: d)\n"
                 "p.run_hook(sb, {}, 'ada', home, io.StringIO(sys.argv[2]))")
@@ -1047,10 +1097,9 @@ class Hook(unittest.TestCase):
         self.assertFalse(w.dry_run())
         p.set_mark(os.path.join(self.home, p.DRY_REL), True)
         self.assertTrue(w.dry_run())
-        with mock.patch.object(p.World, "background") as later:
-            self.assertIn("updatedInput", self.run_hook(place=lambda *a: ({"ts": 1, "to": "oakbox", "compare": {"key": "k"}}, {"updatedInput": {}})))
-        self.assertEqual(later.call_args[0], ("_route-compare",))
-        self.assertEqual(json.loads(later.call_args[1]["stdin"])["to"], "oakbox")
+        self.assertIn("updatedInput", self.run_hook(place=lambda *a: ({"ts": 1, "to": "oakbox", "compare": {"key": "k"}}, {"updatedInput": {}})))
+        self.assertEqual(self.background.call_args[0], ("_route-compare",))
+        self.assertEqual(json.loads(self.background.call_args[1]["stdin"])["to"], "oakbox")
         self.assertNotIn("compare", p.read_log(self.home)[-1])
 
     def test_a_slow_lookup_on_the_side_is_left_out(self):
@@ -1087,11 +1136,11 @@ class Hook(unittest.TestCase):
     def test_a_machine_that_says_nothing_about_its_projects_is_waited_for_once(self):
         w = p.World(self.sb, {}, "ada", self.home)
         self.sb.read_json = read_json
-        with mock.patch.object(p.World, "refresh", return_value={}) as ask, mock.patch.object(p.World, "background") as later:
+        with mock.patch.object(p.World, "refresh", return_value={}) as ask:
             for _ in range(3):
                 self.assertEqual(w.infos(["oakbox"]), {})
         ask.assert_called_once_with(["oakbox"], p.INFO_WAIT)
-        self.assertEqual(later.call_args_list, [mock.call("_route-refresh")] * 3)
+        self.assertEqual(self.background.call_args_list, [mock.call("_route-refresh")] * 3)
 
 
 class Checkout(unittest.TestCase):

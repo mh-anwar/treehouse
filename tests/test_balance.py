@@ -12,7 +12,9 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+import sbtestenv  # noqa: E402  (first: shared conf/state for the run)
+import sbboxrules  # noqa: E402
+import sbhooks  # noqa: E402
 import sbbalance as b  # noqa: E402
 import sbweekly  # noqa: E402
 
@@ -77,6 +79,23 @@ class Hysteresis(unittest.TestCase):
         st = self.step(st, CALM, t + 600)
         self.assertEqual((st["struggling"], st["why"]), (False, []))
 
+    def test_disk_stall_keeps_warm_session_off_the_hub_while_it_recovers(self):
+        import sbplace
+        sb = mock.Mock()
+        sb.agent_sessions.return_value = 2
+        state = {}
+        # A single busy background reader is common on a healthy machine.
+        # Only full stalls enter cooldown. A brief dip below 25% must not
+        # immediately reclaim a session from a healthy, eligible peer.
+        for t, waits, expected in ((0, 0, "hub"), (10, 25, "peer"), (20, 20, "peer"),
+                                   (30, 16, "peer"), (629, 0, "peer"), (630, 0, "hub")):
+            sb.box_load.return_value = dict(ncpu=8, loadavg=[1, 1, 1], psi_mem=0, psi_io=90, psi_io_full=waits,
+                                            mem_total=32 * GB, mem_avail=16 * GB)
+            state = self.step(state, b.local_signals(sb), t)
+            with self.subTest(t=t):
+                self.assertEqual(sbplace.choose("hub", {"hub": 4, "peer": 3}, {"peer"}, state["struggling"],
+                                                warm=True, cores=1), expected)
+
     def test_free_memory_needs_headroom_to_count_as_calm(self):
         st = self.step({}, sig(free_gb=3.0), 0)
         self.assertTrue(st["struggling"])
@@ -102,9 +121,10 @@ class Hysteresis(unittest.TestCase):
 class Peers(unittest.TestCase):
     def test_peer_signals_new_old_and_junk(self):
         new = b.peer_signals({"ncpu": 4, "load1": 6, "psi_mem": 12.5, "mem_avail_b": 2 * GB, "mem_total_b": 16 * GB,
-                              "agents": 7})
-        self.assertEqual(new, {"mem_psi": 12.5, "load_per_core": 1.5, "free_gb": 2.0, "agents": 7, "ncpu": 4,
+                              "agents": 7, "psi_io_full": 25})
+        self.assertEqual(new, {"psi_io_full": 25, "mem_psi": 12.5, "load_per_core": 1.5, "free_gb": 2.0, "agents": 7, "ncpu": 4,
                                "mem_total": 16 * GB})
+        self.assertIn("disk", b.peer_reasons({}, new)[0])
         self.assertEqual(b.peer_signals({"ncpu": 4, "load1": 9, "load5": 2})["load_per_core"], 0.5)  # load5 wins
         old = b.peer_signals({"ncpu": 8, "load1": 1, "mem": 75, "mem_total_b": 16 * GB})
         self.assertEqual((old["mem_psi"], old["free_gb"], old["agents"]), (None, 4.0, None))
@@ -210,16 +230,16 @@ class Envs(unittest.TestCase):
 
 class HookInstall(unittest.TestCase):
     def setUp(self):
-        import sbhooks
-        self.h = sbhooks
         self.home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.home)
         self.path = os.path.join(self.home, ".claude", "settings.json")
+        home = mock.patch.object(sbboxrules, "HOME", self.home)
+        home.start()
+        self.addCleanup(home.stop)
 
     def add_both(self):
-        self.h.add_pretool_hook(self.home, "guard-hook-added", "Bash", self.h.GUARD_HOOK)
-        self.h.add_pretool_hook(self.home, "balance-hook-added", b.HOOK_MATCHER, self.h.BALANCE_HOOK,
-                                same=("box _balance-hook",))
+        sbboxrules.sync_guard_hook()
+        sbboxrules.sync_balance_hook()
 
     def pre(self):
         with open(self.path) as f:
@@ -233,12 +253,12 @@ class HookInstall(unittest.TestCase):
         self.add_both()
         self.add_both()
         self.assertEqual([(g["matcher"], g["hooks"][0]["command"]) for g in self.pre()],
-                         [("Edit", "my-lint"), ("Bash", self.h.GUARD_HOOK), (b.HOOK_MATCHER, self.h.BALANCE_HOOK)])
-        self.assertEqual(self.h.remove_ours(self.home), 2)
+                         [("Edit", "my-lint"), ("Bash", sbhooks.GUARD_HOOK), (b.HOOK_MATCHER, sbhooks.BALANCE_HOOK)])
+        self.assertEqual(sbhooks.remove_ours(self.home), 2)
         with open(self.path) as f:
             cfg = json.load(f)
         self.assertEqual((cfg["theme"], cfg["hooks"]["PreToolUse"], cfg["hooks"]["Stop"]), ("dark", [mine], [{"hooks": []}]))
-        self.assertEqual(self.h.remove_ours(self.home), 0)
+        self.assertEqual(sbhooks.remove_ours(self.home), 0)
         self.add_both()                                              # reinstalled: the marks went with the hooks
         self.assertEqual(len(self.pre()), 3)
 
@@ -250,7 +270,7 @@ class HookInstall(unittest.TestCase):
         self.assertEqual(len(self.pre()), 2)                        # the guard added, the balance hook not twice
         with open(self.path, "w") as f:
             f.write("{not json")
-        self.assertEqual(self.h.remove_ours(self.home), 0)
+        self.assertEqual(sbhooks.remove_ours(self.home), 0)
         with open(self.path) as f:
             self.assertEqual(f.read(), "{not json")
 
@@ -266,7 +286,7 @@ class HookInstall(unittest.TestCase):
         self.assertTrue(os.path.islink(self.path))
         with open(target) as f:
             self.assertEqual(len(json.load(f)["hooks"]["PreToolUse"]), 2)
-        self.h.remove_ours(self.home)
+        sbhooks.remove_ours(self.home)
         self.assertTrue(os.path.islink(self.path))
         with open(target) as f:
             self.assertEqual(json.load(f)["hooks"]["PreToolUse"], [])
@@ -281,7 +301,7 @@ class HookInstall(unittest.TestCase):
             with open(fake, "w") as f:
                 f.write("#!/bin/sh\n" + script + "\n")
             os.chmod(fake, 0o755)
-            cmd = self.h.BALANCE_HOOK.replace(self.h.BALANCE_HOOK_OLD.split()[0], fake)
+            cmd = sbhooks.BALANCE_HOOK.replace(sbhooks.BALANCE_HOOK_OLD.split()[0], fake)
             r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
             self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, out, ""))
 
@@ -289,41 +309,39 @@ class HookInstall(unittest.TestCase):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as f:
             json.dump({"hooks": {"PreToolUse": [{"matcher": b.HOOK_MATCHER, "hooks": [
-                {"type": "command", "command": self.h.BALANCE_HOOK_OLD}]}]}}, f)
+                {"type": "command", "command": sbhooks.BALANCE_HOOK_OLD}]}]}}, f)
         os.makedirs(os.path.join(self.home, ".sharedbox"))
         open(os.path.join(self.home, ".sharedbox", "balance-hook-added"), "w").close()   # added long ago
-        self.assertTrue(self.h.replace_command(self.home, self.h.BALANCE_HOOK_OLD, self.h.BALANCE_HOOK))
-        self.assertEqual(self.pre()[0]["hooks"][0]["command"], self.h.BALANCE_HOOK)
-        self.assertFalse(self.h.replace_command(self.home, self.h.BALANCE_HOOK_OLD, self.h.BALANCE_HOOK))
-        self.assertEqual(self.h.remove_ours(self.home), 1)                             # removing still finds it
+        sbboxrules.sync_balance_hook()
+        sbboxrules.sync_balance_hook()
+        self.assertEqual(self.pre(), [{"matcher": b.HOOK_MATCHER, "hooks": [
+            {"type": "command", "command": sbhooks.BALANCE_HOOK}]}])
+        self.assertEqual(sbhooks.remove_ours(self.home), 1)                             # removing still finds it
 
     def test_a_tool_added_later_reaches_an_installed_hook(self):
-        old = {"matcher": b.HOOK_MATCHER_OLD, "hooks": [{"type": "command", "command": self.h.BALANCE_HOOK}]}
-        mine = {"matcher": "mcp__mine", "hooks": [{"type": "command", "command": self.h.BALANCE_HOOK}]}
+        old = {"matcher": b.HOOK_MATCHER_OLD, "hooks": [{"type": "command", "command": sbhooks.BALANCE_HOOK}]}
+        mine = {"matcher": "mcp__mine", "hooks": [{"type": "command", "command": sbhooks.BALANCE_HOOK}]}
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as f:
             json.dump({"hooks": {"PreToolUse": [old, mine]}}, f)
-        self.assertTrue(self.h.replace_matcher(self.home, self.h.BALANCE_HOOK, b.HOOK_MATCHER_OLD, b.HOOK_MATCHER))
-        self.assertEqual([g["matcher"] for g in self.pre()], [b.HOOK_MATCHER, "mcp__mine"])   # the user's own stays
-        self.assertFalse(self.h.replace_matcher(self.home, self.h.BALANCE_HOOK, b.HOOK_MATCHER_OLD, b.HOOK_MATCHER))
+        sbboxrules.sync_balance_hook()
+        sbboxrules.sync_balance_hook()
+        self.assertEqual(self.pre(), [dict(old, matcher=b.HOOK_MATCHER), mine])
 
-    def test_box_and_skel_use_the_same_absolute_commands(self):
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    def test_fresh_settings_use_the_same_absolute_commands(self):
+        root = sbtestenv.ROOT
         with open(os.path.join(root, "share", "skel", ".claude", "settings.json")) as f:
             skel = json.load(f)["hooks"]["PreToolUse"]
         got = [(g["matcher"], g["hooks"][0]["command"]) for g in skel]
-        self.assertIn((b.HOOK_MATCHER, self.h.BALANCE_HOOK), got)
-        self.assertIn(("Bash", self.h.GUARD_HOOK), got)
-        self.assertTrue(self.h.BALANCE_HOOK.startswith("/"))
+        self.assertIn((b.HOOK_MATCHER, sbhooks.BALANCE_HOOK), got)
+        self.assertIn(("Bash", sbhooks.GUARD_HOOK), got)
+        self.assertTrue(sbhooks.BALANCE_HOOK.startswith("/"))
         import tomllib
         with open(os.path.join(root, "etc", "codex-requirements.toml"), "rb") as f:
             codex = tomllib.load(f)
         self.assertEqual(set(codex), {"hooks"})                 # it adds our hook and restricts nothing
         (g,) = codex["hooks"]["PreToolUse"]
-        self.assertEqual((g["matcher"], g["hooks"][0]["command"]), (b.HOOK_MATCHER, self.h.BALANCE_HOOK))
-        src = sbtestenv.box_source()
-        self.assertIn("GUARD_HOOK = sbhooks.GUARD_HOOK", src)
-        self.assertIn("BALANCE_HOOK = sbhooks.BALANCE_HOOK", src)
+        self.assertEqual((g["matcher"], g["hooks"][0]["command"]), (b.HOOK_MATCHER, sbhooks.BALANCE_HOOK))
 
 
 def touch(path, age_days=0, data="x" * 100):

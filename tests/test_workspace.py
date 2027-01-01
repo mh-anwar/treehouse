@@ -87,6 +87,23 @@ class Machines(unittest.TestCase):
         return rec
 
 
+class Placement(unittest.TestCase):
+    def test_only_rehearse_on_a_roomy_machine_with_a_suitable_link(self):
+        w = mock.Mock()
+        w.here.return_value = "birchbox"
+        w.refresh.return_value = {n: {} for n in ("elmbox", "oakbox", "ashbox")}
+        here = dict(CALM)
+        w.numbers.return_value = [{"name": "birchbox", "data": here}, {"name": "oakbox", "data": CALM},
+                                  {"name": "elmbox", "data": CALM}, {"name": "ashbox", "data": dict(CALM, wifi=True)}]
+        with mock.patch.object(ws, "load", return_value=RECIPE), mock.patch.object(ws, "contents_id"), \
+                mock.patch.object(ws, "request"), mock.patch.object(ws, "on_other", return_value={}) as run:
+            self.assertEqual(ws.prepare(w, "/project")["on"], "elmbox")
+            here["wifi"] = True
+            self.assertIn("error", ws.prepare(w, "/project"))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(ws.prepare(w, "/project", "ashbox")["on"], "ashbox")
+
+
 class Rehearsal(Machines):
     def test_a_machine_is_ready_after_one_whole_start_and_leaves_nothing_running(self):
         r = self.rehearse()

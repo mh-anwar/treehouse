@@ -901,7 +901,10 @@ def prepare(w, root, name="", write_log=None, say=lambda s: None):
     here = w.here()
     if name == here:
         raise Trouble("A rehearsal runs on another machine, never on this one.")
-    rows = [r for r in w.numbers(here, []) if r["name"] != here and r["data"] and (not name or r["name"] == name)]
+    import sbmulti
+    numbers = {r["name"]: r["data"] for r in w.numbers(here, []) if r["data"]}
+    rows = [{"name": n, "data": d} for n, d in numbers.items() if n != here and (
+        n == name if name else not sbmulti.transfer_reason(numbers[here], d) and sbmulti.score(d) > 0)]
     infos, rid = w.refresh([r["name"] for r in rows], 20), recipe_id(recipe)
     key = w.origin_key(root)
     now = contents_id(root, recipe, recipe.get("base") or "HEAD")
@@ -913,7 +916,7 @@ def prepare(w, root, name="", write_log=None, say=lambda s: None):
     rows = [r for r in rows if r["name"] in infos and (name or fits(r["data"], recipe["memory_gb"]) and due(r["name"]))]
     if not rows:
         return {"error": f"{name} doesn't answer" if name else "every machine with room is ready"}
-    to = max(rows, key=lambda r: r["data"].get("mem_avail_b") or 0)["name"]
+    to = min(rows, key=lambda r: (-(r["data"].get("mem_avail_b") or 0), r["name"]))["name"]
     say(f"Rehearsing on {to}")
     ans = on_other(w, to, "_workspace-rehearse", request(w, root, recipe, to))
     w.refresh([to], 20)
