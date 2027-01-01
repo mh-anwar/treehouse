@@ -344,9 +344,11 @@ def _regenerable(rel):
 
 # Only whole ignored directories qualify. Use a tool signature as well as the name.
 # Sibling manifests identify projects even when a build was interrupted.
+JS_LOCKS = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
+JS_TOOLS = {".bin", ".cache", ".vite", ".vite-temp", ".vitest-cache", ".astro"}
 BUILD_MARKERS = {
     "node_modules": (".package-lock.json", ".modules.yaml", ".yarn-integrity", ".yarn-state.yml",
-                     "../package-lock.json", "../pnpm-lock.yaml", "../yarn.lock", "../bun.lock", "../bun.lockb"),
+                     *("../" + name for name in JS_LOCKS)),
     ".venv": ("pyvenv.cfg",), "venv": ("pyvenv.cfg",),
     "target": ("CACHEDIR.TAG", "../Cargo.toml", "../pom.xml"),
     ".next": ("BUILD_ID", "build-manifest.json", "routes-manifest.json"),
@@ -355,6 +357,23 @@ BUILD_MARKERS = {
     ".ruff_cache": ("CACHEDIR.TAG",), "__pycache__": (),
 }
 LOCAL_DATA = re.compile(r"^(?:\.env(?:$|[.-])|\.git$)|\.(?:db|sqlite3?|duckdb|mdb|sql|pem|key)(?:$|[-.])", re.I)
+
+
+def _has_file(folder, names):
+    return any((st := _lstat(os.path.join(folder, name))) and stat.S_ISREG(st.st_mode) for name in names)
+
+
+def _workspace_lock(path):
+    # Stop at the nearest checkout, including linked worktrees.
+    folder = os.path.dirname(path)
+    while folder != "/":
+        try:
+            git = os.lstat(os.path.join(folder, ".git"))
+        except FileNotFoundError:
+            folder = os.path.dirname(folder)
+            continue
+        return (stat.S_ISREG(git.st_mode) or stat.S_ISDIR(git.st_mode)) and _has_file(folder, JS_LOCKS)
+    return False
 
 
 def rebuildable(path, cutoff=None):
@@ -366,29 +385,43 @@ def rebuildable(path, cutoff=None):
     if not stat.S_ISDIR(root.st_mode):
         return None
     markers = BUILD_MARKERS[kind]
-    if markers and not any((st := _lstat(os.path.join(path, m))) and stat.S_ISREG(st.st_mode) for m in markers):
+    workspace = bool(markers) and not _has_file(path, markers)
+    if workspace and (kind != "node_modules" or not _workspace_lock(path)):
         return None
     if os.path.ismount(path) or (cutoff is not None and root.st_mtime >= cutoff):
         return None
-    stack, size = [path], 0
+    stack, size = [(path, False)], 0
     while stack:
-        folder = stack.pop()
+        folder, installed = stack.pop()
+        scope = kind == "node_modules" and os.path.dirname(folder) == path and os.path.basename(folder).startswith("@")
+        package_level = kind == "node_modules" and (folder == path or scope)
         with os.scandir(folder) as entries:
             for entry in entries:
                 st = entry.stat(follow_symlinks=False)
-                if LOCAL_DATA.search(entry.name) or (cutoff is not None and st.st_mtime >= cutoff):
+                if (not installed and LOCAL_DATA.search(entry.name)) or (cutoff is not None and st.st_mtime >= cutoff):
                     return None
                 if kind == "__pycache__" and not entry.name.endswith((".pyc", ".pyo")):
                     return None
                 if stat.S_ISDIR(st.st_mode):
                     if st.st_dev != root.st_dev:
                         return None
-                    stack.append(entry.path)
+                    # Registry packages ship certificates and names like map.key-by.js.
+                    # Keep checking every inode for recent use, even inside a package.
+                    package = installed
+                    if package_level:
+                        if workspace and (scope or not (entry.name.startswith("@") or entry.name in JS_TOOLS)):
+                            return None
+                        package = not workspace and (entry.name == ".pnpm" or _has_file(entry.path, ("package.json",)))
+                    stack.append((entry.path, package))
                 elif not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
                     return None
                 elif cutoff is not None and st.st_atime >= cutoff:
                     return None
-                elif folder == path and kind in ("node_modules", ".venv", "venv", "target") and (
+                elif package_level:
+                    if not stat.S_ISLNK(st.st_mode) and (workspace or scope or entry.name not in (
+                            *markers, ".pnpm-workspace-state-v1.json", ".pnpm-task-run-state-v1")):
+                        return None
+                elif folder == path and kind in (".venv", "venv", "target") and (
                         entry.name not in markers and entry.name not in (".gitignore", ".rustc_info.json", ".lock", "lib64")):
                     return None
                 if stat.S_ISDIR(st.st_mode) or st.st_nlink == 1:

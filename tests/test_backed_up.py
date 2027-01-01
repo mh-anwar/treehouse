@@ -2,6 +2,7 @@
     python3 tests/test_backed_up.py"""
 
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -159,6 +160,31 @@ class BackedUp(unittest.TestCase):
                           (".next", "BUILD_ID"), ("node_modules", ".package-lock.json")):
             os.mkdir(os.path.join(self.repo, d))
             open(os.path.join(self.repo, d, marker), "w").close()
+        modules = Path(self.repo, "node_modules")
+        for package, asset in (("core-js", "modules/esnext.map.key-by.js"), ("sql.js", "dist/worker.sql-wasm-debug.js"),
+                               ("@scope/updates", "certificates/root.pem")):
+            file = modules / package / asset
+            file.parent.mkdir(parents=True)
+            (modules / package / "package.json").touch()
+            file.touch()
+        store = modules / ".pnpm"
+        store.mkdir()
+        (store / "example.sql").touch()
+        (modules / ".pnpm-workspace-state-v1.json").touch()
+        workspace = Path(self.repo, "apps/web/node_modules")
+        for folder in (".bin", ".vite", "@scope"):
+            (workspace / folder).mkdir(parents=True)
+        (workspace / "@scope/updates").symlink_to(modules / "@scope/updates")
+        (workspace / "core-js").symlink_to(modules / "core-js")
+        self.assertIsNone(sbclean.rebuildable(str(workspace)))
+        Path(self.repo, "pnpm-lock.yaml").touch()
+        for folder, name in ((workspace, "unknown/notes"), (workspace, ".vite/local.db"), (modules, "other/local.db")):
+            file = folder / name
+            file.parent.mkdir(exist_ok=True)
+            file.touch()
+            self.assertIsNone(sbclean.rebuildable(str(folder)))
+            file.unlink()
+        (workspace / "unknown").rmdir()
         secret = os.path.join(self.repo, ".venv", "local.sqlite")
         open(secret, "w").close()
         with mock.patch.dict(os.environ, HOME=home), mock.patch.object(sbclean, "my_paths", return_value=set()) as paths:
@@ -168,9 +194,10 @@ class BackedUp(unittest.TestCase):
                 self.assertFalse(sbclean.run_pass(plan)["deleted"])
                 paths.return_value = set()
                 dry = sbclean.run_pass(dict(plan, dry_run=True))["deleted"]
-                self.assertEqual({os.path.basename(r["path"]) for r in dry}, {"target", "__pycache__", ".next", "node_modules"})
+                self.assertCountEqual([os.path.relpath(r["path"], self.repo) for r in dry],
+                                      ["target", "__pycache__", ".next", "node_modules", "apps/web/node_modules"])
                 # The earlier check only covered a server that was already running at the start of the pass.
-                paths.side_effect = [set()] + [{self.repo + "/src"}] * 4
+                paths.side_effect = [set()] + [{self.repo + "/src"}] * len(dry)
                 self.assertFalse(sbclean.run_pass(plan)["deleted"])
                 paths.side_effect = None
                 self.assertEqual(sbclean.run_pass(dict(plan, disk_pressure=False, usage=20))["deleted"], dry)
