@@ -251,7 +251,7 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     prints = [k for k in owner_keys or [] if isinstance(k, str) and PRINT_RE.fullmatch(k)][:MAX_KEYS]
     if prints:
         doc["owner_keys"] = prints
-    for k in ("list", "list_from", "links", "differs", "backup_on", "owner_ssh", "owner_name", "t3_copy"):
+    for k in ("list", "list_from", "links", "differs", "backup_on", "owner_ssh", "owner_name", "t3_copy", "successor_keys"):
         if (machines or {}).get(k) is not None:
             doc[k] = machines[k]
     if public:  # the tunnel id it runs (True when it doesn't know it)

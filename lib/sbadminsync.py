@@ -13,6 +13,7 @@ import sbnixremote
 import sbpower
 import sbrecord
 import sbt3refresh
+import sbsuccessorgroup
 from sbadmincore import FED_KEY, FED_SIGNERS, FED_STATE, fed_me, fed_state, handover_state, run
 from sbadminpublic import public_tunnel
 from sbadminaccounts import FriendError, friend_record
@@ -224,6 +225,7 @@ def fed_sync_once(cfg, a=None):
         return {**list_for_roster(cfg, boxes, me, my_role), "links": sbjoin.links_of(boxes, me, signers_keys(), st["docs"]),
                 "t3_copy": sbt3refresh.report(cfg, me, now) if my_role == "secondary" else None,
                 "owner_ssh": owner_ssh, "owner_name": owner.pw_name if owner else None, "differs": sorted(d.get("differs") or {})[:40] if my_role == "secondary" else None}
+    successor_keys = sbsuccessorgroup.offer(cfg, me)
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key,
                              power, my_holds, roster_handover(hs), public=public_tunnel(cfg),
                              record=sbrecord.public_copy(my_record),
@@ -234,7 +236,7 @@ def fed_sync_once(cfg, a=None):
                                                                        "maintenance-others.json"), None),
                              nix=nix_offer(), settings=sbfed.shared_settings(cfg) if my_role == "primary" else None,
                              witness=witness_offer(cfg) if my_role == "primary" else None,
-                             owner_keys=sbfed.account_key_prints(owner.pw_dir) if owner else None, machines=about_machines())
+                             owner_keys=sbfed.account_key_prints(owner.pw_dir) if owner else None, machines={**about_machines(), "successor_keys": successor_keys})
     why = "this machine's record is too big for its roster: the others get only its full record" \
         if my_record and "record" not in doc else ""
     if st["applied"].get("record_too_big", "") != why:
@@ -303,6 +305,7 @@ def fed_sync_once(cfg, a=None):
     host_keys = {n: {"host_key": e.get("host_key")} for n, e in (known.get("machines") or {}).items()}
     kh = sbfed.known_hosts_lines(boxes, {**host_keys, **docs})
     identities_publish(kh, docs)
+    sbsuccessorgroup.authorize(cfg, docs)
     # A removal can outlive the receipt cache. Confirm every managed update before closing it.
     removing = forget_waiting()
     applied = True

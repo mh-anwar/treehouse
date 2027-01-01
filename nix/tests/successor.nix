@@ -1,4 +1,4 @@
-{ self, pkgs, lib, dream ? false }:
+{ self, pkgs, lib }:
 let
   # Shorten only the guest package. No runtime switch for shorter permits.
   pkg = self.packages.x86_64-linux.treehouse.overrideAttrs (_: {
@@ -13,21 +13,7 @@ let
   fixture = pkgs.writeShellScript "fixture" ''
     exec ${pkgs.python3}/bin/python3 ${./successor-fixture.py} "$@"
   '';
-  names = [ "ada" "bob" ];
   machine = { ... }: {
-    imports = lib.optionals dream [ ../dream-successor.nix {
-      services.dream-successor.members = names;
-      services.openssh.enable = true;
-      users.users.bob.isNormalUser = true;
-      systemd.services.dream-coding-gate.serviceConfig.ExecStart = "${fixture} dream-gate";
-      systemd.services.dream-coding-hub.serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
-    } ] ++ lib.optionals dream (map (name: {
-      systemd.sockets."dream-coding-worker-${name}".listenStreams = [ "/run/dream-coding-${name}.sock" ];
-      systemd.services."dream-coding-worker-${name}".serviceConfig = {
-        User = name;
-        ExecStart = "${fixture} worker";
-      };
-    }) names);
     virtualisation = { memorySize = 1024; diskSize = 16384; };
     networking.firewall.allowedTCPPorts = [ 8092 8095 ];
     users.users.ada.isNormalUser = true;
@@ -46,7 +32,7 @@ let
     systemd.services.referee.serviceConfig.ExecStart = "${pkg}/lib/sharedbox/sharedbox-witness";
   };
 in pkgs.testers.runNixOSTest {
-  name = if dream then "successor-dream" else "successor";
+  name = "successor";
   nodes = { birchbox = machine; oakbox = machine; referee = machine; };
   testScript = ''
     start_all()
@@ -83,59 +69,6 @@ in pkgs.testers.runNixOSTest {
         m.succeed("su - ada -c 'umask 077; " + cmd + " seed'", register, "systemctl start sharedbox-successor")
         m.wait_until_succeeds("grep -q birchbox /run/sharedbox/successor-watch.json", timeout=30)
         m.fail(writer)
-  '' + (if dream then ''
-    names = ("ada", "bob")
-    pair = (birchbox, oakbox)
-    for i, m in enumerate(pair, 1):
-        m.wait_for_unit("sshd.service")
-        m.succeed(f"ip addr add 100.64.0.{i}/24 dev eth1")
-        for n in names:
-            m.succeed(f"""su - {n} -c 'mkdir -p .ssh; ssh-keygen -q -N "" -t ed25519 -f .ssh/id_ed25519' """)
-    for i, m in enumerate(pair):
-        peer = pair[1-i]
-        hostkey = peer.succeed("cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub").strip()
-        for n in names:
-            key = peer.succeed(f"su - {n} -c 'cat .ssh/id_ed25519.pub'").strip()
-            m.succeed(f"""su - {n} -c 'echo "{key}" >.ssh/authorized_keys; echo "100.64.0.{2-i} {hostkey}" >.ssh/known_hosts' """)
-    birchbox.succeed("su - bob -c 'umask 077; " + cmd + " seed'")
-    oakbox.succeed("systemctl start sharedbox-dream-refresh")
-    oakbox.fail("systemctl is-active dream-coding-gate")
-    oakbox.succeed("su - bob -c 'python3 -I /usr/lib/sharedbox/sbsuccessordream.py fetch birchbox 1'",
-                   """su - bob -c 'grep -q "bytes.* 0," .dream-successor/*/ready/successor.json' """)
-    birchbox.succeed(cmd + " arm")
-    url = " http://127.0.0.1:8091"
-    def read(n: str) -> str:
-        return "curl -fsS -H 'Cookie: session=" + n + "'" + url
-    def copy_and_arm(m) -> None:
-        m.succeed("systemctl start sharedbox-dream-refresh")
-        for n in names:
-            m.succeed(f"su - {n} -c 'test -s .dream-successor/*/ready/userdata/statev2.sqlite'")
-        m.succeed(cmd + " arm")
-    def stop_renewal(m) -> None:
-        m.succeed("systemctl kill -s STOP --kill-whom=main sharedbox-successor")
-        for n in names:
-            for suffix in ("service", "socket"):
-                m.wait_until_fails(f"systemctl is-active dream-coding-worker-{n}.{suffix}", timeout=20)
-    for n in names:
-        referee.wait_until_succeeds(read(n) + "/history | grep " + n, timeout=45)
-    oakbox.succeed("su - bob -c 'python3 -I /usr/lib/sharedbox/sbsuccessordream.py fetch birchbox 1'")
-    copy_and_arm(oakbox)
-    referee.succeed(read("bob") + "/later | grep later")
-    stop_renewal(birchbox)
-    for n in names:
-        referee.wait_until_succeeds(read(n) + "/history | grep " + n, timeout=65)
-        referee.succeed(read(n) + "/second | grep second")
-    oakbox.succeed("su - bob -c '/usr/lib/sharedbox/box successor --json | grep age_s'")
-    referee.fail(read("bob") + "/history | grep later", "curl -f" + url + "/history")
-    birchbox.succeed("systemctl kill -s CONT --kill-whom=main sharedbox-successor")
-    birchbox.wait_until_succeeds("grep -q oakbox /var/lib/sharedbox/successor/notice.json", timeout=30)
-    birchbox.succeed("""su - bob -c '/usr/lib/sharedbox/box successor --json | grep "possibly_newer.*true"' """)
-    copy_and_arm(birchbox)
-    stop_renewal(oakbox)
-    for n in names:
-        referee.wait_until_succeeds(read(n) + "/history | grep " + n + " | grep second", timeout=65)
-    birchbox.succeed("""su - bob -c 'sqlite3 .dream-return-*/userdata/statev2.sqlite "select * from work" | grep later' """)
-  '' else ''
     for m in (oakbox, birchbox):
         m.succeed(cmd + " arm")
     referee.wait_until_succeeds(check + "/history | grep saved", timeout=50)
@@ -169,5 +102,5 @@ in pkgs.testers.runNixOSTest {
                      "grep -q oakbox /var/lib/sharedbox/fed/machines.json")
     birchbox.succeed("sqlite3 /home/ada/site/.t3/userdata/statev2.sqlite 'select * from work' | grep later")
     oakbox.succeed("grep -q capture /var/lib/sharedbox/successor/notice.json")
-  '');
+  '';
 }

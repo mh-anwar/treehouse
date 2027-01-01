@@ -39,9 +39,11 @@ def _format_status(d):
                      + f". This machine would have taken over {w.get('would') or 0} times.")
         if w.get("stops"):
             lines.append(f"The main permit would have expired {w['stops']} times.")
-    copies = d.get("dream_copies")
+    copies = d.get("app_copies")
     if copies and d.get("main") != d.get("me"):
-        lines.append(f"Fresh Dream copies here: {copies['verified']} of {copies['total']}.")
+        lines.append(f"Fresh application copies here: {copies['verified']} of {copies['total']}.")
+        if copies.get("outdated"):
+            lines.append(f"Warning: {copies['outdated']} older copies would still be restored.")
         if copies["source"] and copies["oldest_s"] is not None:
             lines.append(f"Oldest verified copy from {copies['source']}: {copies['oldest_s']} seconds old.")
     notice = d.get("notice") or {}
@@ -82,7 +84,7 @@ def _owner_test(req):
     before = admin_request({"action": "successor", "op": "status"}, 60)
     if not before.get("ok"):
         return before
-    if before.get("dream_copies"):
+    if before.get("app_copies"):
         return admin_request(req, 60)
     started = time.monotonic()
     target = snapshot.test_target(before)
@@ -108,16 +110,16 @@ def _owner_test(req):
 
 def cmd_successor(a):
     op = getattr(a, "op", None) or "status"
-    import sbsuccessordream as dream
-    enrolled = ME.pw_name in sb.read_json(dream.ENROLLED, [])
-    if op == "clone":
+    import sbsuccessorapp as app
+    enrolled = ME.pw_name in app.manifest().get("members", {})
+    if op in ("restore", "recovery"):
         if not enrolled:
-            sys.exit("This account is not enrolled in Dream.")
+            sys.exit("This account is not enrolled in the application.")
         try:
-            result = dream.clone(a.arg)
+            result = app.invoke("restore" if op == "restore" else "report", key=a.arg)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             sys.exit(str(exc))
-        print(json.dumps(result) if a.json else "Cloned " + result["folder"])
+        print(json.dumps(result) if a.json else result.get("message", "Done."))
         return
     if op not in ("status", "test"):
         _require_owner()
@@ -136,7 +138,10 @@ def cmd_successor(a):
     else:
         res = admin_request(req, 300 if op == "setup" else 60)
     if enrolled and op == "status":
-        res["dream"] = dream.status()
+        try:
+            res["application"] = app.invoke("report", key=None)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            res["application"] = {"message": "The application could not report local work."}
     if a.json:
         print(json.dumps(res, indent=2))
         return
@@ -146,7 +151,7 @@ def cmd_successor(a):
         if "mode" in res:
             print(_format_status(res))
         if enrolled:
-            print(dream.describe(res["dream"]))
+            print(res["application"].get("message", ""))
         return
     if op == "test":
         print(res.get("message") or "")

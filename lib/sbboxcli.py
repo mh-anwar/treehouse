@@ -332,11 +332,11 @@ def build_parser():
                    help="continue: start a lean /pickup thread (the default)")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_router)
     s.add_parser("_router-tick").set_defaults(fn=cmd_router_tick)
-    x = s.add_parser("successor", help="(owner) automatic failover of the main role: status, watch, on, off, prefer, "
+    x = s.add_parser("successor", help="main role and personal recovery: status, recovery, restore, watch, on, off, prefer, "
                                        "exclude, allow, setup, witness, test, take")
     x.add_argument("op", nargs="?", default="status",
                    choices=["status", "setup", "watch", "on", "active", "off", "prefer", "exclude", "allow",
-                            "witness", "test", "take", "clone"])
+                            "witness", "test", "take", "restore", "recovery"])
     x.add_argument("arg", nargs="?")
     x.add_argument("--witness", help="setup: the address of a referee you run yourself (default: Cloudflare)")
     x.add_argument("--i-switched-it-off", action="store_true",

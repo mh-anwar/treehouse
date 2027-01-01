@@ -208,16 +208,17 @@ def successor_status(cfg):
             "has_copy": bool(copy),
         })
     ranked, ineligible = sbsuccessor.rank_candidates(candidates, now, prefer=prefer, copies_on=copies_on)
-    dream = {}
+    application = {}
     if group.members():
         report = sb.read_json(group.REPORT, {})
         source = report.get("source")
         epoch = report.get("epoch")
         good = group.ready(cfg, source, epoch) if source and epoch else {}
-        dream = {"source": source, "epoch": epoch, "total": len(group.members()), "verified": len(good),
-                 "oldest_s": int(now - min(good.values())) if good else None}
+        available = group.ready(cfg, source, epoch, include_old=True) if source and epoch else {}
+        application = {"outdated": len(available) - len(good), "source": source, "epoch": epoch, "total": len(group.members()), "verified": len(good),
+                 "oldest_s": int(now - min(available.values())) if available else None}
     return {
-        **({"dream_copies": dream} if dream else {}),
+        **({"app_copies": application} if application else {}),
         "ok": True,
         "mode": mode,
         "copies": "on" if copies_on else "off",
@@ -232,7 +233,7 @@ def successor_status(cfg):
         "order": [m["name"] for m in ranked],
         "ineligible": ineligible,
         "notice": sb.read_json(site.NOTICE, {}),
-        "moves": ["public site", "verified Dream histories" if group.members() else "verified site T3 history", "phone alerts", "role-following servers"],
+        "moves": ["public site", "verified application histories" if group.members() else "verified site T3 history", "phone alerts", "role-following servers"],
         "stays": ["running agents, project files, personal T3 homes and work after the last copy"],
         "role_locked": "BOX_ROLE" in sb.nix_settings(),
         **({"watching": _watching(now)} if mode == "watch" else {}),
@@ -262,16 +263,16 @@ def successor_test(cfg, *, owner_checks_history=False):
     for name, why in sorted(st["ineligible"].items()):
         issues.append(f"{name} is not eligible to take over: {why}.")
     # Only the explicit test may read a full database. Never let a local copy qualify as a remote replica.
-    if st.get("dream_copies"):
-        copies = st["dream_copies"]
+    if st.get("app_copies"):
+        copies = st["app_copies"]
         if sbfed.role(cfg) == "primary":
-            issues.append("Check Dream copies on the standby. Each machine only reports copies it received.")
+            issues.append("Check application copies on the standby. Each machine only reports copies it received.")
         elif copies["verified"] < copies["total"]:
-            issues.append("Some members have no fresh verified Dream history here.")
+            issues.append("Some members have no fresh verified application history here.")
         if st["mode"] == "active" and (copies["source"], copies["epoch"]) != (st["main"], st["epoch"]):
             issues.append("Wait for copies from the current main and generation.")
         return {"ok": True, "ready": not issues, "issues": issues, "status": st,
-                "message": "Dream standby ready." if not issues else "Dream standby needs attention."}
+                "message": "Application standby ready." if not issues else "Application standby needs attention."}
     reports = st.get("standby_histories") or {}
     usable = [name for name in st["order"] if name in reports]
     if st.get("copies") == "on" and not usable:
