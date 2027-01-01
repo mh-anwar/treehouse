@@ -1220,6 +1220,22 @@ class Serve(Base):
         self.assertEqual(bk.serve_prune(self.run, now=now), 1)
         self.assertNotIn("forget", self.run.verbs())
 
+    def test_a_machines_own_long_backup_holding_its_copy_isnt_a_failed_cleanup(self):
+        """A machine's backup ran for hours and held its copy past the prune's lock wait: the cleanup failed the unit
+        (a crash record) although it only had to come back the next day. It is noted, the unit succeeds, and the
+        warning after PRUNE_FAILING_S still counts from that day."""
+        self.prune_setup()
+        now = time.time()
+        self.arrive(self.history(now))
+        self.run.rc["forget"], self.run.err["forget"] = 11, "unable to create lock in backend: repository is already locked"
+        self.assertEqual(bk.serve_prune(self.run, now=now), 0)
+        p = json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]
+        self.assertTrue(p["locked"] and "own backup" in p["error"] and p["failing"] == int(now))
+        self.assertNotIn("backup_prune_failed", self.events)
+        self.run.rc["forget"], self.run.err["forget"] = 1, "something else"   # any other error still fails it
+        self.assertEqual(bk.serve_prune(self.run, now=now + 86400), 1)
+        self.assertEqual(json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]["failing"], int(now))
+
     def test_admin_requests(self):
         self.conf(BACKUP_SERVE_DIR="")
         self.assertFalse(bk.admin({"op": "serve"}, "ada", self.run)["ok"])
