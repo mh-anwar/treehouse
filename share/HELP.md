@@ -695,7 +695,10 @@ The Machines tab shows dashboard uptime over the last day as observed here. A mi
 as unknown after two minutes. The weekly report includes the longest observed interruption. These checks
 reach the internal dashboard, so a public sign-in or an agent can fail even while it answers.
 
-`box successor test` lists obstacles to a takeover. Automatic promotion is unavailable.
+`box successor test` lists obstacles to a takeover. The rule starts off. With an outside referee set up,
+`box successor watch` records when the main machine would have stopped and a standby would have taken over.
+Check `box successor` on each machine. Stop watching with `box successor off` on the main machine.
+Automatic takeover is experimental. Use it only for the isolated drill in docs/successor.md.
 On a trusted secondary, the site owner can run `box copies enable MAIN` to save the main machine's T3
 history here at the backup interval. It needs working owner SSH back to MAIN and a verified host key.
 `box copies disable` stops new transfers and keeps the files. `box copies` shows scheduled transfers. `box copies check NAME` checks the saved T3
