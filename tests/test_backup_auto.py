@@ -357,18 +357,45 @@ class T3Copy(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     list(auto.t3_sources(cfg))
 
-    def test_a_database_in_use_is_copied_whole_and_only_when_it_changed(self):
-        with tempfile.TemporaryDirectory() as d:
+    def test_no_delay_on_healthy_drives_and_bounded_delay_on_stalls(self):
+        step = auto._yield_on_stalls()
+        with mock.patch.object(auto.sb, "read_psi") as read, mock.patch.object(time, "sleep") as pause:
+            for reading in ({}, {"full": 24.9}):
+                read.return_value = reading
+                step()
+            pause.assert_not_called()
+            read.return_value = {"full": 25}
+            for _ in range(1600):
+                step()
+            read.assert_called_with("io", include_recent=True)
+            self.assertEqual(pause.call_count, 1500)
+            pause.assert_called_with(0.04)
+
+    def test_stalled_backup_yields_to_a_writer_only_in_wal_mode(self):
+        self.enterContext(mock.patch.object(auto, "free_total", return_value=(80 * GB, 100 * GB)))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sb, "read_psi", return_value={"full": 25}), \
+                mock.patch.object(time, "sleep") as pause:
             src, dst = os.path.join(d, "statev2.sqlite"), os.path.join(d, "copy")
-            with contextlib.closing(sqlite3.connect(src)) as con:
-                con.execute("PRAGMA journal_mode=WAL")
-                con.execute("CREATE TABLE t (x)")
-                con.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(1000)])
-                con.commit()   # still in the -wal: a plain copy of the file would miss it
+            with contextlib.closing(sqlite3.connect(src, isolation_level=None, timeout=0)) as con:
+                con.executescript("""
+                    PRAGMA journal_mode=WAL;
+                    PRAGMA wal_autocheckpoint=0;
+                    CREATE TABLE t (x);
+                    INSERT INTO t VALUES (zeroblob(4194304));
+                """)
+                # Commit while the backup has its first chunk. Only the live history should change.
+                pause.side_effect = lambda _: con.execute("INSERT INTO t VALUES ('later')")
                 self.assertEqual(auto.copy_db(src, dst), 0)
+                self.assertGreater(con.execute("SELECT count(*) FROM t").fetchone()[0], 1)
                 auto.check_db(dst)
                 with contextlib.closing(sqlite3.connect(f"file:{dst}?immutable=1", uri=True)) as c:
-                    self.assertEqual(c.execute("SELECT count(*) FROM t").fetchone()[0], 1000)
+                    self.assertEqual(c.execute("SELECT length(x) FROM t").fetchall(), [(4194304,)])
+
+                pause.reset_mock(side_effect=True)
+                self.assertEqual(con.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+                self.assertEqual(auto.copy_db(src, dst + ".rollback"), 0)
+                pause.assert_not_called()
+
                 was = os.stat(dst).st_ino
                 os.utime(dst, (time.time() + 5,) * 2)
                 self.assertEqual(auto.copy_db(src, dst), 0)

@@ -53,5 +53,5 @@ def refresh(cfg, by, arg):
         return {"ok": True, "message": "Requested a fresh history copy and restore test. Check box copies status for the result."}
     reasons = {"off": "Run this on the selected standby with scheduled history copies enabled.",
                "busy": "A transfer is already starting or running. Check box copies status.",
-               "recent": "The last attempt was less than 20 minutes ago. Check box copies status."}
+               "recent": "Wait at least 20 minutes after the last attempt finishes. Check box copies status."}
     return {"ok": False, "error": reasons.get(state, "Could not start the transfer. Check box copies status.")}

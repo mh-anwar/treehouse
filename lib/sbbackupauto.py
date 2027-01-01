@@ -755,7 +755,19 @@ def copy_t3(cfg, run=subprocess.run):
     return out
 
 
-def copy_db(src, dst, *, yield_io=None):
+def _yield_on_stalls():
+    # Some NVMe schedulers ignore ionice. Leave gaps for foreground reads on
+    # busy drives, with at most a minute of deliberate pauses per database.
+    left = 1500
+    def step():
+        nonlocal left
+        if left and sb.read_psi("io", include_recent=True).get("full", 0) >= 25:
+            left -= 1
+            time.sleep(0.04)
+    return step
+
+
+def copy_db(src, dst):
     """As the account: src's content into dst with SQLite's online backup; nothing to do when src hasn't changed."""
     def changed(p):
         try:
@@ -779,7 +791,7 @@ def copy_db(src, dst, *, yield_io=None):
     a = sqlite3.connect(f"file:{urllib.parse.quote(src)}?mode=ro", uri=True, timeout=30)
     b = sqlite3.connect(tmp)
     try:
-        if yield_io is None or a.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        if a.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
             a.backup(b)
         else:
             # Pin one read snapshot across backup steps. Without this, writes from
@@ -788,6 +800,7 @@ def copy_db(src, dst, *, yield_io=None):
             a.execute("BEGIN")
             a.execute("SELECT count(*) FROM sqlite_schema").fetchone()
             pages = max(1, (4 << 20) // a.execute("PRAGMA page_size").fetchone()[0])
+            yield_io = _yield_on_stalls()
             def progress(status, remaining, total):
                 if status == sqlite3.SQLITE_OK and remaining:
                     yield_io()

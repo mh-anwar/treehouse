@@ -16,6 +16,14 @@ import urllib.parse
 
 OWNER_CHECK_SECONDS = 900
 
+HAS_CONVERSATION = """
+SELECT 1 FROM orchestration_v2_projection_threads AS t
+JOIN projection_projects AS p ON p.project_id = t.project_id
+JOIN orchestration_v2_projection_messages AS m ON m.thread_id = t.thread_id
+WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND m.role IN ('user', 'assistant')
+LIMIT 1
+"""
+
 REASONS = {
     "busy": "A transfer or restore is using the standby history. Try again after it finishes.",
     "switched": "The main machine, role or selected history changed during the check. Run the test again.",
@@ -31,7 +39,7 @@ REASONS = {
 }
 
 
-def inspect_copy(path, now, max_age):
+def inspect_copy(path, now, max_age, *, defer_integrity=False):
     """Inspect a single self-contained snapshot, never sqlite sidecars, raw messages or account data."""
     def stamp():
         st = os.lstat(path)
@@ -58,16 +66,12 @@ def inspect_copy(path, now, max_age):
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA temp_store=MEMORY")
-            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+            # Only a sender with an explicit promise of full verification on
+            # receipt can defer this scan. Every saved copy is checked locally.
+            if not defer_integrity and db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                 return {"state": "unreadable"}
             # A database can be valid SQLite and still be an empty replacement or have only deleted threads.
-            row = db.execute("""
-                SELECT 1 FROM orchestration_v2_projection_threads AS t
-                JOIN projection_projects AS p ON p.project_id = t.project_id
-                JOIN orchestration_v2_projection_messages AS m ON m.thread_id = t.thread_id
-                WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND m.role IN ('user', 'assistant')
-                LIMIT 1
-            """).fetchone()
+            row = db.execute(HAS_CONVERSATION).fetchone()
         if before != stamp() or sidecars():
             return {"state": "changed"}
         return {"state": "ok" if row else "empty", "age_s": max(0, int(age))}
