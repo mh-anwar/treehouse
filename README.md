@@ -18,6 +18,15 @@ Turn a spare x86-64 computer running NixOS into a fast machine for AI coding age
 
 ## Get started
 
+On Windows, macOS or Linux, plug in a spare USB stick (4 GB or larger) and paste this into your coding agent:
+
+> Follow https://github.com/mh-anwar/treehouse/blob/main/docs/usb-stick.md to make and verify my installer.
+> Discover what you can, join my existing group if I have one, and ask only for missing details.
+> Keep secrets in private prompts. Show me both drives and wait for my yes before erasing anything.
+> Stay with me through the first chat.
+
+The target needs a 64-bit Intel or AMD PC with UEFI and Secure Boot off. Back up both drives first.
+
 **[Set up your first machine](docs/getting-started.md)**. The guide includes a request you can
 give your agent, the first sign-in, backup checks and options for outage alerts.
 
