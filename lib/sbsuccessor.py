@@ -197,6 +197,7 @@ class WitnessState:
         if not r:
             return {}
         return {"epoch": r["epoch"], "main": r["main"], "members": list(r["members"]),
+                "capture": r.get("capture", 0),
                 "wait_s": witness_wait(r.get("wait_s", WAIT_S)),
                 "counter": r["counter"], "forced": bool(r.get("forced")), "why": r.get("why") or "",
                 "homes": dict(r.get("homes") or {})}

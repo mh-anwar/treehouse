@@ -293,7 +293,8 @@ export class SuccessorWitness {
       const auth = this._loadAuth();
       if (!auth) return reply({ ok: false, error: "not initialised" });
       return reply({ ok: true, epoch: auth.epoch, main: auth.main, counter: auth.counter,
-        members: auth.members, wait_s: (auth.wait_ms || WAIT_MS_DEFAULT) / 1000 });
+        members: auth.members, capture: auth.capture || 0, managed: auth.managed === true, restarting: now < auth.restart_until_ms,
+        wait_s: (auth.wait_ms || WAIT_MS_DEFAULT) / 1000 });
     }
 
     if (url.pathname === "/renew") {
@@ -303,7 +304,7 @@ export class SuccessorWitness {
       const auth = this._loadAuth();
       if (!auth) return reply({ ok: false, error: "not initialised" });
       if (sender !== auth.main || Number(req.epoch) !== auth.epoch) {
-        return reply({ ok: false, error: "stale epoch or not main", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        return reply({ ok: false, error: "stale epoch or not main", capture: auth.capture || 0, epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       if (!auth.reply_token || req.ack_token !== auth.reply_token) {
         // The last reply may have been lost. Echoing this new token proves the main machine hears replies again; until
@@ -312,6 +313,7 @@ export class SuccessorWitness {
         this._saveAuth(auth);
         return reply({ ok: false, error: "missing proof of previous reply", challenge: nextTok, epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
+      auth.managed = req.managed === true;
       auth.counter += 1;
       auth.boot_id = String(req.boot_id || "");
       auth.reply_token = nextTok;
@@ -327,6 +329,7 @@ export class SuccessorWitness {
       const commitNow = Date.now();
       const auth = this._loadAuth();
       if (!auth) return reply({ ok: false, error: "not initialised" });
+      if (req.managed !== true || !auth.managed) return reply({ ok: false, error: "main is not armed" });
       const waitMs = Math.max(WAIT_MS_DEFAULT, auth.wait_ms || 0, requestedMs);
       if (!auth.members.includes(sender) || sender === auth.main) {
         return reply({ ok: false, error: "not eligible", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
@@ -341,6 +344,7 @@ export class SuccessorWitness {
       if (commitNow - base < waitMs) {
         return reply({ ok: false, error: "silence window not elapsed", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
+      auth.capture = Number.isSafeInteger(req.capture) ? req.capture : 0;
       auth.epoch += 1;
       auth.main = sender;
       auth.counter = 1;
