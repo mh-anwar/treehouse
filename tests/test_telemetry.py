@@ -180,9 +180,97 @@ class CollectorTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def collector(self, state):
+    def collector(self, state, journal=False):
         b = self.box
-        return T.Collector("testbox", state, proc=b.proc, sys_dir=b.sys, cgroup=b.cg, journal=False)
+        return T.Collector("testbox", state, proc=b.proc, sys_dir=b.sys, cgroup=b.cg, journal=journal)
+
+    @unittest.mock.patch.object(T.subprocess, "run")
+    def test_busy_disk_keeps_counters_and_catches_up_from_cursor_on_recovery(self, run):
+        _, st = self.collector({}).collect(NOW)
+        st["journal"] = {"cursor": "before"}
+        io = os.path.join(self.box.proc, "pressure", "io")
+        write(io, "full avg10=76 total=45000000\n")
+        write(os.path.join(self.box.proc, "vmstat"), "oom_kill 1\n")
+        data, st = self.collector(st, journal=True).collect(NOW + 60)
+        run.assert_not_called()
+        sample = data["samples"][0]
+        self.assertEqual((sample["psi_io_full"], sample["oom_kills"]), (75, 1))
+
+        write(io, "full avg10=0 total=45000000\n")
+        failure = entry("app.service: Failed with result 'exit-code'.", NOW + 30, __CURSOR="after")
+        run.return_value = T.subprocess.CompletedProcess([], 0, json.dumps(failure), "")
+        data, st = self.collector(st, journal=True).collect(NOW + 120)
+        self.assertIn("--after-cursor=before", run.call_args.args[0])
+        self.assertEqual([(e["kind"], e["ts"]) for e in data["events"]], [("unit_failed", NOW + 30)])
+        self.assertEqual(st["journal"]["cursor"], "after")
+
+    @unittest.mock.patch.object(T.subprocess, "run")
+    def test_sustained_stall_bounds_wait_and_preserves_initial_window_on_error(self, run):
+        write(os.path.join(self.box.proc, "pressure", "io"), "full avg10=25 total=0\n")
+        st = {"boot_id": "boot-1"}
+        for minute in range(5):
+            _, st = self.collector(st, journal=True).collect(NOW + minute * 60)
+        run.assert_not_called()
+        run.return_value = T.subprocess.CompletedProcess([], 1, "", "journal unavailable")
+        with unittest.mock.patch.object(T.sys, "stderr"):
+            _, st = self.collector(st, journal=True).collect(NOW + 300)
+        run.assert_called_once()
+        run.return_value = T.subprocess.CompletedProcess([], 1, "", "")
+        for minute in range(6, 11):
+            _, st = self.collector(st, journal=True).collect(NOW + minute * 60)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertIn(f"--since=@{NOW - 86400 - 2}", call.args[0])
+
+    def test_workload_io_counts_only_same_live_unit_and_whole_disk(self):
+        b = self.box
+        write(os.path.join(b.proc, "diskstats"), "".join(
+            dev + " 1 2 3 4 5 6 7 8 9 10 11\n" for dev in ("259 0 nvme0n1", "259 1 nvme0n1p1", "8 0 sda")))
+        docker = b.container("a" * 64, 0, 0)
+        chat = os.path.join(os.path.dirname(docker), "sb-t3.service")
+        nix = os.path.join(b.cg, "system.slice", "nix-daemon.service")
+
+        def set_io(path, n):
+            write(os.path.join(path, "io.stat"),
+                  f"259:0 wbytes={n << 20} rios=1 wios={n} rbytes=0\n"
+                  f"259:1 wbytes={n << 20} rios=1 wios={n} rbytes=0\n"
+                  f"8:0 rbytes={n * 4096} wbytes=0 rios={n} wios=0\n")
+
+        for path in (b.slice, docker, chat, nix):
+            set_io(path, 1)
+        first, state = self.collector({}).collect(NOW)
+        self.assertFalse(first["workload_io"])
+        for path, n in ((b.slice, 11), (docker, 9), (chat, 3), (nix, 20)):
+            set_io(path, n)
+        for path, avg in ((docker, 94), (chat, 6)):
+            write(os.path.join(path, "io.pressure"), f"some avg10=99 total=1234\nfull avg10={avg} total=123\n")
+        write(os.path.join(docker, "io.max"), "259:0 rbps=max wbps=16777216\n"
+              "259:1 wbps=4096\n8:0 rbps=1000 wbps=max\n")
+        data, state = self.collector(json.loads(json.dumps(state))).collect(NOW + 60)
+        rows = data["workload_io"]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual({r["unit"]: r["write_bytes"] // T.MB for r in rows if r["dev"] == "nvme0n1"},
+                         {os.path.basename(b.slice): 10, "a" * 12: 8, "sb-t3.service": 2, "nix-daemon.service": 19})
+        own = T.for_user(data, ME)
+        self.assertEqual(sorted(r["read_ops"] for r in own["workload_io"] if r["dev"] == "sda"), [2, 8, 10])
+        self.assertCountEqual([(r["unit"], r["psi_io_full_avg10"], r["write_limits"]) for r in own["workload_waits"]],
+                              [("a" * 12, 94, "nvme0n1 16 MiB/s"), ("sb-t3.service", 6, None)])
+        for table in ("workload_io", "workload_waits"):
+            self.assertFalse(T.for_user(data, "other")[table])
+        set_io(b.slice, 2)  # reset
+        os.rename(docker, docker + ".gone")
+        set_io(docker, 99)  # even higher counters belong to another cgroup
+        write(os.path.join(nix, "io.stat"), "8:0 rios=100 wios=0 rbytes=missing\n")
+        write(os.path.join(chat, "io.pressure"), "full avg10=0 total=123\n")
+        write(os.path.join(docker, "io.pressure"), "full avg10=nan total=1\n")
+        data, state = self.collector(state).collect(NOW + 120)
+        self.assertFalse(data["workload_io"])
+        # Missing averages are unknown. A measured zero survives even without an io.stat file.
+        self.assertEqual([(r["unit"], r["psi_io_full_avg10"]) for r in data["workload_waits"]],
+                         [("sb-t3.service", 0)])
+        set_io(chat, 500)
+        data, _ = self.collector(state).collect(NOW + 120 + T.MAX_INTERVAL_S + 1)
+        self.assertFalse(data["workload_io"])
 
     def test_two_samples_make_deltas(self):
         b = self.box
@@ -262,7 +350,12 @@ class CollectorTest(unittest.TestCase):
         data = {"samples": [{"ts": 1}], "slices": [{"user": "a"}, {"user": "b"}, {"user": ""}],
                 "procs": [{"user": "a"}, {"user": "b"}], "events": [{"user": ""}, {"user": "b"}],
                 "agents": [{"user": "b"}], "containers": [{"user": ""}], "disks": [{}], "diskio": []}
-        out = T.for_user(data, "a")
+        # A single-account call cannot catch accidental sharing of the mutable per-user lists.
+        views = T.split_by_user(data, ["a", "b", "idle"])
+        out = views["a"]
+        self.assertEqual(views["b"]["procs"], [{"user": "b"}])
+        self.assertEqual(views["idle"]["procs"], [])
+        self.assertEqual(views["idle"]["slices"], [{"user": ""}])
         self.assertEqual(out["slices"], [{"user": "a"}, {"user": ""}])
         self.assertEqual(out["procs"], [{"user": "a"}])
         self.assertEqual(out["events"], [{"user": ""}])
@@ -335,7 +428,8 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.q("SELECT count(*) FROM samples_hourly")[0][0], 24 * 60)   # roll-ups untouched
 
     def test_export_import_and_read(self):
-        T.store(self.con, {"samples": [sample(NOW - 60), sample(NOW)],
+        wait = {"ts": NOW, "box": "b1", "user": "lee", "kind": "container", "unit": "job", "psi_io_full_avg10": 94}
+        T.store(self.con, {"samples": [sample(NOW - 60), sample(NOW)], "workload_waits": [wait],
                            "events": [{"ts": NOW, "box": "b1", "kind": "boot", "detail": "clean"}]})
         T.close(self.con)
         self.assertFalse(os.path.exists(self.path + "-wal"))      # folded in for read-only readers
@@ -344,8 +438,16 @@ class StoreTest(unittest.TestCase):
         n = T.import_lines(dst, lines + [json.dumps({"t": "sqlite_master", "c": ["x"], "r": [[1]]}),
                                          json.dumps({"t": "samples", "c": ["ts", "box; DROP TABLE x"], "r": [[1, 2]]}),
                                          "not json"])
-        self.assertEqual(n, {"samples": 2, "events": 1})
-        self.assertEqual(T.import_lines(dst, lines), {"samples": 2, "events": 1})   # again: replaced, not doubled
+        self.assertEqual(n, {"samples": 2, "events": 1, "workload_waits": 1})
+        writes = dst.total_changes
+        self.assertEqual(T.import_lines(dst, lines), n)  # the overlap is received again, without rewriting it
+        self.assertEqual(dst.total_changes, writes)
+        # A later correction can add or clear a previously unknown limit.
+        cols = list(wait) + ["write_limits"]
+        for limit in ("sda 8 MiB/s", None):
+            corrected = json.dumps({"t": "workload_waits", "c": cols, "r": [[*wait.values(), limit]]})
+            T.import_lines(dst, [corrected])
+            self.assertEqual(T.why_at(dst, "b1", NOW, "lee")["workload_waits"][0]["write_limits"], limit)
         self.assertEqual(dst.execute("SELECT count(*) FROM samples").fetchone()[0], 2)
         self.assertEqual(dst.execute("SELECT count(*) FROM events").fetchone()[0], 1)
         dst.close()
@@ -478,7 +580,17 @@ class Detectors(unittest.TestCase):
 
     def test_summary_renders(self):
         S = [sample(NOW - 3600 + i * 60) for i in range(60)]
-        S[30].update(psi_mem=50, psi_mem_full=20, mem_used_mb=15500)
+        S[30].update(psi_mem=50, psi_mem_full=20, mem_used_mb=15500, psi_io_full=90)
+        point = {"ts": S[30]["ts"], "box": "b1"}
+        T.store(self.con, {"diskio": [dict(point, dev="sda", util_pct=43)], "workload_waits": [
+            dict(point, user="sam", kind="container", unit="aaa", psi_io_full_avg10=94, write_limits="sda 8 MiB/s"),
+            dict(point, user="lee", kind="service", unit="sb-t3.service", psi_io_full_avg10=6)]})
+        T.store(self.con, {"workload_io": [
+            {"ts": S[30]["ts"], "box": "b1", "user": user, "kind": kind, "unit": unit, "dev": "sda",
+             "read_bytes": read * T.MB, "write_bytes": written * T.MB, "read_ops": read, "write_ops": written}
+            for user, kind, unit, read, written in (("sam", "account", "user-1.slice", 0, 100),
+                                                    ("sam", "container", "aaa", 0, 70),
+                                                    ("", "service", "nix-daemon.service", 110, 1))]})
         T.store(self.con, {"samples": S, "procs": [{"ts": S[30]["ts"], "box": "b1", "user": "sam", "pid": 1,
                                                     "name": "python3 pytest", "cpu_pct": 400.0, "rss_mb": 9000}]})
         res = T.summary(self.con, 24, None, NOW)
@@ -486,6 +598,22 @@ class Detectors(unittest.TestCase):
         self.assertIn("Worst moments:", text)
         self.assertIn("memory 97% used, memory stall 50%", text)
         self.assertIn("busiest: sam/python3 pytest 400% CPU", text)
+        self.assertIn("disk stall 90%", text)
+        self.assertIn("Drive busy during sample: sda 43%", text)
+        self.assertIn("Chat full I/O wait (10 s average, highest first): lee/sb-t3.service 6%", text)
+        self.assertIn("Docker full I/O wait (10 s average, highest first): "
+                      "sam/aaa 94% (write limit observed: sda 8 MiB/s)", text)
+        lee = T.why_at(self.con, **point, user="lee")
+        self.assertEqual([r["unit"] for r in lee["workload_waits"]], ["sb-t3.service"])
+        self.assertFalse(lee["workload_io"] or lee["procs"])
+        self.assertIn("sda account totals — top write sam 100.00 MiB", text)
+        self.assertIn("sda observed jobs — top read system/nix-daemon.service 110.00 MiB (110 ops), "
+                      "top write sam/aaa 70.00 MiB", text)
+        self.con.execute("DROP TABLE workload_waits")
+        self.assertIn("sda account totals", T.render_summary(T.summary(self.con, 24, None, NOW)))
+        self.con.execute("DROP TABLE workload_io")
+        self.con.execute("DROP TABLE diskio")
+        self.assertIn("memory stall 50%", T.render_summary(T.summary(self.con, 24, None, NOW)))
         self.assertIn("No telemetry", T.render_summary(T.summary(self.con, 24, "nope", NOW)))
 
 

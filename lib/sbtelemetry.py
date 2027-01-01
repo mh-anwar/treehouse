@@ -2,9 +2,9 @@
 agent they ask) can find bad patterns later: what froze a box, who ran out of memory, which agents loop, disk filling
 up, services crash-looping.
 
-Collection (root, `sharedbox-health sample`, every minute, nice 10 + idle IO): plain /proc, /sys and cgroup reads,
-one `journalctl` call that starts where the last one stopped, and nothing else. No agent or LLM is ever involved;
-the detectors are SQL plus a little arithmetic. Agents come in only when someone asks one to read the data.
+Collection (root, `sharedbox-health sample`, every minute, nice 10 + low priority IO): plain /proc, /sys and cgroup reads,
+plus a resumable journal scan, batched when the disk is stalling. The detectors use SQL and arithmetic.
+Agents come in only when someone asks one to read the data.
 
 Storage: one SQLite file per box, STATE_DIR/telemetry/telemetry.db (WAL while the collector writes). Raw rows are
 kept TELEMETRY_RAW_DAYS (14), hourly roll-ups and events TELEMETRY_KEEP_DAYS (400); the file is capped at
@@ -18,6 +18,13 @@ changed under them.
 
 What is stored about processes: the kernel's short name (comm) and, for interpreters (node, python, ...), the name
 of a known tool from an allowlist (`node vite`, `python3 pytest`). Never arguments, paths, prompts or environment.
+
+During disk stalls, `box telemetry` shows the busiest recorded readers and writers per whole drive.
+workload_io keeps only minute deltas for active accounts, fixed services and container IDs.
+workload_waits records the kernel's 10-second full I/O pressure average once per chat service
+and Docker scope, plus local write limits observed at sample time. Limits can change between samples.
+Account totals already include their children. A job that starts and exits between readings can go
+unobserved. The counters show activity during the stall and cannot prove which job caused it.
 
 Fleet: `box telemetry pull` copies what the account can read on every machine (all of it for the owner, their own rows
 for anyone else) into ~/me/telemetry.db, over the account's own federation SSH login, like `box me pull`.
@@ -52,12 +59,15 @@ GAP_S = 180               # two samples further apart than this (same boot) = th
 MAX_INTERVAL_S = 900      # deltas over longer gaps are meaningless
 TOP_N = 12                # processes kept per sample, by CPU and by memory (each)
 NICE = ("nice", "-n", "15", "ionice", "-c", "3")
-JOURNAL_FIRST_LOOKBACK = "-24h"
+JOURNAL_BUSY_INTERVAL = 300  # still collect failure details every five minutes during a prolonged disk stall
+JOURNAL_BUSY_FULL = 25       # same full IO stall threshold as the check queue
 JOURNAL_PATTERN = ("Out of memory|oom-kill:|Killed process|sending SIG|Failed with result|Scheduled restart job|"
                    "killed by the OOM|due to memory|blocked for more than|I/O error|Start request repeated|"
                    "EXT4-fs error|critical medium error|net-guard: ")
-RAW_TABLES = ("samples", "disks", "diskio", "slices", "procs", "agents", "containers")
-HOURLY_TABLES = tuple(t + "_hourly" for t in RAW_TABLES)
+ROLLUP_SOURCES = ("samples", "disks", "diskio", "slices", "procs", "agents", "containers")
+HOURLY_TABLES = tuple(t + "_hourly" for t in ROLLUP_SOURCES)
+# Diagnostic deltas belong to exact sample windows. Do not keep long-term per-device unit histories.
+RAW_TABLES = ROLLUP_SOURCES + ("workload_io", "workload_waits")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -75,6 +85,13 @@ CREATE TABLE IF NOT EXISTS disks(ts INTEGER NOT NULL, box TEXT NOT NULL, mount T
   total_gb REAL, free_gb REAL, PRIMARY KEY(ts, box, mount)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS diskio(ts INTEGER NOT NULL, box TEXT NOT NULL, dev TEXT NOT NULL,
   read_mb REAL, write_mb REAL, util_pct REAL, PRIMARY KEY(ts, box, dev)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS workload_io(ts INTEGER NOT NULL, box TEXT NOT NULL, user TEXT NOT NULL,
+  kind TEXT NOT NULL, unit TEXT NOT NULL, dev TEXT NOT NULL,
+  read_bytes INTEGER, write_bytes INTEGER, read_ops INTEGER, write_ops INTEGER,
+  PRIMARY KEY(ts, box, user, kind, unit, dev)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS workload_waits(ts INTEGER NOT NULL, box TEXT NOT NULL, user TEXT NOT NULL,
+  kind TEXT NOT NULL, unit TEXT NOT NULL, psi_io_full_avg10 REAL NOT NULL, write_limits TEXT,
+  PRIMARY KEY(ts, box, user, kind, unit)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS slices(ts INTEGER NOT NULL, box TEXT NOT NULL, slice TEXT NOT NULL, user TEXT NOT NULL,
   cpu_pct REAL, mem_mb INTEGER, cache_mb INTEGER, swap_mb INTEGER, pids INTEGER, psi_mem REAL, psi_mem_full REAL,
   oom_kills INTEGER, mem_high_events INTEGER, mem_max_events INTEGER,
@@ -128,7 +145,9 @@ CREATE TABLE IF NOT EXISTS plan_usage(ts INTEGER NOT NULL, box TEXT NOT NULL, us
 """
 
 # Primary-key columns per table (imports from other boxes replace rows by these); events dedupe by UNIQUE.
-KEYS = {"samples": ("ts", "box"), "disks": ("ts", "box", "mount"), "diskio": ("ts", "box", "dev"),
+KEYS = {"workload_io": ("ts", "box", "user", "kind", "unit", "dev"),
+        "workload_waits": ("ts", "box", "user", "kind", "unit"),
+        "samples": ("ts", "box"), "disks": ("ts", "box", "mount"), "diskio": ("ts", "box", "dev"),
         "slices": ("ts", "box", "slice"), "procs": ("ts", "box", "pid"), "agents": ("ts", "box", "pid"),
         "containers": ("ts", "box", "id"), "samples_hourly": ("ts", "box"), "disks_hourly": ("ts", "box", "mount"),
         "diskio_hourly": ("ts", "box", "dev"), "slices_hourly": ("ts", "box", "slice"),
@@ -218,7 +237,8 @@ def parse_psi(text):
         kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
         try:
             out[parts[0]] = int(kv.get("total", 0))
-            out[parts[0] + "_avg10"] = float(kv.get("avg10", 0))
+            if "avg10" in kv:
+                out[parts[0] + "_avg10"] = float(kv["avg10"])
         except ValueError:
             pass
     return out
@@ -481,11 +501,14 @@ class Collector:
         out = {t: [] for t in RAW_TABLES}
         out["events"] = []
         s = {"ts": now, "box": self.box, "interval_s": dt}
-        self._box(s, old, new, dt)
+        io_full = self._box(s, old, new, dt)
         out["disks"], out["diskio"] = self._disks(now, old, new, dt)
         root = next((d for d in out["disks"] if d["mount"] == "/"), None)
         if root:
             s["disk_total_gb"], s["disk_free_gb"] = root["total_gb"], root["free_gb"]
+        self.io_rows = out["workload_io"]
+        self.wait_rows = out["workload_waits"]
+        new["workload_io"] = {}
         out["slices"] = self._slices(now, old, new, dt)
         procs = self._procs(old, new, dt)
         s["procs"] = len(procs)
@@ -499,7 +522,7 @@ class Collector:
             out["events"].append({"ts": float(old["ts"]), "kind": "sample_gap", "user": "", "unit": "",
                                   "detail": "", "value": now - old["ts"]})
         if self.journal:
-            out["events"] += self._journal(old, new)
+            out["events"] += self._journal(old, new, io_full)
         if self.box_events:
             out["events"] += self._box_events(old, new)
         s["collect_ms"] = int((time.monotonic() - t0) * 1000)
@@ -572,6 +595,7 @@ class Collector:
                if ln.startswith("cpu MHz")]
         mhz = [m for m in mhz if m]
         s["cpu_mhz"] = int(sum(mhz) / len(mhz)) if mhz else None
+        return psi["io"].get("full_avg10", 0)
 
     def _temp(self):
         cpu, other = [], []
@@ -595,7 +619,10 @@ class Collector:
             disks.append({"ts": now, "mount": mnt, "dev": os.path.basename(dev),
                           "total_gb": round(st.f_blocks * st.f_frsize / 1e9, 2),
                           "free_gb": round(st.f_bavail * st.f_frsize / 1e9, 2)})
-        cur = parse_diskstats(_read(self._p("diskstats")))
+        stats = _read(self._p("diskstats")) or ""
+        cur = parse_diskstats(stats)
+        self.devices = {f"{p[0]}:{p[1]}": p[2] for p in map(str.split, stats.splitlines())
+                        if len(p) >= 14 and p[2] in cur}
         new["diskio"] = cur
         io = []
         for dev, (r, w, ticks) in cur.items():
@@ -606,6 +633,61 @@ class Collector:
                        "write_mb": rnd((w - o[1]) * 512 / MB),
                        "util_pct": rnd(min(100.0, (ticks - o[2]) / (dt * 10)))})
         return disks, io
+
+    def _workload_wait(self, path, user, kind, unit):
+        # Pressure belongs to the whole cgroup, even if no I/O completed on any drive.
+        full = parse_psi(_read(os.path.join(path, "io.pressure"), 1024)).get("full_avg10")
+        if full is None or not 0 <= full <= 100:
+            return
+        limits = []
+        for line in (_read(os.path.join(path, "io.max"), 65536) or "").splitlines():
+            fields = line.split()
+            if not fields or fields[0] not in self.devices:
+                continue
+            for field in fields[1:]:
+                if re.fullmatch(r"wbps=[1-9][0-9]{0,19}", field):
+                    rate = int(field[5:])
+                    speed = f"{rate // MB} MiB/s" if rate % MB == 0 else f"{rate} B/s"
+                    limits.append(f"{self.devices[fields[0]]} {speed}")
+        self.wait_rows.append({"user": user, "kind": kind, "unit": unit, "psi_io_full_avg10": full,
+                               "write_limits": ", ".join(sorted(limits)) or None})
+
+    def _workload_io(self, new, path, user, kind, unit):
+        if kind == "container" or unit == "sb-t3.service":
+            self._workload_wait(path, user, kind, unit)
+        # Only the same live cgroup and whole disk across consecutive samples. Never infer
+        # zero from a missing counter or charge a new process for its predecessor's traffic.
+        if not self.devices or not new["boot_id"]:
+            return
+        try:
+            with open(os.path.join(path, "io.stat")) as f:
+                inode = os.fstat(f.fileno()).st_ino
+                lines = f.read(65536).splitlines()
+        except OSError:
+            return
+        prev = (self.old.get("workload_io") or {}) if self.dt else {}
+        for line in lines:
+            fields = line.split()
+            if not fields or fields[0] not in self.devices:
+                continue
+            dev = self.devices[fields[0]]
+            try:
+                counters = dict(kv.split("=", 1) for kv in fields[1:])
+                cur = [int(counters[k]) for k in ("rbytes", "wbytes", "rios", "wios")]
+            except (KeyError, ValueError):
+                continue
+            if min(cur) < 0:
+                continue
+            key = f"{inode}/{user}/{kind}/{unit}/{fields[0]}/{dev}"
+            new["workload_io"][key] = cur
+            if key not in prev or len(prev[key]) != len(cur):
+                continue
+            delta = [a - b for a, b in zip(cur, prev[key])]
+            if min(delta) < 0 or not any(delta):
+                continue
+            self.io_rows.append({"user": user, "kind": kind, "unit": unit, "dev": dev,
+                                 "read_bytes": delta[0], "write_bytes": delta[1],
+                                 "read_ops": delta[2], "write_ops": delta[3]})
 
     # ---- per account / slice
     def _slice_paths(self):
@@ -620,6 +702,13 @@ class Collector:
     def _slices(self, now, old, new, dt):
         rows, st = [], {}
         for name, user, path in self._slice_paths():
+            if user:
+                self._workload_io(new, path, user, "account", name)
+                app = os.path.join(path, "user@" + name.removeprefix("user-").removesuffix(".slice") + ".service", "app.slice")
+                self._workload_io(new, os.path.join(app, "sb-t3.service"), user, "service", "sb-t3.service")
+            elif name == "system.slice":
+                for unit in ("sharedbox-janitor.service", "nix-daemon.service"):
+                    self._workload_io(new, os.path.join(path, unit), "", "service", unit)
             cpu = parse_kv(_read(os.path.join(path, "cpu.stat"))).get("usage_usec")
             ms = parse_kv(_read(os.path.join(path, "memory.stat")))
             ev = parse_kv(_read(os.path.join(path, "memory.events")))
@@ -746,6 +835,7 @@ class Collector:
         st, rows, events = {}, [], []
         for cid, path in found.items():
             user = _user_of_cgroup(path)
+            self._workload_io(new, path, user, "container", cid[:12])
             o = prev.get(cid) or {}
             name = o.get("name")
             if name is None:
@@ -785,16 +875,26 @@ class Collector:
         return clean(name, 80) if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", name) else cid[:12]
 
     # ---- events from the journal (one call, starting where the last one stopped)
-    def _journal(self, old, new):
-        j = dict(old.get("journal") or {})
+    def _journal(self, old, new, io_full):
+        # Even a quiet, cursor-based query can fault in many MiB of journal indexes. Keep the minute
+        # counters live and defer only this scan. Pin the first 24h lookback across deferrals and failures.
+        now = new["ts"]
+        j = new["journal"] = dict(old.get("journal") or {})
+        if not j.get("cursor"):
+            j.setdefault("since", now - 86400)
+        due = j.setdefault("next_busy_scan", old.get("ts", now) + JOURNAL_BUSY_INTERVAL)
+        if io_full >= JOURNAL_BUSY_FULL and 0 < due - now <= JOURNAL_BUSY_INTERVAL:
+            return []
+        j["next_busy_scan"] = now + JOURNAL_BUSY_INTERVAL
+        return self._read_journal(j)
+
+    def _read_journal(self, j):
         cmd = ["journalctl", "-o", "json", "--no-pager", "-q",
                "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_TRANSPORT,_UID,_COMM"]
         if j.get("cursor"):
             cmd.append(f"--after-cursor={j['cursor']}")
-        elif j.get("since"):
-            cmd.append(f"--since=@{int(j['since']) - 2}")
         else:
-            cmd.append(f"--since={JOURNAL_FIRST_LOOKBACK}")
+            cmd.append(f"--since=@{int(j['since']) - 2}")
         if not j.get("no_grep"):
             cmd += ["-g", JOURNAL_PATTERN]
         cmd += ["_TRANSPORT=kernel", "+", "SYSLOG_IDENTIFIER=earlyoom", "+", "SYSLOG_IDENTIFIER=systemd-oomd", "+",
@@ -803,13 +903,15 @@ class Collector:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
-            new["journal"] = j
             print(f"telemetry journal: {e!r}", file=sys.stderr)
             return []
-        if r.returncode not in (0, 1) and "pattern" in (r.stderr or "").lower() and not j.get("no_grep"):
+        if r.returncode and "pattern" in (r.stderr or "").lower() and not j.get("no_grep"):
             j["no_grep"] = True   # journalctl built without PCRE: filter here instead
-            self.old = dict(old, journal=j)
-            return self._journal(self.old, new)
+            return self._read_journal(j)
+        if r.returncode and (r.returncode != 1 or j.get("no_grep") or r.stderr.strip()):
+            # A failed catch-up must not consume the cursor. With -g, status 1 alone means no matches.
+            print(f"telemetry journal: exit {r.returncode}", file=sys.stderr)
+            return []
         events, info, last = [], {}, None
         for line in r.stdout.splitlines():
             try:
@@ -822,11 +924,10 @@ class Collector:
                 events.append(ev)
         if last:
             j["cursor"] = last
-        elif r.returncode in (0, 1) and not r.stdout.strip():
+        elif not r.stdout.strip():
             # nothing matched: next time start from now, not from the old cursor (no re-scan of the quiet stretch)
             j.pop("cursor", None)
             j["since"] = started
-        new["journal"] = j
         return events
 
     BOX_EVENT_KINDS = ("t3_asleep", "t3_restarted", "t3_restart_failed", "t3_moved", "t3_move_failed", "t3_revived")
@@ -896,18 +997,28 @@ class Collector:
                  "value": round(down) if down is not None and 0 < down < 30 * 86400 else None}]
 
 
-def for_user(data, user):
-    """The rows one account may read: its own plus the machine-wide ones (box metrics, disks, system slices, events
-    that aren't about another account)."""
-    out = {}
-    for t, rows in data.items():
-        if t in ("samples", "disks", "diskio"):
-            out[t] = rows
-        elif t in ("slices", "events"):
-            out[t] = [r for r in rows if r.get("user", "") in ("", user)]
-        else:
-            out[t] = [r for r in rows if r.get("user") == user]
+def split_by_user(data, users):
+    """Route private rows once, even when many accounts have active disks and containers."""
+    out = {name: {} for name in users}
+    for table, rows in data.items():
+        public = table in ("samples", "disks", "diskio")
+        for tables in out.values():
+            tables[table] = rows if public else []
+        if public:
+            continue
+        for row in rows:
+            name = row.get("user", "")
+            if name == "" and table in ("slices", "events"):
+                for tables in out.values():
+                    tables[table].append(row)
+            elif name in out:
+                out[name][table].append(row)
     return out
+
+
+def for_user(data, user):
+    """A single account's own rows plus machine-wide metrics, disks, system slices and events."""
+    return split_by_user(data, [user])[user]
 
 
 # ---------------------------------------------------------------- storage
@@ -1167,6 +1278,7 @@ def run_root(cfg, sb, now=None, verbose=False):
                         os.unlink(f + ext)
                     except FileNotFoundError:
                         pass
+    per_user = split_by_user(data, names)
     for name in sorted(names):
         try:
             gid = private_gid(name)
@@ -1174,7 +1286,7 @@ def run_root(cfg, sb, now=None, verbose=False):
                 continue
             ucon = connect(os.path.join(udir, f"{name}.db"), gid)
             try:
-                store(ucon, for_user(data, name))
+                store(ucon, per_user[name])
                 if hourly:
                     rollup(ucon, now)
                     retention(ucon, raw_days, keep_days, cfg_num(cfg, "TELEMETRY_USER_MAX_MB", 128), now)
@@ -1395,13 +1507,68 @@ def badness(s, ncpu=None):
 
 def why_at(con, box, ts, user=None):
     """Who and what was using the machine at one moment: biggest accounts by memory, busiest processes, events nearby."""
+    params = (box, ts, user, user)
     slices = _rows(con, "SELECT user, slice, mem_mb, cpu_pct FROM slices WHERE box=? AND ts=? "
-                        "ORDER BY coalesce(mem_mb, 0) DESC LIMIT 3", (box, ts))
-    procs = _rows(con, "SELECT user, name, cpu_pct, rss_mb FROM procs WHERE box=? AND ts=? "
-                       "ORDER BY coalesce(cpu_pct, 0) + rss_mb / 100.0 DESC LIMIT 3", (box, ts))
+                        "AND (? IS NULL OR user='' OR user=?) ORDER BY coalesce(mem_mb, 0) DESC LIMIT 3", params)
+    procs = _rows(con, "SELECT user, name, cpu_pct, rss_mb FROM procs WHERE box=? AND ts=? AND (? IS NULL OR user=?) "
+                       "ORDER BY coalesce(cpu_pct, 0) + rss_mb / 100.0 DESC LIMIT 3", params)
     events = _rows(con, "SELECT ts, kind, user, unit, detail, value FROM events WHERE box=? AND ts BETWEEN ? AND ? "
-                        "AND kind NOT IN ('container_start') ORDER BY ts LIMIT 8", (box, ts - 600, ts + 600))
-    return {"slices": slices, "procs": procs, "events": events}
+                        "AND (? IS NULL OR user='' OR user=?) AND kind NOT IN ('container_start') ORDER BY ts LIMIT 8",
+                   (box, ts - 600, ts + 600, user, user))
+    # A read-only fleet database can predate these tables. Separate parent totals
+    # from their children. Neither totals across levels nor causality can be inferred.
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                        "AND name IN ('diskio', 'workload_io', 'workload_waits')")}
+    disks, io, waits = [], [], []
+    if "diskio" in tables:
+        disks = _rows(con, "SELECT dev, util_pct FROM diskio WHERE box=? AND ts=? AND util_pct IS NOT NULL "
+                           "ORDER BY util_pct DESC, dev LIMIT 3", (box, ts))
+    if "workload_io" in tables:
+        io = _rows(con, "SELECT user, kind, unit, dev, read_bytes, write_bytes, read_ops, write_ops "
+                        "FROM workload_io WHERE box=? AND ts=? AND (? IS NULL OR user=?) "
+                        "ORDER BY dev, user, kind, unit", params)
+    if "workload_waits" in tables:
+        waits = _rows(con, "SELECT user, kind, unit, psi_io_full_avg10, write_limits "
+                           "FROM workload_waits WHERE box=? AND ts=? AND (? IS NULL OR user=?) "
+                           "ORDER BY psi_io_full_avg10 DESC, user, unit", params)
+    return {"slices": slices, "procs": procs, "events": events, "diskio": disks,
+            "workload_io": io, "workload_waits": waits}
+
+
+def _io_waits(why):
+    disks = why.get("diskio", [])
+    if disks:
+        yield "Drive busy during sample: " + ", ".join(f"{d['dev']} {d['util_pct']:.0f}%" for d in disks)
+    for kind, label in (("service", "Chat"), ("container", "Docker")):
+        rows = [r for r in why.get("workload_waits", []) if r["kind"] == kind]
+        parts = []
+        for row in rows[:3]:
+            text = f"{row['user'] or 'system'}/{row['unit']} {row['psi_io_full_avg10']:g}%"
+            if row["write_limits"]:
+                text += f" (write limit observed: {row['write_limits']})"
+            parts.append(text)
+        if parts:
+            yield f"{label} full I/O wait (10 s average, highest first): " + ", ".join(parts)
+
+
+def _io_leaders(rows):
+    groups = {}
+    for row in rows:
+        level = "account totals" if row["kind"] == "account" else "observed jobs"
+        groups.setdefault((row["dev"], level), []).append(row)
+    for (dev, level), group in sorted(groups.items()):
+        parts = []
+        for op in ("read", "write"):
+            leader = max(group, key=lambda r: (r[op + "_bytes"], r[op + "_ops"]))
+            size, ops = leader[op + "_bytes"], leader[op + "_ops"]
+            if not (size or ops):
+                continue
+            label = leader["user"] or "system"
+            if leader["kind"] != "account":
+                label += "/" + leader["unit"]
+            parts.append(f"{op} {label} {size / MB:.2f} MiB ({ops} ops)")
+        if parts:
+            yield f"{dev} {level} — top " + ", top ".join(parts)
 
 
 def _dur(sec):
@@ -1544,6 +1711,9 @@ def render_summary(s):
             if y["procs"]:
                 L.append("      busiest: " + ", ".join(f"{r['user']}/{r['name']} {r['cpu_pct'] or 0:.0f}% CPU "
                                                       f"{_gb(r['rss_mb'])}" for r in y["procs"]))
+            if (io or 0) >= 1:
+                L.extend("      " + line for line in _io_waits(y))
+                L.extend("      " + line for line in _io_leaders(y.get("workload_io", [])))
             for e in y["events"]:
                 L.append(f"      {time.strftime('%H:%M', time.localtime(e['ts']))} {event_text(e)}")
         if d["notable"]:
@@ -1913,14 +2083,23 @@ def import_lines(con, lines):
             continue
         if table not in EXPORT_TABLES or not isinstance(cols, list) or not isinstance(rows, list):
             continue
-        known = set(columns(con, table))
-        if not cols or any(c not in known for c in cols):
+        known = columns(con, table)
+        if not cols or not all(isinstance(c, str) for c in cols) or not set(cols).issubset(known):
             continue
-        verb = "INSERT OR IGNORE" if table == "events" else "INSERT OR REPLACE"
+        verb = "INSERT OR IGNORE" if table == "events" else "INSERT"
+        sql = f"{verb} INTO {table}({','.join(cols)}) VALUES({','.join('?' * len(cols))})"
+        if table != "events":
+            # Every hourly pull repeats two hours of rows. A repeated reading must not dirty
+            # its page. IS NOT compares NULLs too, so late corrections still take effect.
+            # Use the entire target row to preserve REPLACE semantics with older senders.
+            fields = [c for c in known if c not in KEYS[table]]
+            updates = ",".join(f"{c}=excluded.{c}" for c in fields)
+            changed = " OR ".join(f"{c} IS NOT excluded.{c}" for c in fields)
+            sql += f" ON CONFLICT DO UPDATE SET {updates} WHERE {changed}"
         good = [tuple(r) for r in rows if isinstance(r, list) and len(r) == len(cols)
                 and all(v is None or isinstance(v, (int, float, str)) for v in r)]
         with con:
-            con.executemany(f"{verb} INTO {table}({','.join(cols)}) VALUES({','.join('?' * len(cols))})", good)
+            con.executemany(sql, good)
         counts[table] = counts.get(table, 0) + len(good)
     return counts
 
