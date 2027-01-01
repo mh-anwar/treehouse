@@ -334,6 +334,43 @@ class ServeMeta(unittest.TestCase):
             sb.load_config(), True))
 
 
+class ServersAfterStartup(unittest.TestCase):
+    """A server that used up its restarts before the network was there is started again once the machine is online."""
+
+    def tick(self, online=True, **changed):
+        jan = load("sbjan_boot", os.path.join(LIB, "sharedbox-janitor"))
+        unit = dict({"Id": "sb-bot.service", "ActiveState": "failed", "Result": "start-limit-hit", "UnitFileState": "enabled",
+                     "InactiveEnterTimestampMonotonic": "58000000"}, **changed)
+        other = {"Id": "sb-site.service", "ActiveState": "active", "Result": "success", "UnitFileState": "enabled",
+                 "InactiveEnterTimestampMonotonic": "0"}
+        show = "\n\n".join("\n".join(f"{k}={v}" for k, v in u.items()) for u in (other, unit)) + "\n"
+        ran = []
+
+        def run(cmd, **kw):
+            mine = cmd[:4] == ["systemctl", "--user", "-M", "ada@"]
+            ran.append(cmd[4:] if mine else cmd)
+            return subprocess.CompletedProcess(cmd, 0, show if mine and cmd[4] == "show" else "", "")
+
+        ada = mock.Mock(pw_uid=1001, pw_name="ada")
+        status = {"BackendState": "Running" if online else "Starting", "Self": {"Online": online}}
+        with mock.patch.object(jan.sb, "tailscale_status", lambda: status), mock.patch.object(jan.subprocess, "run", run), \
+                mock.patch.object(jan.os.path, "isdir", lambda p: True), contextlib.redirect_stdout(io.StringIO()):
+            jan.retry_boot_servers([ada])
+        return [c for c in ran if "show" not in c]
+
+    def test_started_again_once_online(self):
+        self.assertEqual(self.tick(), [["reset-failed", "sb-bot.service"], ["start", "--no-block", "sb-bot.service"]])
+
+    def test_left_alone(self):
+        for why, kw in {"still offline": {"online": False},
+                        "gave up long after startup": {"InactiveEnterTimestampMonotonic": "900000000"},
+                        "turned off by a person": {"UnitFileState": "disabled"},
+                        "still restarting": {"ActiveState": "activating"},
+                        "T3 has its own care": {"Id": "sb-t3.service"}}.items():
+            with self.subTest(why):
+                self.assertEqual(self.tick(**kw), [])
+
+
 class GroupServers(unittest.TestCase):
     def test_always_kept_running(self):
         cfg = sb.load_config()

@@ -162,6 +162,15 @@ def fed_ssh(dest, cmd, input_text=None, timeout=120):
                           timeout=timeout, stdin=None if input_text is not None else subprocess.DEVNULL)
 
 
+def fed_reachable(dest, timeout=20):
+    """Can this account sign in to that machine over SSH now. A machine that doesn't answer within timeout (on a slow
+    or dropping network) is "no", like one that refuses: never an exception that ends the whole pass."""
+    try:
+        return fed_ssh(dest, "true", timeout=timeout).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def fed_remote_json(dest, cmd, input_text=None, timeout=120):
     try:
         r = fed_ssh(dest, cmd, input_text, timeout)
