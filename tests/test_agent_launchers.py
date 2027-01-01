@@ -45,6 +45,36 @@ class AgentLaunchers(unittest.TestCase):
                                                          env=dict(os.environ, HOME=str(home)), text=True)
                         self.assertEqual(result, f"{version}:argument with spaces:1:1")
 
+    def test_codex_commands_outlive_the_thread_that_started_them(self):
+        """Codex's own way to start a command: SIGTERM for it when the starting thread ends, which happens while Codex runs."""
+        codex = """if 1:
+            import ctypes, subprocess, sys, threading
+            def start():
+                global p, first
+                p = subprocess.Popen(["bash", sys.argv[1], 'echo "$$ $0 $*"; sleep 1; echo "${BASH_ENV-unset}"; (exit 3)', "name", "a  b"],
+                                     stdout=subprocess.PIPE, text=True, preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))
+                first = p.stdout.readline()
+            t = threading.Thread(target=start); t.start(); t.join()
+            rest = p.stdout.read()
+            print([first == f"{p.pid} name a  b\\n", rest, p.wait()])"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store, bins, home = (Path(tmp) / name for name in ("agents", "bin", "home"))
+            bins.mkdir()
+            home.mkdir()
+            (home / ".bash_profile").write_text(f". {LIB.parent}/share/profile.sh\n")     # what /etc/profile does on a machine
+            with patch.object(tools.sb, "AGENTS_DIR", str(store)):
+                target = Path(tools.agent_root("@openai/codex")) / "current/node_modules/.bin/codex"
+                target.parent.mkdir(parents=True)
+                target.symlink_to(os.path.realpath(sys.executable))
+                text = tools.shim_text({}, "@openai/codex", "codex")
+            (bins / "codex").write_text(text.replace("/usr/lib/sharedbox/", f"{LIB.parent}/bin/"))
+            (bins / "codex").chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+            for flag in ("-c", "-lc"):
+                with self.subTest(flag):
+                    out = subprocess.check_output([str(bins / "codex"), "-I", "-c", codex, flag], env=dict(env, HOME=str(home)), text=True)
+                    self.assertEqual(out.strip(), str([True, "unset\n", 3]))
+
     def test_pin_cleanup_preserves_request_records_and_home_preferences(self):
         with tempfile.TemporaryDirectory() as tmp:
             state, home = Path(tmp) / "state", Path(tmp) / "home"

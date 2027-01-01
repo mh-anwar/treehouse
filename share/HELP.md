@@ -1261,6 +1261,14 @@ to do, what is still open. Not here and it is treehouse's or the machine's fault
 - Do: fewer workers (`--maxWorkers=2`, `-j4`), one big job at a time, under `heavy -- CMD`. Don't restart it unchanged.
 - Open: nothing. Without it the whole machine would freeze.
 
+**Commands in Codex end with 143, often several at once, and nothing says why**
+- See: exit code 143 after seconds or hours, no memory message; commands of other chats can end in the same second.
+- Check: `exec python3 -c 'import ctypes as c; v=c.c_int(); c.CDLL(None).prctl(2,c.byref(v)); print(v.value)'`: 15 means that a
+  command ends with the thread of Codex that started it, 0 means that it doesn't.
+- Do: start long ones with `tty: true`, or as `setpriv --pdeathsig clear bash -c 'CMD'`. Run again only what is missing.
+- Open: a bug of Codex (openai/codex issue 46702). treehouse's `codex` launcher switches this off for every Codex started since the
+  update. A command then keeps running if Codex itself crashes: `box running` shows it.
+
 **A build says `fatal error: openssl/ssl.h: No such file`, or a crate can't find a system library**
 - See: a C, Rust or Python package with native parts doesn't build; the same project builds on another Linux.
 - Check: the missing name ends in `.h` or `.pc`.

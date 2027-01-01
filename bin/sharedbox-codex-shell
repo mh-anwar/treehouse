@@ -1,0 +1,14 @@
+# sharedbox-codex-shell: what every bash started by Codex reads first. The codex launcher names it in BASH_ENV
+# (lib/sharedbox-tools); a login shell, which doesn't read that, gets here from share/profile.sh.
+# Codex starts a command so that it gets SIGTERM when its parent ends, and for the kernel the parent is the one thread
+# that started it. Codex retires such threads while it runs, so builds and tests ended with exit code 143, several in the
+# same second and in unrelated chats, and nothing said why (openai/codex issue 46702). So the shell starts once more without
+# that signal. It keeps its process number and group: stopping a command from Codex works as before.
+if [ -n "${BASH_EXECUTION_STRING:-}" ] && read -r _sb_up 2>/dev/null < "/proc/$PPID/comm" && [ "$_sb_up" = codex ]; then
+    unset BASH_ENV _sb_up      # neither its second start nor anything the command runs reads this again
+    if _sb_setpriv=$(type -P setpriv); then
+        _sb_how=-c; shopt -q login_shell && _sb_how=-lc
+        exec "$_sb_setpriv" --pdeathsig clear -- "$BASH" "$_sb_how" "$BASH_EXECUTION_STRING" "$0" "$@"
+    fi
+fi
+unset _sb_up _sb_setpriv

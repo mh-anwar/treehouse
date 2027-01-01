@@ -568,7 +568,9 @@ def shim_text(cfg, name, binary):
                '    *) [ -r "$d" ] && read -r t < "$d" && [ "$(date +%s)" -ge "$t" ] 2>/dev/null'
                ' && timeout -k 1 3 box _portal account-fresh codex </dev/null >/dev/null 2>&1 ;;\n'
                '    esac\n'
-               'fi\n')
+               'fi\n'
+               # its commands outlive the thread of Codex that started them (bin/sharedbox-codex-shell)
+               's=/usr/lib/sharedbox/sharedbox-codex-shell; [ -z "$BASH_ENV" ] && [ -r "$s" ] && export BASH_ENV="$s"\n')
     target = f"node_modules/.bin/{binary}"
     off = "DISABLE_AUTOUPDATER=1 OPENCODE_DISABLE_AUTOUPDATE=1"
     if name in MANIFEST:  # one binary under every name; its self-updater can't write /opt, so it must not try

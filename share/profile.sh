@@ -1,4 +1,6 @@
 # /etc/profile.d/sharedbox.sh: environment + login summary for sharedbox friends
+# a command of Codex: bin/sharedbox-codex-shell says why. First, because it starts the shell once more.
+case "${BASH_ENV:-}" in */sharedbox-codex-shell) [ -n "${BASH_VERSION:-}" ] && [ -r "$BASH_ENV" ] && . "$BASH_ENV" ;; esac
 if id -nG 2>/dev/null | tr ' ' '\n' | grep -qx "${SHAREDBOX_FRIENDS_GROUP:-friends}"; then
     _sb_conf=/etc/sharedbox/sharedbox.conf
     # agents are installed system-wide and updated daily by the owner
