@@ -49,6 +49,10 @@ DEAD_PHRASES = ("plan has ended", "payment is past due", "past due", "subscripti
 QUOTA_PHRASES = ("usage limit", "quota for this period", "reached your", "rate limit exceeded",
                  "weekly limit", "5-hour", "5 hour", "out of usage", "resource_exhausted", "quota_exceeded")
 MODEL_SCOPED_PHRASES = ("third-party", "switch to gemini", "model_quota_exceeded")
+# A provider may prefix an account-wide refusal with the selected model.
+# Narrow only when the limit itself names the model.
+MODEL_LIMIT = re.compile(r"\b(?:opus|sonnet|haiku|fable)(?:[ -]\d+(?:[.-]\d+)*)? (?:usage |rate )?limit\b"
+                         r"|\bcredentials for model ", re.I)
 
 
 def _iso_ts(v):
@@ -75,7 +79,7 @@ def classify_failure(failure, now, driver=""):
     msg = str(failure.get("message") or "")
     mlow = msg.lower()
     reset_at = int(_iso_ts(failure.get("resetAt")))
-    is_model_scoped = driver == "antigravity" or any(p in mlow or p in code for p in MODEL_SCOPED_PHRASES)
+    is_model_scoped = driver == "antigravity" or MODEL_LIMIT.search(msg) or any(p in mlow or p in code for p in MODEL_SCOPED_PHRASES)
     scope = "model" if is_model_scoped else "account"
 
     if cls == "transport_error" or "529" in code or any(f"_{s}" in code for s in ("500", "502", "503", "504")):
@@ -787,6 +791,21 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
             "target_model": target_model, "sent": True}
 
 
+def _narrow_recorded_limit(sub, item, seen):
+    """On upgrade, match an earlier account-wide 429 to this run without restarting its timer."""
+    cls = item["classification"]
+    if cls["status"] != 429:
+        return False
+    until = cls["reset_at"] if cls["reset_at"] > seen else seen + 3600
+    changed = False
+    for row in (sub.get("refusal_state") or {}).get("out") or ():
+        if isinstance(row, dict) and row.get("scope") == "account" and row.get("model") == item["model"] \
+                and row.get("until") == until and row.get("reason") == cls["reason"]:
+            row["scope"] = "model"
+            changed = True
+    return changed
+
+
 def tick(home, cfg, now=None, t3_exec=_default_t3_exec):
     """Single-instance locked background pass: scan failed threads, update dead accounts, report or continue."""
     now = now or time.time()
@@ -809,10 +828,14 @@ def tick(home, cfg, now=None, t3_exec=_default_t3_exec):
             prov = it["provider"]
             cls = it["classification"]
             rkey = move_key(it["thread_id"], it["run_id"])
-            if rkey in seen_ref:
-                continue
             sub = (st.get("subs") or {}).get(prov)
             if prov and isinstance(sub, dict):
+                # As in sbpause, the model can select just one account behind a proxy.
+                by_model = it["model"] and (sub.get("billing") == "proxy" or cls.get("scope") == "model")
+                if rkey in seen_ref:
+                    if by_model and _narrow_recorded_limit(sub, it, seen_ref[rkey]):
+                        changed_state = True
+                    continue
                 # Do not re-poison a subscription that has already succeeded after this failure
                 if float(sub.get("last_ok") or 0) >= float(it.get("completed_at") or 0) > 0:
                     seen_ref[rkey] = int(now)
@@ -826,7 +849,7 @@ def tick(home, cfg, now=None, t3_exec=_default_t3_exec):
                 elif cls["action"] == "long_limit":
                     st["subs"][prov] = sbrouter.record_refusal(
                         sub, 429, now, model=it["model"], reset_at=cls["reset_at"],
-                        scope=cls.get("scope") or "account", reason=cls["reason"], weekly=True)
+                        scope="model" if by_model else "account", reason=cls["reason"], weekly=True)
                     seen_ref[rkey] = int(now)
                     changed_state = True
         st["seen_refusals"] = seen_ref

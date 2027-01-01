@@ -509,6 +509,49 @@ class Place(unittest.TestCase):
         self.assertIn("as birchbox:/data/shop/brief.md says", out["updatedInput"]["task"])
         self.assertIn("copy it first (rsync -a)", out["updatedInput"]["task"])
 
+    def test_each_start_of_a_batch_is_asked_about_until_the_session_insists(self):
+        jobs = [dict(title=f"Job {i}", task=f"Build part {i}, results on birchbox") for i in range(4)]
+        for kw in jobs:
+            self.assertTrue(self.go(self.full(), **kw)[0].get("asked"), kw)
+        # reworded but still tied: the same start, no second question, and the others are still asked about
+        self.stays("names birchbox", self.full(), title="Job 0", task="Build part 0 and leave it on birchbox")
+        self.assertTrue(self.go(self.full(), title="Job 4", task="Build part 4, results on birchbox")[0].get("asked"))
+        self.stays("names birchbox", self.full(), **jobs[1])
+        self.stays("names birchbox", self.full(), title="Job 5", task="Build part 5, results on birchbox")
+
+    def test_a_task_that_says_how_to_read_its_files_from_elsewhere_moves(self):
+        for text in ("Read first, on birchbox (elsewhere `ssh birchbox cat ...`), under /data/shop/briefs/: common.md, art.md.",
+                     "Read first: birchbox:/data/shop/brief.md. From another machine read it with `ssh birchbox cat ...`."):
+            with mock.patch.object(p.text_ties, "__defaults__", ((), lambda path: True)):
+                e, out = self.go(self.full(), task=text)
+            self.assertEqual(e["to"], "oakbox", text)
+            self.assertIn(text, out["updatedInput"]["task"])
+            self.assertIn("Copy results back only to a destination the task names", out["updatedInput"]["task"])
+        _, out = self.go(self.full(), tool="t3_thread_launch", message=text)
+        self.assertIn("Copy results back only", out["updatedInput"]["message"])
+        read = "Read first, on birchbox (elsewhere `ssh birchbox cat ...`), under /data/shop/. "
+        for text, why in ((read + "Leave a copy in ~/keep on birchbox.", "names birchbox"),
+                          (read + "Results: /data/out/glb", "/data/out/glb"), (read + "Keep it on this machine.", "this machine"),
+                          ("Never run it from another machine, `ssh birchbox cat x` fails", "this machine"),
+                          ("From another machine: `ssh birchbox cat x > y`", "names birchbox"),
+                          ("From another machine: `ssh birchbox cat x && echo done`", "names birchbox"),
+                          ("From another machine: `ssh birchbox rg --pre cmd x`", "names birchbox"),
+                          ("Read on birchbox (elsewhere `ssh oakbox cat x`)", "names birchbox"),
+                          (read + "Use http://localhost:4000/", "localhost:4000"),
+                          ("From another machine: `ssh birchbox systemctl restart shop`", "names birchbox")):
+            self.assertIn(why, p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", exists=lambda path: True), text)
+        self.assertIn("names birchbox", p.text_ties("Elsewhere `ssh birchbox cat ~/shop/a`", ["birchbox"], "/home/ada", [ROOT]))
+
+    def test_ssh_read_cannot_override_an_explicit_destination(self):
+        read = "(elsewhere `ssh birchbox cat /data/brief`)"
+        for action in ("Save the output", "Run the build", "Leave results"):
+            self.stays("names birchbox", task=f"{action} on birchbox {read}, under /data/out")
+        for rule in ("Do not run elsewhere.", "Don't run it elsewhere.", "Never start this elsewhere.",
+                     "Never run the build elsewhere.", "Run only here.", "Only run the tests here.",
+                     "Don't send these results anywhere else.", "Keep this job here."):
+            self.state.clear()
+            self.stays("this machine", task=f"Read first, on birchbox {read}. {rule}")
+
     def test_nobody_is_asked_without_a_reason_to(self):
         self.stays("this machine", task="Run it on this machine")                 # it has room itself
         w = self.full(links={})
@@ -628,8 +671,8 @@ class Place(unittest.TestCase):
                           ("Look at /tmp/shot.png", "/tmp/shot.png"), ("Load $HOME/data/big.csv", "~/data/big.csv"),
                           ("Load ${HOME}/data/big.csv", "big.csv"), ("open file:///home/ada/data/big.csv", "big.csv"),
                           ("csv:/home/ada/data/big.csv", "big.csv"), ("cat '/home/ada/my notes.txt'", "my notes.txt"),
-                          ("DB_URL=postgres://u:p@localhost/shop", "postgres://u:p@localhost"),
-                          ("curl http://localhost/cart", "http://localhost"), ("Port 3000 on localhost.", "on localhost"),
+                          ("DB_URL=postgres://u:p@localhost/shop", "localhost"),
+                          ("curl http://localhost/cart", "localhost"), ("Port 3000 on localhost.", "on localhost"),
                           ("Redis is at [::1]", "at [::1]"), ("Keep it on the same machine", "this machine"),
                           ("Don't move this to another machine", "this machine"), ("Run it here.", "this machine")):
             self.assertIn(why, p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", exists=have.__contains__), text)
@@ -640,6 +683,21 @@ class Place(unittest.TestCase):
         self.stays("names elmbox", task="Deploy to elmbox")
         self.stays("isn't committed", task=f"Follow {TREE}/notes.md")
         self.stays("isn't committed", task="Follow ~/shop/notes.md")
+
+    def test_local_url_secrets_are_absent_from_placement_reasons_and_logs(self):
+        for address in ("localhost", "127.0.0.1:4000", "[::1]:5432"):
+            task = f"Test postgres://sample-user:sample-pass@{address}/sample-db?key=sample-key#sample-link"
+            self.stays(address, self.full(), title=task, task=task)
+            self.assertNotIn("sample-", json.dumps(self.log))
+        with tempfile.TemporaryDirectory(dir=sbtestenv.TMP) as home:
+            row = {"ts": 1, "title": task, "why": f"the task uses {task}"}
+            p.write_log(home, row)
+            with open(os.path.join(home, p.LOG_REL), "r+") as f:
+                self.assertNotIn("sample-", f.read())
+                f.write(json.dumps(row) + "\n")  # an older, unredacted entry
+            rows = p.read_log(home)
+            self.assertEqual(len(rows), 2)
+            self.assertNotIn("sample-", json.dumps(rows))
 
     def test_localize(self):
         self.assertEqual(p.localize(f"cd {TREE} && cat ~/shop/a/b.py; ls {ROOT}. {ROOT}-old/x", [TREE, ROOT], "/home/ada"),

@@ -65,6 +65,9 @@ install_code() {
     # machine successor daemon and standalone witness (docs/successor.md; off by default)
     do_ install -m 755 "$SRC/lib/sharedbox-successor" "$LIB/sharedbox-successor"
     do_ install -m 755 "$SRC/lib/sharedbox-witness" "$LIB/sharedbox-witness"
+    # Optional subscription proxy. Package source only, never a local policy or credentials.
+    do_ install -d -m 755 "$SHARE/pool"
+    do_ install -m 644 "$SRC/share/pool/"{go.mod,main.go,main_test.go} "$SHARE/pool/"
     do_ install -d -m 755 "$SHARE/witness"
     do_ install -m 644 "$SRC/share/witness/worker.js" "$SHARE/witness/worker.js"
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
