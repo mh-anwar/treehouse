@@ -40,11 +40,12 @@ class Application(unittest.TestCase):
 
     def test_failed_account_does_not_block_another_or_replace_last_good_time(self):
         cfg = {"SUCCESSOR_MODE": "active", "BOXES": "birchbox=100.64.0.1 oakbox=100.64.0.2"}
-        view = {"ok": True, "members": [group.socket.gethostname().split(".")[0]], "main": "birchbox", "managed": True, "epoch": 2}
+        view = {"ok": True, "members": ["oakbox"], "main": "birchbox", "managed": True, "epoch": 2}
         now = int(time.time())
         with mock.patch.multiple(group, STATE=self.home, REPORT=self.home / "report",
                                  manifest=lambda: {"id": "sample", "members": {"ada": {}, "bob": {}}}, account=mock.Mock(side_effect=[0, (now, 1000, 0)])), \
                 mock.patch.object(group.site, "request", return_value=view), \
+                mock.patch.object(group.socket, "gethostname", return_value="oakbox"), \
                 mock.patch.object(group.sb, "load_config", return_value=cfg), \
                 mock.patch.object(group.sbfed, "role", return_value="secondary"):
             group.refresh()
