@@ -1,5 +1,6 @@
 """The same person's other machines, as this user (root's `sharedbox-admin fed-sync` runs these; lib/sbfed.py)."""
 
+import contextlib
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import time
 import sbcommon as sb
 from sbboxcore import (
     CFG, FED_KEY, FED_STATE, HOME, ME, T3_UNIT, fed_nudge, fed_peers, fed_read, fed_remote_json, fed_send, fed_send_json,
-    fed_ssh, me_box, sctl, user_env)
+    fed_reachable, fed_ssh, me_box, sctl, user_env)
 from sbboxagents import gh_ok, git_ident
 from sbboxt3 import t3_env, t3_error_line, t3_ports, t3_running_version, t3_up
 from sbboxskills import skills_repo_conf, skills_repo_push
@@ -35,7 +36,7 @@ def fed_link_peer(peer, ip, home, notes, me="", force=False):
     """One other machine: can we log in; T3 there linked into T3 here; GitHub token + git identity (from the home
     box only); which agent logins are missing there. me: this machine's name in BOXES."""
     out = {"ssh": False}
-    if fed_ssh(peer, "true", timeout=20).returncode != 0:
+    if not fed_reachable(peer):
         notes.append(f"can't ssh to {peer} yet")
         return out
     out["ssh"] = True
@@ -61,9 +62,10 @@ def fed_link_peer(peer, ip, home, notes, me="", force=False):
         name, email = git_ident()
         if name and email:
             q = shlex.quote
-            fed_ssh(peer, f"git config --global user.name >/dev/null || git config --global user.name {q(name)}; "
-                          f"git config --global user.email >/dev/null || git config --global user.email {q(email)}",
-                    timeout=30)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):  # tried again at the next pass
+                fed_ssh(peer, f"git config --global user.name >/dev/null || git config --global user.name {q(name)}; "
+                              f"git config --global user.email >/dev/null || git config --global user.email {q(email)}",
+                        timeout=30)
     st = fed_remote_json(peer, "box _portal status", timeout=60)
     # T3: link the other box's T3 into this one (each box does this, so the link goes both ways)
     if shutil.which("t3") and t3_ports():  # friends, and the owner once their T3 runs under `box t3`
@@ -373,7 +375,7 @@ def cmd_fed_user(a):
             if not (sb.BOX_NAME_RE.fullmatch(str(peer)) and sb.BOX_IP_RE.fullmatch(str(ip))):
                 continue
             if req.get("only_t3"):  # `box friends relink`: T3 links only, nothing else in the account
-                peers[peer] = {"ssh": fed_ssh(peer, "true", timeout=20).returncode == 0}
+                peers[peer] = {"ssh": fed_reachable(peer)}
                 if not peers[peer]["ssh"]:
                     notes.append(f"can't ssh to {peer}")
                     continue
