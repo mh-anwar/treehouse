@@ -157,7 +157,21 @@ time and a passing drill with the same capture time before relying on it.
 
 The standby refreshes at the local backup interval, measured from the start of a successful copy.
 A failed or busy transfer leaves at least 20 minutes of quiet time after it ends. If a worker
-disappears without reporting a result, the quiet time begins at its 35-minute deadline.
+disappears without reporting a result, the quiet time begins at the deadline recorded when it started.
+For jobs already running before the upgrade, that deadline is 35 minutes after launch.
+
+The connection closes after 30 minutes. The standby allows another 15 minutes to check the
+received history and a further 15 minutes when a writable restore test is due. The service has
+a 63-minute limit including startup and reporting. A connection timeout and an overall job
+timeout have separate status messages. Check the latest successful capture before relying on a
+standby, even if a new file is present. An interrupted restore test can leave a file without a
+completed report.
+
+A scheduled test compares the restored database with the checksum from the same transfer before
+opening it for writing. After rolling back the test write it verifies the checksum and runs the
+full database check again. The next transfer can reclaim marked scratch space left by a killed
+worker while holding the same lock. Unrecognized directories and recovered homes are left alone.
+
 The standby continues to report the original capture time when a transfer takes a long time.
 The standby relays failures to the main machine with a local
 mail or inbox fallback, at most once per day while a failure continues. `box copies status --json` on

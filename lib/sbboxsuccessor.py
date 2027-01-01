@@ -137,8 +137,10 @@ def cmd_copies(a):
             if out:
                 sys.exit(out["error"])
             return
-        if op == "fetch" and (out.get("busy") or out.get("drill_failed")):
+        if op == "fetch" and (out.get("busy") or out.get("drill_failed") or out.get("transfer_timeout")):
             print(json.dumps(out) if a.json else out["error"], file=sys.stdout if a.json else sys.stderr)
+            if out.get("transfer_timeout"):
+                sys.exit(sbt3standby.TRANSFER_TIMEOUT)
             sys.exit(sbt3standby.BUSY if out.get("busy") else sbt3standby.DRILL_FAILED)
         return emit(out, a.json)
     import sbt3refresh
