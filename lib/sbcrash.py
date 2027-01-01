@@ -410,9 +410,12 @@ def dead(text, now_version, git, since=0, last_seen=0):
         m = _LIB.match(path)
         if m:
             ours = (m["f"], name, m["v"])
-        elsewhere = elsewhere or not m and bool(re.search(r"/lib/(sb\w+\.py|sharedbox-[\w-]+|box)$", path))
+        # treehouse's own files anywhere but where it is installed: a checkout's lib/, or a folder a build copies
+        # them into flat (it crashed there while the copy was still being written)
+        elsewhere = elsewhere or not m and bool(re.search(r"/(sb\w+\.py|sharedbox-[\w-]+|box)$", path))
     if not ours:
-        return "it was a copy of treehouse somebody was changing" if elsewhere else ""
+        return ("it ran from a copy of treehouse somebody was changing or putting together, not the installed one"
+                if elsewhere else "")
     version = ours[2] or fm.get("version", "")
     if ours[1] == "<module>" or not re.fullmatch(r"[0-9a-f]{7,40}", version) or not now_version:
         return ""
