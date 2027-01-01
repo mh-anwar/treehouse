@@ -29,7 +29,9 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 MNT = "/mnt"
 REPO = "mh-anwar/treehouse"
@@ -216,27 +218,34 @@ def drive_short(d):
 
 
 def list_disks():
-    r = sh(["lsblk", "-Jb", "-o", "NAME,TYPE,SIZE,RO,TRAN,HCTL,MODEL,SERIAL,FSTYPE,LABEL"])
+    r = sh(["lsblk", "-Jb", "-o", "NAME,TYPE,SIZE,RO,RM,TRAN,HCTL,MODEL,SERIAL,DISK-SEQ,FSTYPE,LABEL,MOUNTPOINTS"])
+    if r.returncode:
+        raise Failed("Couldn't read the list of drives.", "TH-33")
     try:
         return pick_disks(json.loads(r.stdout), usb_disks())
     except ValueError:
         raise Failed("Couldn't read the list of drives.", "TH-33")
 
 
+def eligible(d):
+    """One rule for the plan, both keyboard menus and the last check before erasing."""
+    def busy(node):
+        return any(node.get("mountpoints") or []) or any(busy(child) for child in node.get("children") or [])
+    return (d.get("tran") in ("sata", "nvme") and not d.get("rm") and not d.get("ro")
+            and int(d["size"]) >= MIN_BYTES and not busy(d))
+
+
 def choose_disk():
     title("Which drive should treehouse go on?")
     while True:
-        disks = list_disks()
+        disks = [d for d in list_disks() if eligible(d)]
         for i, d in enumerate(disks, 1):
-            small = "  (too small: 60 GB is the least)" if int(d["size"]) < MIN_BYTES else ""
-            print(f"  {i}. {drive_short(d)}{small}\n     on it now: {on_it(d)}")
+            print(f"  {i}. {drive_short(d)}\n     on it now: {on_it(d)}")
         if not disks:
-            print("  No drive found. Check that it is plugged in (data and power).")
+            print("  No unused built-in SATA or NVMe drive of at least 60 GB found.")
         a = input("Number of the drive, or Enter to look again: ").strip()
         if a.isdigit() and 1 <= int(a) <= len(disks):
-            if int(disks[int(a) - 1]["size"]) >= MIN_BYTES:
-                return disks[int(a) - 1]
-            print("  That one is too small.")
+            return disks[int(a) - 1]
 
 
 def on_drive(d):
@@ -248,7 +257,10 @@ def on_drive(d):
     sh(["vgchange", "-ay"])
     sh(["udevadm", "settle", "--timeout=20"])
     nixos = closed = unfinished = False
-    for line in sh(["lsblk", "-nrpo", "NAME,FSTYPE", f"/dev/{d['name']}"]).stdout.splitlines():
+    parts = sh(["lsblk", "-nrpo", "NAME,FSTYPE", f"/dev/{d['name']}"])
+    if parts.returncode or not parts.stdout.strip():
+        raise Failed("Couldn't check the drive for an existing installation.", "TH-33")
+    for line in parts.stdout.splitlines():
         name, _, fs = line.partition(" ")
         # subvolid=5: the whole btrfs, with a root that is one of its subvolumes
         opts = {"ext4": "ro,noload", "xfs": "ro,norecovery", "btrfs": "ro,subvolid=5", "vfat": "ro"}.get(fs)
@@ -319,7 +331,8 @@ def on_it(d, names=True):
 def is_wanted(d, want):
     """Is this the drive the plan named? By model and the end of its serial number."""
     serial, model = (d.get("serial") or "").strip(), " ".join((d.get("model") or "").split())
-    return bool(serial) and serial.endswith(want["serial_end"]) and want.get("model", "").lower() in model.lower()
+    expected = " ".join(want.get("model", "").split())
+    return bool(serial) and serial.endswith(want["serial_end"]) and (not expected or expected.lower() == model.lower())
 
 
 def auto_disk(disks, taken, holds, want=None):
@@ -327,8 +340,7 @@ def auto_disk(disks, taken, holds, want=None):
     authorize erasing a populated disk without a person at the keyboard."""
     if any(taken(d) for d in disks):
         return None, "treehouse"
-    inside = [d for d in disks if d.get("tran") != "usb"]
-    fits = [d for d in inside if d.get("tran") in ("sata", "nvme") and int(d["size"]) >= MIN_BYTES]
+    fits = [d for d in disks if eligible(d)]
     if want:
         named = [d for d in fits if is_wanted(d, want)]
         return (named[0], "") if len(named) == 1 else (None, "not here")
@@ -417,12 +429,71 @@ def nmcli_fields(line):
 def wifi_conf(ssid, password):
     """wpa_supplicant.conf for the installed system. The name in hex and WPA2/WPA3 both allowed: any name and any
     password work as typed."""
+    problem = stick.check_wifi(ssid, password)
+    if problem:
+        raise Failed(problem, "TH-30")
     L = ["ctrl_interface=/run/wpa_supplicant", "network={", f"  ssid={ssid.encode().hex()}", "  scan_ssid=1"]
     if password:
         L += ["  key_mgmt=WPA-PSK WPA-PSK-SHA256 SAE", "  psk=" + (password if len(password) == 64 else f'"{password}"'), "  ieee80211w=1"]
     else:
         L += ["  key_mgmt=NONE"]
     return "\n".join(L + ["}", ""])
+
+
+NM_PROFILES = "/run/NetworkManager/system-connections"
+
+
+def nmcli(*args, seconds=12):
+    """One missing or unresponsive adapter mustn't prevent trying the next one."""
+    try:
+        return sh(["nmcli", "--wait", str(seconds), *args], timeout=seconds + 3, env={**os.environ, "LC_ALL": "C"})
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, stdout="")
+
+
+def try_wifi(ssid, password):
+    """Try each current adapter with one private, unbound profile in RAM. Never delete a connection by SSID."""
+    if stick.check_wifi(ssid, password):
+        return False
+    nmcli("radio", "wifi", "on")
+    devices = nmcli("-t", "-f", "DEVICE,TYPE", "device", "status")
+    adapters = [fields[0] for fields in map(nmcli_fields, devices.stdout.splitlines())
+                if len(fields) == 2 and fields[1] == "wifi" and fields[0]]
+    if not adapters:
+        return False
+    # NetworkManager keyfile format: byte list for an arbitrary UTF-8 SSID, GLib string for the PSK.
+    # Explicit security prevents a protected plan from silently picking an open network with the same name.
+    # The cable already failed the internet check. Prefer Wi-Fi over its stale default route on this boot.
+    ident = str(uuid.uuid4())
+    profile = (f"[connection]\nid=treehouse-install\nuuid={ident}\ntype=wifi\nautoconnect=false\n"
+               "[wifi]\nmode=infrastructure\nssid=" + "".join(f"{byte};" for byte in ssid.encode()) + "\n"
+               "[ipv4]\nmethod=auto\nroute-metric=50\n[ipv6]\nmethod=auto\nroute-metric=50\n")
+    if password:
+        escaped = password.replace("\\", "\\\\").replace(" ", "\\s")
+        profile += f"[wifi-security]\nkey-mgmt=wpa-psk\npsk={escaped}\n"
+    os.makedirs(NM_PROFILES, mode=0o700, exist_ok=True)
+    path = f"{NM_PROFILES}/{ident}.nmconnection"
+    connected = False
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=NM_PROFILES) as f:
+            f.write(profile)
+            f.flush()
+            os.link(f.name, path)
+        if nmcli("connection", "load", path).returncode:
+            return False
+        for dev in adapters:
+            nmcli("device", "wifi", "rescan", "ifname", dev)
+            if not nmcli("connection", "up", "uuid", ident, "ifname", dev, seconds=40).returncode and online():
+                connected = True
+                nmcli("connection", "modify", "--temporary", "uuid", ident, "connection.autoconnect", "yes",
+                      "connection.autoconnect-retries", "0")
+                return True
+        return False
+    finally:
+        if not connected:
+            nmcli("connection", "delete", "uuid", ident)
+            if os.path.exists(path):
+                os.unlink(path)
 
 
 def connect():
@@ -435,11 +506,11 @@ def connect():
             return None
         time.sleep(2)
     while True:
-        sh(["nmcli", "radio", "wifi", "on"])
+        nmcli("radio", "wifi", "on")
         names = []
-        for line in sh(["nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"]).stdout.splitlines():
+        for line in nmcli("-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes").stdout.splitlines():
             n = nmcli_fields(line)[0]
-            if n and n not in names:
+            if not stick.check_wifi(n, "") and n not in names:
                 names.append(n)
         print("No internet over a cable. Plug one in and press Enter, or pick a Wi-Fi network:")
         for i, n in enumerate(names[:20], 1):
@@ -451,13 +522,10 @@ def connect():
             ssid = names[int(a) - 1]
             pw = getpass.getpass(f"Password for {ssid} (not shown; Enter if it has none): ")
             print("Connecting...", flush=True)
-            r = sh(["nmcli", "--ask", "device", "wifi", "connect", ssid], input=pw + "\n") if pw else \
-                sh(["nmcli", "device", "wifi", "connect", ssid])
-            if r.returncode == 0 and online():
+            if try_wifi(ssid, pw):
                 print("  Connected.")
                 return wifi_conf(ssid, pw)
             print("  That didn't work. Check the password.")
-            sh(["nmcli", "connection", "delete", "id", ssid])
         elif online():
             print("  Connected by cable.")
             return None
@@ -472,15 +540,8 @@ def connect_alone(wifi):
             if online():
                 return conf
             time.sleep(2)
-        if wifi:
-            ssid, pw = wifi["name"], wifi.get("password", "")
-            sh(["nmcli", "radio", "wifi", "on"])
-            sh(["nmcli", "device", "wifi", "list", "--rescan", "yes"])
-            r = sh(["nmcli", "--ask", "device", "wifi", "connect", ssid], input=pw + "\n") if pw else \
-                sh(["nmcli", "device", "wifi", "connect", ssid])
-            if r.returncode == 0 and online():
-                return conf
-            sh(["nmcli", "connection", "delete", "id", ssid])
+        if wifi and try_wifi(wifi["name"], wifi.get("password", "")):
+            return conf
         screen.show("TH-12")
         time.sleep(10)
 
@@ -783,7 +844,9 @@ def install(a, url):
     if not (a["password"] or a.get("drive") or a.get("picked") or a.get("partitioning")):
         if holds_data(a["disk"]):
             raise Failed("The drive is no longer blank. Nothing was erased.", "TH-33")
-        # The complete read can take hours. Recheck the code and physical device after it.
+    if not a["password"]:
+        # The countdown or a full read may outlast a connection. Recover before erasing anything.
+        a["wifi"] = connect_alone(a["net"])
         if a.get("join_code"):
             ok, text = try_code(a)
             if not ok:
@@ -816,7 +879,8 @@ def check_result(a):
     """What the first start needs is really on the drive."""
     boot = f"{MNT}/boot"
     entries = os.listdir(f"{boot}/loader/entries") if os.path.isdir(f"{boot}/loader/entries") else []
-    shadow = open(f"{MNT}/etc/shadow").read()
+    with open(f"{MNT}/etc/shadow") as f:
+        shadow = f.read()
     missing = [what for what, ok in (
         ("the boot menu", any(e.startswith("nixos-") and "rescue" not in e for e in entries)),
         ("the boot loader", os.path.isfile(f"{boot}/EFI/BOOT/BOOTX64.EFI")),
@@ -869,6 +933,8 @@ def auto_answers():
          "join_code": d.get("join_code", ""), "others": d.get("others", []), "authkey": d.get("authkey", ""), "tailscale": False, "wifi": d.get("wifi"),
          "drive": d.get("drive"), "source": d.get("source", ""), "settings": {k: str(v) for k, v in (d.get("settings") or {}).items()}}
     problem = stick.problem_with(a) or check_zone(a["zone"])
+    if not problem and a["wifi"] and "password" not in a["wifi"]:
+        problem = "The Wi-Fi password field is missing."
     if problem:
         raise Failed(f"The answers on this stick aren't complete. {problem} Make the stick again.", "TH-30")
     if a["join_code"]:
@@ -957,8 +1023,11 @@ def summary(a, version):
 
 def same_drive(a):
     """The same drive still? Names can move when something is plugged in or out while this waits."""
-    now = next((d for d in list_disks() if d["name"] == a["disk"]["name"]), None)
-    if not now or drive_line(now) != drive_line(a["disk"]):
+    disk = a["disk"]
+    if not (disk.get("disk-seq") or (disk.get("serial") or "").strip()):
+        raise Failed("Cannot identify the drive safely.", "TH-33")
+    now = [d for d in list_disks() if same_device(disk, d)]
+    if len(now) != 1 or now[0]["name"] != disk["name"] or not eligible(now[0]):
         raise Failed("The drives changed since you picked one. Nothing was erased.", "TH-33")
 
 
@@ -1051,16 +1120,13 @@ def find_drive(a):
             return d
         if why == "treehouse":
             return None
-        there = [x for x in disks if x.get("tran") != "usb"]
+        there = [x for x in disks if eligible(x)]
         inside = [f"{i}. {drive_short(x)}: {on_it(x, names=False)}" for i, x in enumerate(there, 1)]
         if why == "which":
             screen.show("TH-14", drives=inside)
             n = input("  Number of the drive, or Enter to look again: ").strip()
             d = there[int(n) - 1] if n.isdigit() and 1 <= int(n) <= len(there) else None
             if not d:
-                continue
-            if int(d["size"]) < MIN_BYTES:
-                input("  That one is too small: 60 GB is the least. Enter to go on: ")
                 continue
             print(f"\n  Everything on {drive_short(d)} will be deleted.")
             if input("  Type ERASE to start, anything else to choose again: ").strip() == "ERASE":
@@ -1079,10 +1145,10 @@ def alone(a):
     a["disk"] = find_drive(a)
     if not a["disk"]:
         return hand_over(a["here"])
-    a["wifi"] = connect_alone(a["net"])
     announced = bool(a.get("picked"))
     for attempt in range(1, AUTO_TRIES + 1):
         try:
+            a["wifi"] = connect_alone(a["net"])
             _version, url = treehouse_source(a)
             if not announced:
                 announced = True
@@ -1099,13 +1165,19 @@ def alone(a):
             screen.show("TH-26", next=attempt + 1, tries=AUTO_TRIES)
             time.sleep(60)
     # the key was used up and the Wi-Fi password is on the machine now: neither stays on a stick that ends up in a drawer
-    if not write_answers({"used": int(time.time())}):
+    cleared = write_answers({"used": int(time.time())})
+    if not cleared:
         log("the answers are still on the stick")
     start_from_drive(a["disk"])
-    screen.show("TH-23", step=3)
-    time.sleep(10)
+    screen.show("TH-23" if cleared else "TH-28", step=3)
+    time.sleep(10 if cleared else 60)
     subprocess.run(["systemctl", "reboot"])
     return 0
+
+
+def same_device(disk, other):
+    # Kernel sequence changes when a disk is replaced, even if its device name and serial are reused.
+    return all(other.get(k) == disk.get(k) for k in ("serial", "size", "model", "tran", "disk-seq"))
 
 
 def same_drive_alone(a):
@@ -1113,10 +1185,16 @@ def same_drive_alone(a):
     disk = a["disk"]
     if not (disk.get("serial") or "").strip():
         raise Failed("No serial number: cannot identify the drive safely.", "TH-33")
-    sh(["umount", "-R", MNT])       # after a try that failed: a mounted drive can't be looked into
-    now = [d for d in list_disks() if all(d.get(k) == disk.get(k) for k in ("serial", "size", "model", "tran"))]
-    if len(now) != 1 or holds_treehouse(now[0]):
+    if a.get("partitioning"):
+        sh(["umount", "-R", MNT])       # release our own mounts after an interrupted attempt
+    disks = list_disks()
+    now = [d for d in disks if same_device(disk, d)]
+    if len(now) != 1 or not eligible(now[0]) or holds_treehouse(now[0]):
         raise Failed("The original drive is missing, ambiguous or already has treehouse.", "TH-33")
+    if a.get("drive") and [d for d in disks if eligible(d) and is_wanted(d, a["drive"])] != now:
+        raise Failed("The plan no longer identifies just this drive.", "TH-33")
+    if not (a.get("drive") or a.get("picked") or a.get("partitioning")) and contents(now[0]) != "empty":
+        raise Failed("The drive is no longer blank.", "TH-33")
     a["disk"] = now[0]
 
 

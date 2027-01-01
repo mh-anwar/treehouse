@@ -26,6 +26,9 @@ in
   imports = [ "${modulesPath}/installer/cd-dvd/installation-cd-minimal.nix" ];
 
   networking.hostName = "treehouse-usb";
+  # The live system needs the same USB Wi-Fi support as the installation (parts/network.nix).
+  hardware.enableRedistributableFirmware = true;
+  boot.extraModprobeConfig = "options rtw88_core disable_lps_deep=y";
   image.baseName = lib.mkForce "treehouse-installer";
   isoImage.volumeID = "TREEHOUSE_USB";
   isoImage.contents = [ { source = noAnswers; target = "/treehouse-auto.json"; } ];
@@ -36,7 +39,9 @@ in
   boot.consoleLogLevel = lib.mkForce 3;
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
-  # the nixpkgs treehouse is locked to, and treehouse's own packages: the install takes them from the stick
+  # Both install paths use --flake --no-channel-copy. Keep the locked source on the stick
+  # through the registry below, skipping NixOS's second full-tree copy and channel setup at boot.
+  system.installer.channel.enable = false;
   nix.registry.nixpkgs.flake = nixpkgs;
   system.extraDependencies = [ own.rescue own.treehouse own.setup ];
 

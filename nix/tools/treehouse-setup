@@ -22,6 +22,7 @@ import argparse
 import glob
 import json
 import os
+from pathlib import Path
 import pwd
 import re
 import shutil
@@ -52,7 +53,7 @@ def nix_str(s):
 # ---------- what the machine is ----------
 def is_nixos():
     try:
-        return "ID=nixos" in open("/etc/os-release").read()
+        return "ID=nixos" in Path("/etc/os-release").read_text()
     except OSError:
         return False
 
@@ -92,10 +93,11 @@ def owner_keys(home, name):
     keys = []
     for path in (os.path.join(home, ".ssh", "authorized_keys"), f"/etc/ssh/authorized_keys.d/{name}"):
         try:
-            for line in open(path):
-                line = line.strip()
-                if re.match(r"^(ssh-|ecdsa-|sk-)", line) and line not in keys:
-                    keys.append(line)
+            with open(path) as src:
+                for line in src:
+                    line = line.strip()
+                    if re.match(r"^(ssh-|ecdsa-|sk-)", line) and line not in keys:
+                        keys.append(line)
         except OSError:
             pass
     return keys
@@ -122,7 +124,7 @@ def unmounted_disks():
     # anything already in the person's configuration (by uuid) isn't ours to mount
     cfg = ""
     for f in glob.glob(f"{ETC_NIXOS}/*.nix"):
-        cfg += open(f).read()
+        cfg += Path(f).read_text()
     return [d for d in found if d["uuid"] not in cfg]
 
 
@@ -132,7 +134,7 @@ def wired_link():
         if os.path.exists(f"{p}/wireless") or not os.path.exists(f"{p}/device"):
             continue
         try:
-            if open(f"{p}/type").read().strip() == "1" and open(f"{p}/carrier").read().strip() == "1":
+            if Path(p, "type").read_text().strip() == "1" and Path(p, "carrier").read_text().strip() == "1":
                 return n
         except OSError:
             continue
@@ -168,9 +170,10 @@ def passwordless_sudo(user):
 
 
 def ram_gb():
-    for line in open("/proc/meminfo"):
-        if line.startswith("MemTotal:"):
-            return int(line.split()[1]) // (1024 * 1024)
+    with open("/proc/meminfo") as src:
+        for line in src:
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // (1024 * 1024)
     return 8
 
 
@@ -315,8 +318,11 @@ def main():
     if a.join and a.join_code_file:
         ap.error("--join-code-file already says which machines: leave out --join")
     code = ""
-    if a.join_code_file:
-        code = (sys.stdin if a.join_code_file == "-" else open(a.join_code_file)).readline().strip()
+    if a.join_code_file == "-":
+        code = sys.stdin.readline().strip()
+    elif a.join_code_file:
+        with open(a.join_code_file) as src:
+            code = src.readline().strip()
 
     say("checks")
     if os.geteuid() != 0:
@@ -330,7 +336,7 @@ def main():
         raise SystemExit(f"this machine runs NixOS {running}, newer than the {pinned} this treehouse release is built "
                          "and tested on; switching would downgrade it. Use a newer treehouse release.")
     existing_flake = os.path.isfile(f"{ETC_NIXOS}/flake.nix") and \
-        "treehouse-setup" not in open(f"{ETC_NIXOS}/flake.nix").read()
+        "treehouse-setup" not in Path(ETC_NIXOS, "flake.nix").read_text()
 
     owner = a.owner or os.environ.get("SUDO_USER") or ""
     if not owner or owner == "root":
