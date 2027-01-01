@@ -97,3 +97,34 @@ Fewer findings must not hide a real one. These rules were removed or narrowed, e
 | Root sign-in by key, 6 sign-in attempts (passwords off) | Removed (were "low") | Nothing with passwords off; a new key for root still counts |
 | Crash dumps of setuid programs | Only when every account can read them | Nothing: the other value lets only root read them |
 | Automatic updates off | Only when nobody updated for 14 days | Fixes that wait for up to two weeks |
+
+## Repeated background checks
+
+Ask an agent to show `box problems stewards` on the machine. Each account sees its current reports.
+New installs and upgrades only report, even where problem threads are already on.
+The owner account can enable local T3 threads with `box problems on` and `box problems stewards on`.
+The first switch also enables ordinary machine problem threads. The second sets `PROBLEM_STEWARDS`
+locally and follows the usual shared settings policy when machines join or sync. Use
+`box problems stewards off` to return to reports. Neither switch stops an existing thread.
+
+Every two minutes the janitor reuses its process list and reads Linux disk counters. Turning the janitor
+off also stops sampling. Within 36 minutes a single `box serve` service must show new coding agents in
+six samples spanning at least 20 minutes. The account must write at least 15 GB during activity,
+with at least 500 MB in each of six samples. One big build or parallel launch alone stays quiet.
+Short jobs between samples, agents moved into separate scopes and machines without disk accounting
+can escape detection. Writes include other work in that account. Verify the cause before changing anything.
+
+With both switches on, the next local T3 pass opens a thread in the account running the service.
+After another 30 minutes of continued activity the machine owner can get a separate advice thread
+if another account's chat spent at least 1% of three heavy intervals waiting for disk, one recently.
+The watcher never pauses anything or sends messages. The agent requests one decision before sending
+a proposal with a draft message and, for eligible background checks, pause and undo instructions.
+Databases and servers in use stay running. Each account starts at most one thread per service in the
+retained problem history and counts starts against the local three-per-day budget.
+
+### A checker that keeps up
+
+Keep only the newest revision per project and branch. Immediately before starting, compare it with
+the current branch tip and skip superseded work. Reuse one prepared checkout and dependency cache.
+Hold one lock across checkout, build and test. If work arrives meanwhile, replace the pending revision
+and check it once after the running job finishes. Publish results against the exact revision tested.

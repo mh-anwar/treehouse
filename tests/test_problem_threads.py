@@ -240,6 +240,78 @@ class Threads(unittest.TestCase):
                 self.assertEqual(self.b.status_line(), "")
         self.assertEqual((self.t3, self.remote), ([], []))
 
+    def replay(self, repeated=True, stalls=True, unit="sb-review.service"):
+        import sbstewards as S
+        state = {}
+        for i in range(136):  # 83 jobs in 4.5 hours, sampled every two minutes
+            job = i * 83 // 135 if repeated else 0
+            proc = dict(uid=1010, unit=unit, pid=500 + job, start=job, comm="codex", argv=[])
+            state = S.measure(state, {proc["pid"]: proc}, {"1010": i * 179_000_000_000 // 135},
+                              {"1011/sb-t3.service": i * 3_000_000 if stalls else 0}, self.now + i * 120)
+            yield state
+
+    def test_large_build_and_chats_without_stalls(self):
+        self.assertFalse(any(s["active"] for s in self.replay(repeated=False)))
+        self.assertFalse(any(s["active"] for s in self.replay(unit="sb-t3.service")))
+        active = [v for s in self.replay(stalls=False) for v in s["active"].values()]
+        self.assertTrue(active)
+        self.assertFalse(any(v["escalate"] for v in active))
+
+    def test_service_loop_local_first_then_one_proposal(self):
+        import sbstewards as S
+        b = self.b
+        accounts = {uid: types.SimpleNamespace(pw_uid=uid, pw_gid=uid, pw_name=name, pw_dir=self.home)
+                    for uid, name in [(1010, "bob"), (1011, "ada")]}
+        states = [s for s in self.replay() if s["active"]]
+        self.assertLess(states[0]["ts"] - self.now, 3600)
+        self.assertGreaterEqual(next(s["ts"] for s in states if any(v["escalate"] for v in s["active"].values()))
+                                - states[0]["ts"], S.ESCALATE)
+
+        def publish(state):
+            members = {5: dict(uid=1010, unit="sb-review.service", comm="python", tty=0)}
+            S.publish(accounts, accounts[1011], state, members, {}, "host")
+
+        def write(path, data, **kw):
+            with open(path, "w") as f:
+                json.dump(data, f)
+
+        with mock.patch.object(sb, "USER_STATE", self.home), mock.patch.object(sb, "write_json", write), \
+                mock.patch.object(S.sbrunning, "server_meta", return_value={"importance": "safe-to-stop"}) as meta, \
+                mock.patch.object(S.sbsweep, "_net", return_value=dict(net_known=True, ports=[], clients=0, outbound=0)), \
+                mock.patch.object(b, "ME", accounts[1010]), mock.patch.object(b, "is_t3_owner", return_value=False) as own:
+            self.now = states[0]["ts"]
+            publish(states[0])
+            self.assertFalse(os.path.exists(S.report_path("ada")))
+            self.assertIn("bob, box serve review", b.steward_report()[0]["evidence"])
+            b.steward_tick()
+            self.assertFalse(self.t3)  # existing problem agent enabled, new threads opt-in
+            with mock.patch.dict(b.CFG, PROBLEM_STEWARDS="on"):
+                b.steward_tick()
+                b.steward_tick()
+                self.assertEqual(len(self.t3), 1)
+                self.assertIn("your own service", self.t3[0][-2])
+                self.assertNotIn("sb-review", self.t3[0][-2])
+                self.now = states[-1]["ts"]
+                publish(states[-1])
+                b.steward_tick()
+                own.return_value = True
+                b.ME = accounts[1011]
+                b.HOME = os.path.join(self.home, "owner")
+                text = b.steward_report()[0]["evidence"]
+                self.assertIn("box serve stop review", text)
+                self.assertIn("box serve start review", text)
+                self.assertIn("Draft to bob", text)
+                b.steward_tick()
+                b.steward_tick()
+                self.assertEqual(len(self.t3), 2)
+                self.assertIn("Advice only", self.t3[-1][-2])
+                self.assertFalse(self.remote or self.asked)
+                meta.return_value["port"] = "8080"
+                publish(states[-1])
+                self.assertNotIn("box serve stop", b.steward_report()[0]["evidence"])
+                self.now += S.MAX_GAP + 1
+                self.assertFalse(b.steward_report())
+
 
 class Asking(unittest.TestCase):
     def test_one_message_per_problem_masked_and_only_when_on(self):

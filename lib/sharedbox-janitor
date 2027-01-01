@@ -1544,6 +1544,14 @@ def cmd_sweep(cfg, a):
         if a.state:
             sb.write_json(a.state, state, mode=0o600)
         return
+    if sc["mode"] != "off":
+        try:
+            import sbstewards
+            state["stewards"] = sbstewards.measure(state.get("stewards", {}), procs, *sbstewards.counters(accts), int(now))
+            owner = sb.owner_account(cfg) if state["stewards"]["active"] else None
+            sbstewards.publish(accts, owner, state["stewards"], procs, ctx["tcp"], ctx["host_ns"])
+        except Exception as e:  # noqa: BLE001 - a missing counter must never interrupt the janitor
+            print(f"service waste report: {e!r}", file=sys.stderr)
     sb.write_json(SWEEP_STATE, state, mode=0o600)
     try:
         sweep_publish(sc, accts, found, log, now)

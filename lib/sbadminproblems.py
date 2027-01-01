@@ -18,6 +18,14 @@ PLAIN = (r"`|/etc/|/var/|/usr/|\bsudo\b|sharedbox|systemctl|journalctl|\b(stderr
 
 def problems_action(cfg, by, req):
     op = str(req.get("op") or "")
+    if op == "stewards" and req.get("mode") in ("on", "off"):
+        mode = req["mode"]
+        try:
+            sb.set_config({"PROBLEM_STEWARDS": mode})
+        except sb.LockedSetting:
+            return {"ok": False, "error": "Change the steward setting in the NixOS configuration."}
+        sb.log_event("problem_stewards", by, mode=mode)
+        return {"ok": True, "message": f"Service problem threads switched {mode}. They also need box problems on."}
     if op in ("on", "off"):
         try:
             sb.set_config({"PROBLEM_AGENT": op})
