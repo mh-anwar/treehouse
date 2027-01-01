@@ -29,9 +29,10 @@ STATE = "agent-check.json"  # root's: {"accounts": {name: {version, ts, results,
 AGAIN = 6 * 3600
 ROOM = 1500 << 20           # a browser on a machine with less free memory than this would push somebody's work out
 STATES = ("ok", "failed", "not-tried")
-ASK = {"java": "-version", "go": "version", "tmux": "-V", "xvfb-run": "--help", "box": "help"}       # the rest answers --version
+ASK = {"java": "-version", "go": "version", "tmux": "-V", "xvfb-run": "--help", "box": "help", "Xvfb": "-help", "adb": "version",
+       "xxd": "-v"}       # the rest answers --version
 WORDS = {"node": "Node", "browser": "a browser", "t3": "T3", "screen": "a private screen"}
-NAME_RE = re.compile(r"[a-z0-9][a-z0-9._+-]{0,39}")
+NAME_RE = re.compile(r"[a-zA-Z0-9][a-z0-9._+-]{0,39}")
 PAGE = (b"<!doctype html><title>check</title><body style='margin:0'><button id='b' style='position:fixed;inset:0;width:100%;"
         b"height:100%' onclick=\"document.title='clicked';fetch('/clicked')\">Press</button>")
 

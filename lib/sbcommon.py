@@ -284,6 +284,8 @@ DEFAULTS = {
     # checks that run on another machine by themselves when that gave the same result sooner (lib/sbroute.py):
     # any of "pure" (type checks, lints) and "test"; "off" = none
     "BROWSER_SLOTS": "auto",
+    # a new git worktree gets the packages its project has in the main checkout (lib/sharedbox-fresh-copy); 0 = no
+    "FRESH_COPY_INSTALL": "1",
     "ROUTE_CHECKS": "pure test",
     # a T3 on an older version than the box's restarts once nothing has run in it for this many minutes
     "T3_RESTART_QUIET_MIN": "20",

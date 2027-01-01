@@ -75,7 +75,8 @@ KNOWN = [
     ("rg", "ripgrep"), ("fd", "fd"), ("jq", "jq"), ("sqlite3", "sqlite3"), ("gcc", "gcc"),
     ("mold", "mold"), ("ld.lld", "lld"), ("ccache", "ccache"),
     ("make", "make"), ("java", "Java"), ("go", "Go"), ("rustup", "rustup"),
-    ("sdkmanager", "Android SDK"), ("xvfb-run", "Xvfb"), ("antigravity", "Antigravity CLI"),
+    ("sdkmanager", "Android SDK"), ("xvfb-run", "xvfb-run"), ("Xvfb", "Xvfb"), ("adb", "adb"),
+    ("xxd", "xxd"), ("prettier", "Prettier"), ("antigravity", "Antigravity CLI"),
 ]
 
 
@@ -1386,7 +1387,7 @@ def _versions(home):
                             "/opt/android-sdk/cmdline-tools/latest/bin")
         if not path:
             continue
-        flag = {"java": "-version", "go": "version", "tmux": "-V"}.get(binary, "--version")
+        flag = {"java": "-version", "go": "version", "tmux": "-V", "Xvfb": "-help", "adb": "version", "xxd": "-v"}.get(binary, "--version")
         try:
             r = subprocess.run([path, flag], capture_output=True, text=True, timeout=20,
                                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home,

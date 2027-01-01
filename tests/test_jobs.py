@@ -337,6 +337,31 @@ exec "$@"
         self.assertEqual([run.more(*a) for a in (("7G", ram), ("20G", ram), ("24G", ram), ("4096M", ram), ("80M", ram), ("50%", ram))],
                          ["14G", "24G", "", "8G", "1G", ""])
 
+    def test_a_job_stopped_from_outside_says_by_whom(self):
+        run = [sys.executable, "-I", os.path.join(LIB, "sharedbox-heavy-run"), "7G", "/bin/sh", "-c"]
+        p = subprocess.Popen([*run, "echo up; exec sleep 600"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p.stdout.readline()
+        p.terminate()
+        err = p.communicate(timeout=60)[1]
+        self.assertIn(f"(process {os.getpid()}) stopped it with SIGTERM", err)
+        self.assertEqual(p.returncode, -signal.SIGTERM)
+
+    def test_a_job_earlyoom_stopped_says_so(self):
+        hr = load("heavy_run", os.path.join(LIB, "sharedbox-heavy-run"))
+        with tempfile.TemporaryDirectory() as d:
+            log, mine = f"{d}/log", "/user.slice/heavy.slice/run-1.scope"
+            os.mkdir(f"{d}/77")
+            with open(f"{d}/77/cgroup", "w") as f:
+                f.write(f"0::{mine}\n")
+            for pid in ("77", "78"):           # 78 is gone before it could be looked at
+                subprocess.run([os.path.join(BIN, "sharedbox-stop-note")], check=True, timeout=20, env=dict(
+                    os.environ, TREEHOUSE_STOPPED=log, TREEHOUSE_PROC=d, EARLYOOM_PID=pid, EARLYOOM_UID="1000", EARLYOOM_NAME="java x"))
+            self.assertEqual(len(rd(log).splitlines()), 2)
+            self.assertEqual(hr.freed(0, log, mine), "java_x")
+            self.assertIn("almost out of memory", hr.who(None, "java_x"))
+            self.assertEqual([hr.freed(0, log, "/other.scope"), hr.freed(time.time() + 9, log, mine), hr.freed(0, log, ""),
+                              hr.freed(0, f"{d}/none", mine), hr.who(None, "")], [""] * 5)
+
     def test_the_process_behind_a_job_changes_nothing(self):
         run = [sys.executable, "-I", os.path.join(LIB, "sharedbox-heavy-run"), "7G", "/bin/sh", "-c"]
         r = subprocess.run([*run, "cat; exit 3"], input="hi", capture_output=True, text=True, timeout=60)

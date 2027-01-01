@@ -71,7 +71,7 @@ install_code() {
     do_ install -d -m 755 "$SHARE/witness"
     do_ install -m 644 "$SRC/share/witness/worker.js" "$SHARE/witness/worker.js"
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
-    for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim sharedbox-ssh-share; do
+    for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim sharedbox-ssh-share sharedbox-stop-note; do
         do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"
     done
     do_ install -m 755 "$SRC/lib/sharedbox-heavy-run" "$LIB/sharedbox-heavy-run"   # Python, so it lives in lib/
@@ -83,6 +83,7 @@ install_code() {
     do_ install -d -m 755 "$LIB/route-bin"
     for f in npm npx pnpm bun cargo go python3 uv nix; do do_ ln -sfn ../sharedbox-route-shim "$LIB/route-bin/$f"; done
     do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/
+    do_ install -m 755 "$SRC/lib/sharedbox-fresh-copy" "$LIB/sharedbox-fresh-copy"  # git's hook: nix/parts/core.nix
     do_ install -m 755 "$SRC/lib/sharedbox-nix-hook" "$LIB/sharedbox-nix-hook"    # NixOS: nix/parts/builders.nix
     do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
     do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"

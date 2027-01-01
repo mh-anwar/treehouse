@@ -1,0 +1,13 @@
+#!/bin/bash
+# earlyoom runs this just before it stops a program to free memory (nix/parts/memory.nix). It notes which job the program
+# belongs to, so the job's own wrapper (lib/sharedbox-heavy-run) can tell the agent what happened: the agent only sees 143.
+# A line: time, account, process, its group, its name. Only bash's own commands: memory is short at this moment.
+f=${TREEHOUSE_STOPPED:-/run/treehouse-stopped/log}
+pid=${EARLYOOM_PID:-}; group=
+[[ $pid =~ ^[0-9]+$ ]] || exit 0
+while IFS= read -r line; do case $line in 0::*) group=${line#0::} ;; esac; done 2>/dev/null < "${TREEHOUSE_PROC:-/proc}/$pid/cgroup"
+lines=(); [ -r "$f" ] && mapfile -t lines < "$f"
+name=${EARLYOOM_NAME//[^A-Za-z0-9._+-]/_}
+lines+=("$EPOCHSECONDS ${EARLYOOM_UID:-0} $pid ${group// /_} ${name:-?}")
+[ ${#lines[@]} -le 100 ] || lines=("${lines[@]: -100}")
+printf '%s\n' "${lines[@]}" > "$f"

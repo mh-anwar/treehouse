@@ -1,0 +1,197 @@
+#!/usr/bin/python3 -I
+"""sharedbox-fresh-copy: a new git worktree gets its project's packages by itself.
+
+Agents work in a fresh copy of a project per task. Such a copy has no node_modules or .venv, so the first test, type
+check or script in it failed with "Cannot find module". git runs this when it makes a worktree (a post-checkout hook in
+the system's git configuration, nix/parts/core.nix), whichever agent or app asked for it.
+
+  hook       what git runs: decides, starts `install` in the background, returns at once
+  install    (internal) installs, one copy at a time per account, in heavy.slice
+  wait DIR   what the command shim runs (bin/sharedbox-route-shim): waits while the copy DIR is in gets its packages
+
+It does what was done in the project's main checkout, and no more: only a folder whose lockfile is tracked and that has
+its packages in the main checkout. Packages may run code when they are installed, so that is allowed only for a commit
+the main checkout or the remote's default branch already contains. Another commit (someone's pull request) with the very
+same package files gets the packages without running any of their code; with other package files nothing is installed.
+FRESH_COPY_INSTALL=0 in sharedbox.conf turns it off."""
+
+import fcntl
+import glob
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+LIB = os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, LIB)
+
+MAX_DEPTH = 3                  # folders below the top where a lockfile still counts
+MIN_FREE = 10 << 30
+INSTALL_MAX = 20 * 60
+WAIT_MAX = 15 * 60
+PACKAGE_DIRS = {"uv.lock": ".venv"}        # the rest: node_modules
+# nothing of a project's or package's own code runs with these; a manager that isn't here is left alone then
+NO_CODE = {"package-lock.json": " --ignore-scripts", "pnpm-lock.yaml": " --ignore-scripts --ignore-pnpmfile"}
+# what decides which packages are installed and how
+PACKAGE_FILES = [":(glob)**/" + n for n in ("package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
+                                          ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "patches/**")]
+
+
+def clean_env():
+    """git gives its hooks GIT_DIR and the like, which would send every git command to the wrong copy."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=clean_env(), timeout=30)
+    return r.stdout if r.returncode == 0 else None
+
+
+def main_checkout(top):
+    """The checkout `top` was made from, or "" when `top` isn't a linked worktree (or comes from a bare repository)."""
+    first = (git(top, "worktree", "list", "--porcelain", "-z") or "").split("\0\0")[0].split("\0")
+    path = first[0][len("worktree "):] if first[0].startswith("worktree ") else ""
+    return path if path and "bare" not in first and os.path.realpath(path) != os.path.realpath(top) else ""
+
+
+def trust(main, top):
+    """"full": this commit is already in the main checkout or the remote's default branch. "packages": it isn't, but its
+    package files are the same. "": neither."""
+    head = (git(main, "rev-parse", "HEAD") or "").strip()
+    known = [r for r in (head, "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master") if r]
+    if any(git(top, "merge-base", "--is-ancestor", "HEAD", r) is not None for r in known):
+        return "full"
+    if head and git(top, "diff", "--quiet", head, "HEAD", "--", *PACKAGE_FILES) is not None:
+        return "packages"
+    return ""
+
+
+def plan(main, top):
+    """[(folder, command)] to run in the new copy."""
+    from sbmulti import AUTO_PREP
+    names = [n for n, _ in AUTO_PREP if n != "poetry.lock"]      # poetry keeps its environments elsewhere
+    tracked = (git(top, "ls-files", "-z", "--", *(f":(glob)**/{n}" for n in names)) or "").split("\0")
+    have = {}
+    for p in tracked:
+        if p and p.count("/") <= MAX_DEPTH:
+            have.setdefault(os.path.dirname(p), set()).add(os.path.basename(p))
+    out, level = [], None
+    for d, locks in sorted(have.items()):
+        for lock in (n for n in names if n in locks):
+            target = PACKAGE_DIRS.get(lock, "node_modules")
+            if os.path.isdir(os.path.join(main, d, target)) and not os.path.lexists(os.path.join(top, d, target)):
+                level = trust(main, top) if level is None else level
+                cmd = dict(AUTO_PREP)[lock]
+                if level == "full":
+                    out.append((os.path.join(top, d), cmd))
+                elif level and lock in NO_CODE:
+                    out.append((os.path.join(top, d), cmd + NO_CODE[lock]))
+                break
+    return out
+
+
+def marks():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "treehouse-fresh")
+
+
+def mark_of(top):
+    return os.path.join(marks(), hashlib.sha256(os.path.realpath(top).encode()).hexdigest()[:16] + ".copy")
+
+
+def enabled():
+    import sbcommon as sb
+    return str(sb.load_config().get("FRESH_COPY_INSTALL", "1")).strip().lower() not in ("0", "no", "off")
+
+
+def hook(cwd):
+    if os.getuid() < 1000 or os.environ.get("TREEHOUSE_ROUTED") or os.environ.get("SHAREDBOX_REMOTE") or not enabled():
+        return
+    top = (git(cwd, "rev-parse", "--show-toplevel") or "").strip()
+    main = main_checkout(top) if top else ""
+    if not main or shutil.disk_usage(top).free < MIN_FREE or not plan(main, top):
+        return
+    os.makedirs(marks(), mode=0o700, exist_ok=True)
+    fd = os.open(mark_of(top), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return                                     # this copy is being filled already
+    os.ftruncate(fd, 0)
+    os.write(fd, os.path.realpath(top).encode() + b"\n")
+    # the lock goes along with the open file, so the copy counts as busy from this moment until `install` ends
+    subprocess.Popen([os.path.realpath(__file__), "install", main, top, str(fd)], pass_fds=[fd], cwd=top, env=clean_env(),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def install(main, top, fd):
+    mark = mark_of(top)
+    log = mark[:-len(".copy")] + ".log"
+    # past the check queue: a check holding a place there may be waiting for these packages
+    env = dict(clean_env(), TREEHOUSE_FRESH="1", TREEHOUSE_CHECKQ="off", TREEHOUSE_HEAVY_HERE="1", TREEHOUSE_ROUTE="local", CI="1")
+    ok = True
+    with open(log, "w") as out, open(os.path.join(marks(), "one-at-a-time"), "w") as turn:
+        fcntl.flock(turn, fcntl.LOCK_EX)
+        for folder, cmd in plan(main, top):        # again: it may have waited, and the copy may be gone or filled by now
+            print(f"$ cd {folder} && {cmd}", file=out, flush=True)
+            p = subprocess.Popen([os.path.join(LIB, "sharedbox-heavy"), "--", "/bin/sh", "-c", cmd], cwd=folder, env=env,
+                                 stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+            try:
+                ok = p.wait(INSTALL_MAX) == 0 and ok
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, 15)
+                p.wait()
+                print(f"stopped after {INSTALL_MAX // 60} minutes", file=out)
+                ok = False
+    if ok:
+        os.unlink(mark)
+        os.unlink(log)
+    elif os.path.isdir(top):
+        os.write(fd, f"failed {log}\n".encode())
+    else:
+        os.unlink(mark)
+
+
+def wait(cwd):
+    here = os.path.realpath(cwd) + "/"
+    for mark in glob.glob(os.path.join(marks(), "*.copy")):
+        try:
+            with open(mark) as f:
+                top = f.readline().rstrip("\n")
+                if not top or not here.startswith(top + "/"):
+                    continue
+                end, told = time.time() + WAIT_MAX, False
+                while True:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if not told:
+                            print("[treehouse] this fresh copy is still getting its packages; your command starts by itself after that.",
+                                  file=sys.stderr, flush=True)
+                            told = True
+                        if time.time() > end:
+                            return
+                        time.sleep(0.3)
+                rest = f.read()
+            if rest.startswith("failed "):
+                print(f"[treehouse] installing this fresh copy's packages failed: {rest[7:].strip()}", file=sys.stderr)
+            if os.path.exists(mark):
+                os.unlink(mark)                    # said once; or its `install` was stopped half way
+        except OSError:
+            continue
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:2] == ["hook"]:
+            hook(os.getcwd())
+        elif sys.argv[1:2] == ["install"] and len(sys.argv) == 5:
+            install(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        elif sys.argv[1:2] == ["wait"] and len(sys.argv) == 3:
+            wait(sys.argv[2])
+        else:
+            sys.exit("usage: sharedbox-fresh-copy hook | wait DIR")
+    except Exception as e:  # noqa: BLE001 - making a worktree or running a command never fails because of this
+        print(f"treehouse: fresh copy: {e}", file=sys.stderr)
