@@ -82,6 +82,7 @@ let
   vm = import ./vm.nix { inherit self pkgs lib; };
 in
 {
+  successor-dream = import ./successor.nix { inherit self pkgs lib; dream = true; };
   successor = import ./successor.nix { inherit self pkgs lib; };
   # a switch must not restart the network: every machine that is reached over it has agents working on it
   eval-sample = assert !sample.config.systemd.services.systemd-networkd.restartIfChanged;

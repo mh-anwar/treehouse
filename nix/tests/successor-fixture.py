@@ -73,7 +73,9 @@ elif op == "serve":
     http.server.HTTPServer(("127.0.0.1", int(os.environ["T3CODE_PORT"])), Writer).serve_forever()
 elif op == "seed":
     home = Path.home()
-    for folder in (home / "site/.t3/userdata", home / ".treehouse-standby/birchbox"):
+    dream = Path("/etc/treehouse/dream-successor.json").exists()
+    folders = [home / ".dream-coding/userdata"] if dream else [home / "site/.t3/userdata", home / ".treehouse-standby/birchbox"]
+    for folder in folders:
         folder.mkdir(parents=True)
         path = folder / "statev2.sqlite"
         with sqlite3.connect(path) as db:
@@ -87,6 +89,10 @@ elif op == "seed":
                 CREATE TABLE work(value);
                 INSERT INTO work VALUES ('saved');
             """)
+            if dream:
+                db.execute("ALTER TABLE projection_projects ADD COLUMN workspace_root")
+                db.execute("UPDATE projection_projects SET workspace_root=?", (str(home / "code"),))
+                db.execute("INSERT INTO work VALUES (?)", (home.name,))
         os.setxattr(path, standby.LABEL, f"birchbox {path.stat().st_mtime_ns} {standby.backup.sha(path)}".encode())
 elif op == "register":
     keys = dict(zip(["birchbox", "oakbox"], sys.argv[2:4]))
@@ -108,3 +114,31 @@ elif op == "arm":
     import sbadminsuccessor
     reply = sbadminsuccessor.successor_action(cfg, {"op": "on"}, "ada")
     assert reply["ok"], reply
+elif op == "dream-gate":
+    class Gateway(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            cookie = self.headers.get("Cookie")
+            if cookie not in ("session=ada", "session=bob"):
+                return self.send_error(403)
+            name = cookie.split("=")[1]
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.connect(f"/run/dream-coding-{name}.sock")
+                peer.sendall(self.path.encode())
+                result = peer.recv(4096)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(result)
+
+    http.server.HTTPServer(("127.0.0.1", 8091), Gateway).serve_forever()
+elif op == "worker":
+    listener = socket.socket(fileno=3)
+    db = sqlite3.connect(Path.home() / ".dream-coding/userdata/statev2.sqlite")
+    db.execute("PRAGMA journal_mode=WAL")
+    while True:
+        client, _ = listener.accept()
+        with client:
+            request = client.recv(1024).decode()
+            if request in ("/later", "/second"):
+                db.execute("insert into work values (?)", (request,))
+                db.commit()
+            client.sendall(str(db.execute("select * from work").fetchall()).encode())

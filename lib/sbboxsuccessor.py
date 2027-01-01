@@ -39,6 +39,11 @@ def _format_status(d):
                      + f". This machine would have taken over {w.get('would') or 0} times.")
         if w.get("stops"):
             lines.append(f"The main permit would have expired {w['stops']} times.")
+    copies = d.get("dream_copies")
+    if copies and d.get("main") != d.get("me"):
+        lines.append(f"Fresh Dream copies here: {copies['verified']} of {copies['total']}.")
+        if copies["source"] and copies["oldest_s"] is not None:
+            lines.append(f"Oldest verified copy from {copies['source']}: {copies['oldest_s']} seconds old.")
     notice = d.get("notice") or {}
     if notice.get("message"):
         lines.append(notice["message"])
@@ -77,6 +82,8 @@ def _owner_test(req):
     before = admin_request({"action": "successor", "op": "status"}, 60)
     if not before.get("ok"):
         return before
+    if before.get("dream_copies"):
+        return admin_request(req, 60)
     started = time.monotonic()
     target = snapshot.test_target(before)
     standby = target["capture"] is not None
@@ -101,6 +108,17 @@ def _owner_test(req):
 
 def cmd_successor(a):
     op = getattr(a, "op", None) or "status"
+    import sbsuccessordream as dream
+    enrolled = ME.pw_name in sb.read_json(dream.ENROLLED, [])
+    if op == "clone":
+        if not enrolled:
+            sys.exit("This account is not enrolled in Dream.")
+        try:
+            result = dream.clone(a.arg)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            sys.exit(str(exc))
+        print(json.dumps(result) if a.json else "Cloned " + result["folder"])
+        return
     if op not in ("status", "test"):
         _require_owner()
     req = {"action": "successor", "op": op, "arg": getattr(a, "arg", None) or ""}
@@ -111,17 +129,24 @@ def cmd_successor(a):
         if not req["confirmed_off"]:
             sys.exit("Manual takeover requires --i-switched-it-off to confirm the old main machine is off.")
     owner = sb.owner_account(CFG) if op == "test" else None
-    if owner and owner.pw_uid == ME.pw_uid and owner.pw_uid:
+    if enrolled and op == "status" and ME.pw_name not in sb.admin_users(CFG):
+        res = {"ok": True}
+    elif owner and owner.pw_uid == ME.pw_uid and owner.pw_uid:
         res = _owner_test(req)
     else:
         res = admin_request(req, 300 if op == "setup" else 60)
+    if enrolled and op == "status":
+        res["dream"] = dream.status()
     if a.json:
         print(json.dumps(res, indent=2))
         return
     if not res.get("ok"):
         sys.exit(res.get("error") or "Successor command failed.")
     if op == "status":
-        print(_format_status(res))
+        if "mode" in res:
+            print(_format_status(res))
+        if enrolled:
+            print(dream.describe(res["dream"]))
         return
     if op == "test":
         print(res.get("message") or "")

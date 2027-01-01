@@ -13,6 +13,7 @@ import sbpower
 import sbrecovery
 import sbsuccessor
 import sbsuccessorsite as site
+import sbsuccessorgroup as group
 import sbt3refresh
 import sbt3snapshot
 import sbunits
@@ -83,7 +84,8 @@ def witness_offer(cfg):
     url, key = str(cfg.get("SUCCESSOR_WITNESS") or "").strip(), sbwitness.trusted_key()
     if not url or not key:
         return None
-    return {"url": url, "key": key, "watch": str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower() == "watch"}
+    mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
+    return {"url": url, "key": key, "watch": mode == "watch" or (mode == "active" and bool(group.members()))}
 
 
 def follow_witness(cfg, offer):
@@ -155,7 +157,7 @@ def successor_status(cfg):
     """Complete plain status of the Successor rule for CLI and dashboard."""
     boxes, me, now = sb.boxes(cfg), fed_me(cfg), time.time()
     mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
-    copies_on = str(cfg.get("SUCCESSOR_COPIES") or "off").strip().lower() == "on"
+    copies_on = not group.members() and str(cfg.get("SUCCESSOR_COPIES") or "off").strip().lower() == "on"
     witness = str(cfg.get("SUCCESSOR_WITNESS") or "").strip()
     sconf = _load_conf()
     prefer = str(sconf.get("prefer") or "")
@@ -206,7 +208,16 @@ def successor_status(cfg):
             "has_copy": bool(copy),
         })
     ranked, ineligible = sbsuccessor.rank_candidates(candidates, now, prefer=prefer, copies_on=copies_on)
+    dream = {}
+    if group.members():
+        report = sb.read_json(group.REPORT, {})
+        source = report.get("source")
+        epoch = report.get("epoch")
+        good = group.ready(cfg, source, epoch) if source and epoch else {}
+        dream = {"source": source, "epoch": epoch, "total": len(group.members()), "verified": len(good),
+                 "oldest_s": int(now - min(good.values())) if good else None}
     return {
+        **({"dream_copies": dream} if dream else {}),
         "ok": True,
         "mode": mode,
         "copies": "on" if copies_on else "off",
@@ -221,7 +232,7 @@ def successor_status(cfg):
         "order": [m["name"] for m in ranked],
         "ineligible": ineligible,
         "notice": sb.read_json(site.NOTICE, {}),
-        "moves": ["public site", "verified site T3 history", "phone alerts", "role-following servers"],
+        "moves": ["public site", "verified Dream histories" if group.members() else "verified site T3 history", "phone alerts", "role-following servers"],
         "stays": ["running agents, project files, personal T3 homes and work after the last copy"],
         "role_locked": "BOX_ROLE" in sb.nix_settings(),
         **({"watching": _watching(now)} if mode == "watch" else {}),
@@ -251,6 +262,16 @@ def successor_test(cfg, *, owner_checks_history=False):
     for name, why in sorted(st["ineligible"].items()):
         issues.append(f"{name} is not eligible to take over: {why}.")
     # Only the explicit test may read a full database. Never let a local copy qualify as a remote replica.
+    if st.get("dream_copies"):
+        copies = st["dream_copies"]
+        if sbfed.role(cfg) == "primary":
+            issues.append("Check Dream copies on the standby. Each machine only reports copies it received.")
+        elif copies["verified"] < copies["total"]:
+            issues.append("Some members have no fresh verified Dream history here.")
+        if st["mode"] == "active" and (copies["source"], copies["epoch"]) != (st["main"], st["epoch"]):
+            issues.append("Wait for copies from the current main and generation.")
+        return {"ok": True, "ready": not issues, "issues": issues, "status": st,
+                "message": "Dream standby ready." if not issues else "Dream standby needs attention."}
     reports = st.get("standby_histories") or {}
     usable = [name for name in st["order"] if name in reports]
     if st.get("copies") == "on" and not usable:
@@ -296,7 +317,8 @@ def successor_action(cfg, req, by):
     if op in ("copies-enable", "copies-disable"):
         import sbcopysetup
         return sbcopysetup.configure(cfg, by, op == "copies-enable", arg)
-    if str(cfg.get("SUCCESSOR_MODE")).lower() == "active" and op in ("setup", "witness", "off", "watch", "on", "active"):
+    if str(cfg.get("SUCCESSOR_MODE")).lower() == "active" and (
+            op in ("setup", "witness", "off", "watch") or (op in ("on", "active") and not group.members())):
         return {"ok": False, "error": "The public T3 is under permit control. Fence both machines before removing that control."}
     if op == "setup":
         return successor_setup(cfg, req, by, me, boxes)
@@ -304,7 +326,7 @@ def successor_action(cfg, req, by):
         if handover_state().get("pending"):
             return {"ok": False, "error": "Wait for the manual handover to finish."}
         try:
-            site.arm(cfg, me, by)
+            (group if group.members() else site).arm(cfg, me, by)
         except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
             return {"ok": False, "error": str(exc)[:240]}
         _daemon(True)

@@ -336,7 +336,7 @@ def build_parser():
                                        "exclude, allow, setup, witness, test, take")
     x.add_argument("op", nargs="?", default="status",
                    choices=["status", "setup", "watch", "on", "active", "off", "prefer", "exclude", "allow",
-                            "witness", "test", "take"])
+                            "witness", "test", "take", "clone"])
     x.add_argument("arg", nargs="?")
     x.add_argument("--witness", help="setup: the address of a referee you run yourself (default: Cloudflare)")
     x.add_argument("--i-switched-it-off", action="store_true",
