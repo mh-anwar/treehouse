@@ -239,18 +239,30 @@ FLAKE = """{{
   # treehouse.nix holds what treehouse found and chose for this machine. Change them, then: treehouse-switch
   inputs.treehouse.url = {url};
   inputs.nixpkgs.follows = "treehouse/nixpkgs";
-  outputs = {{ self, nixpkgs, treehouse }}: {{
+{app_input}  outputs = {{ self, nixpkgs, treehouse{app_arg} }}: {{
     nixosConfigurations.{host} = nixpkgs.lib.nixosSystem {{
       modules = [
         ./configuration.nix
         treehouse.nixosModules.default
         ./treehouse.nix
-        {{ services.treehouse.extraPackages = builtins.fromJSON (builtins.readFile ./treehouse-packages.json); }}
+{app_modules}        {{ services.treehouse.extraPackages = builtins.fromJSON (builtins.readFile ./treehouse-packages.json); }}
       ];
     }};
   }};
 }}
 """
+
+
+def system_flake(url, host, app=None):
+    app_input = app_arg = app_modules = ""
+    if app:
+        app_input = f'  inputs.startApp.url = {nix_str(app["source"])};\n'
+        app_arg = ", startApp"
+        module = ("startApp.nixosModules.default" if app["kind"] == "module" else
+                  "{ environment.systemPackages = [ startApp.packages.x86_64-linux.default ]; }")
+        app_modules = (f"        {module}\n"
+                       f'        {{ environment.etc."treehouse/start-address".text = {nix_str(app["address"])}; }}\n')
+    return FLAKE.format(url=nix_str(url), host=host, app_input=app_input, app_arg=app_arg, app_modules=app_modules)
 
 
 def treehouse_nix(f):
@@ -335,8 +347,9 @@ def main():
     if pinned and running and tuple(map(int, running.split("."))) > tuple(map(int, pinned.split("."))):
         raise SystemExit(f"this machine runs NixOS {running}, newer than the {pinned} this treehouse release is built "
                          "and tested on; switching would downgrade it. Use a newer treehouse release.")
-    existing_flake = os.path.isfile(f"{ETC_NIXOS}/flake.nix") and \
-        "treehouse-setup" not in Path(ETC_NIXOS, "flake.nix").read_text()
+    flake_path = Path(ETC_NIXOS, "flake.nix")
+    current = flake_path.read_text() if flake_path.is_file() else ""
+    existing_flake = flake_path.is_file() and "treehouse-setup" not in current
 
     owner = a.owner or os.environ.get("SUDO_USER") or ""
     if not owner or owner == "root":
@@ -383,8 +396,8 @@ def main():
         f"{ETC_NIXOS}/treehouse.nix": treehouse_nix(f),
         f"{ETC_NIXOS}/treehouse-packages.json": "[]\n",
     }
-    if not existing_flake:
-        files[f"{ETC_NIXOS}/flake.nix"] = FLAKE.format(url=nix_str(url), host=host)
+    if not existing_flake and "inputs.startApp.url" not in current:
+        files[f"{ETC_NIXOS}/flake.nix"] = system_flake(url, host)
     if os.path.exists(f"{ETC_NIXOS}/treehouse-packages.json"):
         del files[f"{ETC_NIXOS}/treehouse-packages.json"]
 

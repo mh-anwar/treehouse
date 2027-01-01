@@ -20,7 +20,7 @@ same state as data, and the installer keeps its own in `/run/treehouse/installer
 |---|---|---|---|
 | TH-10 | wait | **Starting the installer.**  | Nothing. If it stays for minutes, the stick is slow or damaged. |
 | TH-11 | act | **The questions on this screen.** Answer them with the keyboard. Nothing is erased before you type ERASE at the end. | Help with the answers. For an installation without questions, make the stick with answers (docs/usb-stick.md). |
-| TH-12 | act | **No internet yet.** Plug in a network cable. If the stick has Wi-Fi details, check the signal or try another USB Wi-Fi adapter. The installer keeps trying. | Check the router and the adapter. A wrong password looks the same. Make the stick again with the right password, or use a cable. |
+| TH-12 | act | **No internet yet.** Plug in a network cable, try another USB Wi-Fi adapter or turn on the phone hotspot saved on the stick. The installer keeps trying. | Check the router and the adapter. A wrong password looks the same. Make the stick again with the right password, or use a cable. |
 | TH-13 | act | **No drive to install on.** This computer has no built-in SATA or NVMe drive of 60 GB or more. Put one in, or check its cables. | USB drives never count. A drive that is there but not listed: check the SATA mode in the firmware (AHCI, not RAID). |
 | TH-14 | act | **Which drive may be erased?.** No eligible drive was verified blank, so none is erased without you. Pick one with the keyboard, or make the stick again for one of the drives below. | Show the person the list, let them choose, then make the stick again with --drive and the end of that drive's serial number. Never choose for them. |
 | TH-15 | wait | **About to erase a drive.** Everything on the drive below will be deleted in (seconds) seconds. To stop it, switch the computer off now. | Nothing, unless this is the wrong drive: then the computer has to be switched off now. |
@@ -45,6 +45,7 @@ same state as data, and the installer keeps its own in `/run/treehouse/installer
 | TH-35 | broken | **The download failed.** Check the internet connection, then start the computer again. | The treehouse release couldn't be looked up or downloaded from GitHub or NixOS's cache. |
 | TH-36 | broken | **The installation failed.** Start the computer again to try once more. | nixos-install stopped with an error; the last lines are in /run/treehouse/install.log on the stick's system. Report it if a second try ends the same way. |
 | TH-37 | broken | **The installation is incomplete.** Start the computer again to try once more. | A part the first start needs isn't on the drive; /run/treehouse/install.log names it. Report it. |
+| TH-38 | broken | **The chosen app could not be loaded.** Check the internet connection. Ask your agent to check the app version before trying again. | Check the pinned flake and its default module or package. Omit the app to use T3. |
 | TH-39 | broken | **The installer stopped.** Start the computer again to try once more. | An unexpected error; /run/treehouse/install.log has it. Report it. |
 
 ## On an installed machine
@@ -54,10 +55,10 @@ same state as data, and the installer keeps its own in `/run/treehouse/installer
 | TH-50 | wait | **Setting up.**  | Nothing for the first 15 minutes. Then: journalctl -b -u treehouse-setup |
 | TH-51 | wait | **Downloading the coding agents.** The machine can already be used. The coding agents and their tools are still on their way. | Nothing. Progress: journalctl -fu treehouse-tools-first |
 | TH-52 | act | **Sign this machine in to Tailscale.** Scan this code with your phone, or open the link on another device, and approve. | The person signs in; there is no other way in for now but SSH on the home network. The link works once. |
-| TH-53 | act | **No internet.** Plug in a network cable, or check the router. The setup goes on once the internet is back. | The machine has no working way to the internet. Wi-Fi: /etc/sharedbox/wifi/wpa_supplicant.conf |
+| TH-53 | act | **No internet.** Plug in a network cable, try another USB Wi-Fi adapter or turn on your saved phone hotspot. Setup resumes by itself. | The machine has no working way to the internet. Wi-Fi: /etc/sharedbox/wifi/wpa_supplicant.conf |
 | TH-54 | wait | **Restarting by itself.** (why) | Nothing. If it does this more than 3 times in a row, look at the health gate: journalctl -b -1 -u treehouse-health-gate |
 | TH-56 | act | **Signed out of Tailscale.** This machine was signed in before. Your other devices can't reach it over Tailscale. Ask your agent. | Over SSH on the home network: sudo tailscale up. If the key expired, turn key expiry off for this machine. |
-| TH-60 | ready | **Everything is set up.** Open http://(machine):(port)/ on any device that is signed in to your Tailscale. | Nothing. |
+| TH-60 | ready | **Everything is set up.** Open (address) on your phone or laptop. (next) | Nothing. |
 | TH-61 | partly | **Not everything was downloaded.** Missing: (missing). (again) | journalctl -u treehouse-tools-first, then: sudo sharedbox-tools install |
 | TH-62 | partly | **An update didn't start.** The machine runs the version before it. Everything else works. | The newest installed version didn't start, so the last good one runs: journalctl -b -1, treehouse-switch status |
 | TH-70 | broken | **The setup didn't finish.** Send a photo of this screen to your agent. | journalctl -b -u treehouse-setup shows why; systemctl restart treehouse-setup tries again. |

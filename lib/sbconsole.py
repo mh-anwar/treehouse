@@ -34,7 +34,7 @@ CODES = {
               "Answer them with the keyboard. Nothing is erased before you type ERASE at the end.",
               "Help with the answers. For an installation without questions, make the stick with answers (docs/usb-stick.md)."),
     "TH-12": (STICK, "act", "No internet yet",
-              "Plug in a network cable. If the stick has Wi-Fi details, check the signal or try another USB Wi-Fi adapter. "
+              "Plug in a network cable, try another USB Wi-Fi adapter or turn on the phone hotspot saved on the stick. "
               "The installer keeps trying.",
               "Check the router and the adapter. A wrong password looks the same. Make the stick again with the right password, "
               "or use a cable."),
@@ -110,6 +110,9 @@ CODES = {
               "Report it if a second try ends the same way."),
     "TH-37": (STICK, "broken", "The installation is incomplete", "Start the computer again to try once more.",
               "A part the first start needs isn't on the drive; /run/treehouse/install.log names it. Report it."),
+    "TH-38": (STICK, "broken", "The chosen app could not be loaded",
+              "Check the internet connection. Ask your agent to check the app version before trying again.",
+              "Check the pinned flake and its default module or package. Omit the app to use T3."),
     "TH-39": (STICK, "broken", "The installer stopped", "Start the computer again to try once more.",
               "An unexpected error; /run/treehouse/install.log has it. Report it."),
     "TH-50": (MACHINE, "wait", "Setting up", "", "Nothing for the first 15 minutes. Then: journalctl -b -u treehouse-setup"),
@@ -120,7 +123,7 @@ CODES = {
               "Scan this code with your phone, or open the link on another device, and approve.",
               "The person signs in; there is no other way in for now but SSH on the home network. The link works once."),
     "TH-53": (MACHINE, "act", "No internet",
-              "Plug in a network cable, or check the router. The setup goes on once the internet is back.",
+              "Plug in a network cable, try another USB Wi-Fi adapter or turn on your saved phone hotspot. Setup resumes by itself.",
               "The machine has no working way to the internet. Wi-Fi: /etc/sharedbox/wifi/wpa_supplicant.conf"),
     "TH-54": (MACHINE, "wait", "Restarting by itself", "{why}",
               "Nothing. If it does this more than 3 times in a row, look at the health gate: journalctl -b -1 -u "
@@ -129,7 +132,7 @@ CODES = {
               "This machine was signed in before. Your other devices can't reach it over Tailscale. Ask your agent.",
               "Over SSH on the home network: sudo tailscale up. If the key expired, turn key expiry off for this machine."),
     "TH-60": (MACHINE, "ready", "Everything is set up",
-              "Open http://{machine}:{port}/ on any device that is signed in to your Tailscale.", "Nothing."),
+              "Open {address} on your phone or laptop. {next}", "Nothing."),
     "TH-61": (MACHINE, "partly", "Not everything was downloaded", "Missing: {missing}. {again}",
               "journalctl -u treehouse-tools-first, then: sudo sharedbox-tools install"),
     "TH-62": (MACHINE, "partly", "An update didn't start",
