@@ -95,10 +95,10 @@ class Clients(unittest.TestCase):
            "   0: 00000000:6989 00000000:0000 0A\n"      # listening 27017
            "   1: 020011AC:6989 010011AC:C6DC 01\n"      # 172.17.0.2:27017 <- 172.17.0.1 (outside): counts
            "   2: 0100007F:6989 0100007F:9C40 01\n"      # loopback (mongot <-> mongod): doesn't
-           "   3: 020011AC:6989 030011AC:1F90 01\n"      # from 172.17.0.3, a member of the stack: counts
+           "   3: 020011AC:6989 030011AC:1F90 01\n"      # from 172.17.0.3, a member of the stack: ignored
            "   4: 020011AC:9C41 08080808:01BB 01\n")     # outgoing to the internet: not a client
 
-    def test_clients_inside_and_outside_the_stack_count(self):
+    def test_only_clients_outside_the_stack_count(self):
         m = [dict(member("mongo", ips=("172.17.0.2",)), pid=4242),
              dict(member("app", ips=("172.17.0.3",)), pid=4243)]
         real_open = open
@@ -114,7 +114,7 @@ class Clients(unittest.TestCase):
             return real_open(path, *a, **k)
 
         with mock.patch("builtins.open", fake_open), mock.patch.object(d, "_netns", lambda pid: f"net:[{pid}]"):
-            self.assertEqual(d.outside_clients(m), 2)
+            self.assertEqual(d.outside_clients(m), 1)
         with mock.patch("builtins.open", side_effect=PermissionError), mock.patch.object(d, "_netns", lambda pid: f"net:[{pid}]"):
             self.assertIsNone(d.outside_clients(m))
         host = [dict(member("h"), pid=4242, network="host")]
@@ -137,7 +137,7 @@ class Clients(unittest.TestCase):
 
         quiet = inspect({"ExecIDs": []})
         db = [(("", 5432), ("", 0), "0A")]
-        worker = []
+        worker = [(("", 45000), ("172.17.0.42", 5432), "01")]
         with mock.patch.object(d, "_netns", side_effect=str), mock.patch.object(d, "unix_quiet", return_value=True), \
                 mock.patch.object(d, "tcp_sockets", side_effect=lambda pid: db if pid == 42 else worker):
             first = observe({}, quiet, 600)[0]
@@ -152,9 +152,7 @@ class Clients(unittest.TestCase):
                         self.assertEqual(stop, now == 3600)
 
             # A queue worker can be active without ever opening a listening port.
-            for peer in ("127.0.0.1", "172.17.0.42", "192.0.2.10"):
-                worker[:] = [(("", 45001), (peer, 443), "01")]
-                self.assertFalse(observe(almost, quiet, 1800)[1], peer)
+            worker.append((("", 45001), ("192.0.2.10", 443), "01"))
             rec, stop = observe(almost, quiet, 1800)
             self.assertFalse(stop)
             worker.pop()

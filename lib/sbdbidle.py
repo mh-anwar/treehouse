@@ -4,7 +4,7 @@ An idle database still costs: a MongoDB Atlas Local container with no client at 
 core and fsynced ~16 times a second (three quarters of a machine's background disk flushes), for days. Agents start
 databases for a task and never stop them (they're told not to: the user may come back). So treehouse stops them
 when, for DB_IDLE_STOP_HOURS in a row:
-  - no outside client connected to the stack, no worker had a TCP connection (even within the stack),
+  - no outside client connected to the stack, no worker connected outside the stack,
     and no named Unix socket showed possible use, checked every tick (10 min).
   - no docker exec command was in progress in any member (an import or backup may use only internal connections),
   - no agent of that account worked on the database's project: Claude Code transcripts (the T3 app's included) are
@@ -145,12 +145,13 @@ def _loopback(ip):
 
 
 def outside_clients(members):
-    """Count non-loopback database clients and all connections to or from workers.
+    """Count outside database clients and workers connected beyond their own stack.
     Treat named Unix clients and unavailable evidence as unknown, keeping the stack running."""
     # An exec can use just loopback or a stack-local connection. Skip the socket
     # walks when the existing inspect sample already rules out a quiet stack.
     if any(m.get("exec_quiet") is not True for m in members):
         return None
+    ips = {ip for member in members for ip in member["ips"]}
     host_ns = _netns(1)
     n = 0
     for m in members:
@@ -167,7 +168,8 @@ def outside_clients(members):
         # Docker stops the entire stack. A worker may only poll an external queue,
         # whereas an idle database can make its own background telemetry requests.
         n += sum(1 for loc, rem, st in socks
-                 if st != "0A" and (not database or (loc[1] in listening and not _loopback(rem[0]))))
+                 if st != "0A" and (not database or loc[1] in listening)
+                 and not _loopback(rem[0]) and rem[0] not in ips)
     return n
 
 
