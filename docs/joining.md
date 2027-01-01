@@ -129,3 +129,23 @@ machine's word alone. A planned hand-over isn't affected; when the old main mach
 from it, they wait for it or for `box machines follow`. A secondary that hasn't been updated can't take a new machine over by itself; it shows up as missing, with
 what to do, and catches up after its update. The code needs the new version on the main machine and on the new one.
 `treehouse-setup --join NAME` and `box friends boxes` work as before.
+
+## Rehearse a release on an isolated group
+
+The `vm-installer-join` Nix check starts two linked machines and gives a fresh guest one invitation before its first setup. It exercises the installer's settings and join file handoff. The guests use an isolated LAN with simulated Tailscale addresses. Real SSH, the join services, user synchronization and the secondary role are checked before and after a restart. The disk installer has its own separate UEFI test.
+
+For a change to the Treehouse package, the same check can switch the joined machine to the candidate NixOS system and back. Supply clean trusted source exports in sibling directories named `prior` and `candidate`. Use versions with compatible NixOS modules, the same nixpkgs pin and the same package layout. The candidate module is used for both closures. Save this expression beside those directories as `test.nix`.
+
+```nix
+let
+  self = builtins.getFlake (toString ./candidate);
+  pkgs = self.inputs.nixpkgs.legacyPackages.x86_64-linux;
+in import ./candidate/nix/tests/joining.nix {
+  inherit self pkgs;
+  inherit (pkgs) lib;
+  installer = true;
+  previousPackage = pkgs.callPackage ./prior/nix/package.nix { version = "previous"; };
+}
+```
+
+Build the check with `nix build --impure -f ./test.nix --no-link -L` on a machine with KVM. The guest starts with the previous package. Each temporary system activation must select the expected package and preserve the machine key, secondary role, group membership, friend access and a file in the friend's home. This uses `switch-to-configuration test`. It does not install a boot entry or test an operating system or kernel upgrade.

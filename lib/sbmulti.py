@@ -26,6 +26,7 @@ planning logic (score, pick, shard plan, rsync/ssh argv, remote script) is unit-
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -102,6 +103,8 @@ def local_summary(sb, name, cfg=None):
     mem = round(100 * (1 - b["mem_avail"] / b["mem_total"]), 1) if b["mem_total"] else None
     free = round(100 * b["disk_free"] / b["disk_total"], 1) if b.get("disk_total") else None
     return {"v": 1, "name": name, "ncpu": b["ncpu"], "load1": round(b["loadavg"][0], 2), "level": b["level"],
+            "disk_free_b": b.get("disk_free"), "disk_total_b": b.get("disk_total"), "psi_io": b.get("psi_io"),
+            "psi_io_full": b.get("psi_io_full"),
             "mem": mem, "disk_free": free, "checks": sbcheckq.checks_summary(sbcheckq.read_state()),
             "psi_mem": round(b["psi_mem"], 1), "load5": round(b["loadavg"][1], 2), "mem_avail_b": b["mem_avail"],
             "mem_total_b": b["mem_total"], "maintenance": in_maintenance(sb, name, here=True), **session_numbers(sb, cfg)}
@@ -128,8 +131,122 @@ def session_numbers(sb, cfg):
         agents = sb.agent_sessions()
     except OSError:
         agents = None
-    import sbnixremote
-    return {"agents": agents, "person": person_here(sb, cfg), "wifi": sbnixremote.on_wifi()}
+    link = local_link()
+    return {"agents": agents, "person": person_here(sb, cfg), "wifi": link["kind"] == "wifi", "link": link}
+
+
+LINK_MAX = 90       # seconds, six times the /api/box cache lifetime
+SLOW_REPLY = 250    # ms for the existing status request, including time spent waiting on the peer
+DISK_FULL_PSI = 25  # percent of the last minute all active work waited on disk
+DISK_MIN = 15       # percent free for a new checkout
+DISK_MIN_B = 4 << 30
+
+
+def local_link(routes="/proc/net/route", net="/sys/class/net", wireless="/proc/net/wireless", now=None):
+    """Linux's live IPv4 default route. Export measurements only, never an interface name, address or network name."""
+    def read(path):
+        try:
+            with open(path, errors="replace") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    ways = []
+    for row in read(routes).splitlines()[1:]:
+        r = row.split()
+        if len(r) < 8 or r[1] != "00000000" or r[7] != "00000000" or not r[6].isdigit():
+            continue
+        try:
+            flags = int(r[3], 16)
+        except ValueError:
+            continue
+        path = os.path.join(net, r[0])
+        if flags & 1 and not flags & 0x200 and read(os.path.join(path, "carrier")) != "0":
+            ways.append((int(r[6]), r[0]))
+    out = {"kind": "unknown", "at": int(time.time() if now is None else now)}
+    if not ways:
+        return out
+    # Equal-cost routes can use either interface. Keep the less favourable measurements.
+    metric = min(ways)[0]
+    for cost, name in ways:
+        if cost != metric:
+            continue
+        path = os.path.join(net, name)
+        if any(os.path.isdir(os.path.join(path, part)) for part in ("wireless", "phy80211")):
+            out["kind"] = "wifi"
+            for row in read(wireless).splitlines():
+                iface, _, values = row.partition(":")
+                fields = values.split()
+                if iface.strip() == name and len(fields) >= 3 and re.fullmatch(r"-[0-9]{1,3}[.]?", fields[2]):
+                    dbm = int(fields[2].rstrip("."))
+                    if -120 <= dbm < 0:
+                        out["dbm"] = min(dbm, out.get("dbm", 0))
+        elif read(os.path.join(path, "type")) == "1" and os.path.exists(os.path.join(path, "device")):
+            if out["kind"] != "wifi":
+                out["kind"] = "wired"
+            rate = read(os.path.join(path, "speed"))
+            if rate.isdigit() and 0 < int(rate) <= 1_000_000:
+                out["mbps"] = min(int(rate), out.get("mbps", 1_000_000))
+    return out
+
+
+def clean_link(link):
+    """Only the aggregate measurements are trusted. A malformed sample cannot count as a fresh one."""
+    if not isinstance(link, dict) or link.get("kind") not in ("wired", "wifi", "unknown"):
+        return {}
+    out = {"kind": link["kind"]}
+    for key, low, high in (("at", 1, 1e12), ("dbm", -120, -1), ("mbps", 1, 1_000_000)):
+        v = link.get(key)
+        if type(v) in (int, float) and low <= v <= high:
+            out[key] = v
+        elif key in link:
+            return {}
+    return out
+
+
+def link_kind(d):
+    link = d.get("link")
+    kind = link.get("kind") if isinstance(link, dict) else None
+    if kind in ("wired", "wifi"):
+        return kind
+    return "wifi" if d.get("wifi") is True else "unknown"
+
+
+def link_reason(d, bulk=False, now=None):
+    """Why automatic work should avoid this link. Old peers can still answer with just the Wi-Fi flag."""
+    if "link" in d:
+        link = clean_link(d["link"])
+        now = time.time() if now is None else now
+        if not link.get("at") or not -30 <= now - link["at"] <= LINK_MAX:
+            return "the network reading is missing or out of date"
+        if link.get("dbm", 0) <= -75:
+            return "the Wi-Fi signal is weak"
+        if link.get("mbps", 100) < 100:
+            return "the cable link is slow"
+    if d.get("reply_ms", 0) >= SLOW_REPLY:
+        return "the machine answered slowly"
+    if bulk and link_kind(d) == "wifi":
+        return "a large transfer would use Wi-Fi"
+    return ""
+
+
+def disk_reason(d, minimum=DISK_MIN):
+    """Both the space for dependencies and the machine's own reserve must fit."""
+    if (d.get("psi_io_full") or 0) >= DISK_FULL_PSI:
+        return "all active work stalled on disk for at least a quarter of the last minute"
+    free, total, pct = d.get("disk_free_b"), d.get("disk_total_b"), d.get("disk_free")
+    if (pct is not None and pct < minimum) or (free is not None and (free < DISK_MIN_B or total and 100 * free < minimum * total)):
+        return "it has too little disk space for a new checkout"
+    return ""
+
+
+def transfer_reason(source, dest, bulk=True, now=None):
+    """The path includes both ends, even when the receiver has plenty of CPU."""
+    if dest.get("maintenance") is True:
+        return "it is in maintenance"
+    if bulk and (source.get("psi_io_full") or 0) >= DISK_FULL_PSI:
+        return "this machine is waiting on disk"
+    return disk_reason(dest) or link_reason(dest, bulk, now) or link_reason(source, bulk, now)
 
 
 def person_here(sb, cfg, procnet="/proc/net", proc="/proc", now=None):
@@ -193,6 +310,8 @@ def auto_prep(root):
 def _num(v, kind=float):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ValueError(v)
+    if not math.isfinite(v) or not 0 <= v <= 1 << 60:
+        raise ValueError(v)
     return kind(v)
 
 
@@ -200,13 +319,21 @@ def clean_box(d):
     """A peer's answer with every field this machine uses checked: numbers are numbers, text is printable, `level`
     one of three words. A peer that sends anything else (another version, or whatever someone made listen on its
     web port) is "odd", never a crash of `box run` / `box boxes`. None when it can't be used."""
-    if not isinstance(d, dict) or d.get("v") != 1:
+    if not isinstance(d, dict) or type(d.get("v")) is not int or d["v"] != 1:
         return None
     try:
         out = dict(d)
+        out.pop("reply_ms", None)     # only the caller can measure this
+        if "link" in out:
+            out["link"] = clean_link(out["link"])
+        for k in ("load5", "psi_io", "psi_io_full", "psi_mem", "disk_free_b", "disk_total_b", "mem_avail_b", "mem_total_b", "agents"):
+            if out.get(k) is not None:
+                out[k] = _num(out[k], int if k == "agents" else float)
         for k, kind in (("ncpu", int), ("load1", float), ("mem", float), ("disk_free", float)):
             if out.get(k) is not None:
                 out[k] = _num(out[k], kind)
+        if (out.get("ncpu") or 0) > 4096 or any((out.get(k) or 0) > 100 for k in ("mem", "disk_free", "psi_io", "psi_io_full", "psi_mem")):
+            return None
         if out.get("level") not in (None, "", "calm", "moderate", "busy"):
             out["level"] = ""
         c = out.get("checks")
@@ -219,18 +346,22 @@ def clean_box(d):
             if isinstance(v, str):
                 out[k] = "".join(ch if ch.isprintable() else "?" for ch in v)[:200]   # no terminal escapes
         return out
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
 def fetch_box(ip, port, timeout=API_TIMEOUT):
     """A peer's /api/box as a dict, or (None, why)."""
     try:
+        start = time.monotonic()
         with _OPENER.open(f"http://{ip}:{port}/api/box", timeout=timeout) as r:
-            d = json.loads(r.read(16385))
+            body = r.read(16385)
+        elapsed = round(1000 * (time.monotonic() - start))
+        d = json.loads(body) if len(body) <= 16384 else None
         d = clean_box(d)
         if d:
             import sbcommon
+            d["reply_ms"] = elapsed
             # its own word, or a mark set for it from another machine (one that can't say so itself)
             d["maintenance"] = d.get("maintenance") is True or in_maintenance(sbcommon, d.get("name"))
             return d, ""
@@ -257,12 +388,12 @@ def used_cores(d, pending=0.0):
 WIFI_SHARE = 0.5     # checkouts, dependencies and results have to travel: a machine on Wi-Fi counts for half its room
 
 
-def score(d, speed=1.0, pending=0.0):
+def score(d, speed=1.0, pending=0.0, *, local=False, now=None):
     """Room for more work, in speed-weighted cores; 0 when the machine shouldn't take more. d: a machine's numbers
     (local_summary or /api/box; fields an older treehouse leaves out aren't judged). pending: cores of work already
     sent there that its numbers don't show yet, so several starts in a row spread out instead of all picking the
     machine that was emptiest a moment ago."""
-    if not d or d.get("maintenance") is True:
+    if not d or d.get("maintenance") is True or disk_reason(d) or not local and link_reason(d, now=now):
         return 0.0
     ncpu = d.get("ncpu") or 0
     mem = d.get("mem")
@@ -276,10 +407,12 @@ def score(d, speed=1.0, pending=0.0):
         gb = 1 << 30
         spare = avail / gb - max(2.0, total / gb * 0.1)   # the machine keeps this much free for everyone
         free = min(free, spare / CORE_MEM_GB - max(0.0, pending))
-    free = max(0.0, free) * speed * (WIFI_SHARE if d.get("wifi") is True else 1.0)
+    free = max(0.0, free) * speed
+    if not local and (link_kind(d) == "wifi" or d.get("reply_ms", 0) >= 100):
+        free *= WIFI_SHARE
     free *= {"busy": 0.3, "moderate": 0.7}.get(d.get("level"), 1.0)
-    if isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < 5:
-        free = 0.0
+    if (d.get("psi_io") or 0) >= 50:
+        free *= 0.5
     c = d.get("checks")
     if isinstance(c, dict) and c.get("slots"):  # a full check queue: a new check would only wait there
         open_slots = c["slots"] - (c.get("holding") or 0) - (c.get("waiting") or 0)
@@ -292,7 +425,7 @@ def pick(rows, self_name):
     (a sync costs time). rows: [{"name", "score", "ok"}]. Returns a name."""
     here = next((r for r in rows if r["name"] == self_name), None)
     here_s = here["score"] if here else 0.0
-    best = max((r for r in rows if r["ok"] and r["name"] != self_name), key=lambda r: r["score"], default=None)
+    best = min((r for r in rows if r["ok"] and r["name"] != self_name), key=lambda r: (-r["score"], r["name"]), default=None)
     if best and best["score"] >= here_s * REMOTE_BEAT and best["score"] - here_s >= REMOTE_MIN:
         return best["name"]
     return self_name
@@ -301,7 +434,7 @@ def pick(rows, self_name):
 def plan_shards(n, rows, self_name):
     """Spread N shards over boxes in proportion to free capacity (largest remainder). Always at least one machine;
     this machine gets whatever nobody else has room for. Returns [(shard_index, box_name)]."""
-    usable = [r for r in rows if r["ok"] or r["name"] == self_name]
+    usable = sorted((r for r in rows if r["ok"] or r["name"] == self_name), key=lambda r: (r["name"] != self_name, r["name"]))
     total = sum(r["score"] for r in usable)
     if total <= 0:
         return [(i, self_name) for i in range(n)]
@@ -349,7 +482,7 @@ def ssh_ok(dest):
 
 # ---------- survey ----------
 
-def survey(sb, cfg, user, home, check_ssh=True):
+def survey(sb, cfg, user, home, check_ssh=True, pending=None):
     """One row per box in BOXES: numbers, score, reachability. Peers are asked in parallel."""
     boxes = sb.boxes(cfg)
     my_ip = sb.tailscale_ip4()
@@ -374,10 +507,14 @@ def survey(sb, cfg, user, home, check_ssh=True):
         t.join(12)
     with lock:
         rows = list(rows)
-    order = list(boxes)
-    rows.sort(key=lambda r: (not r["here"], order.index(r["name"]) if r["name"] in order else 99))
+    rows.sort(key=lambda r: (not r["here"], r["name"]))
+    source, now = rows[0]["data"], time.time()
     for r in rows:
-        r["score"] = score(r["data"], sp.get(r["name"], 1.0)) if r["ok"] or r["here"] else 0.0
+        # Keep SSH reachability separate: an explicit --on is still the caller's choice.
+        if r["ok"] and not r["here"]:
+            r["why"] = transfer_reason(source, r["data"], now=now)
+        r["score"] = 0.0 if not r["ok"] or r["why"] else score(
+            r["data"], sp.get(r["name"], 1.0), (pending or {}).get(r["name"], 0), local=r["here"], now=now)
     return rows, self_name
 
 
@@ -422,7 +559,8 @@ def cmd_boxes(sb, cfg, user, home, as_json=False):
               + (f"agents {d['agents']}  " if isinstance(d.get("agents"), int) else "")
               + ("someone is using it  " if d.get("person") is True else "")
               + ("maintenance: gets no new work  " if d.get("maintenance") is True else "")
-              + f"{cq}room {r['score']}" + ("" if r["ok"] else f"  ({r['why']})"))
+              + f"{link_kind(d)}  " + (f"{d['reply_ms']} ms  " if "reply_ms" in d else "")
+              + f"{cq}room {r['score']}" + (f"  ({r['why']})" if r["why"] else ""))
     print(f"best place for heavy work now: {best}" + (" (here)" if best == me else
                                                       "  ->  box run --anywhere -- CMD"))
     for peer, v in links.items():
@@ -475,10 +613,53 @@ def prep_key(root, prep):
     return h.hexdigest()[:16]
 
 
+# Sent with the command so an upgraded client also supervises jobs on older
+# NixOS peers. Popen returns only once the new session exists. Killing a
+# background setsid by group number before it ran used to miss the job.
+_REMOTE_WATCH = """
+import contextlib, os, select, signal, subprocess, sys
+notice, wake = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+signal.set_wakeup_fd(wake)
+for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, lambda *_: None)
+events = select.poll()
+events.register(notice, select.POLLIN)
+events.register(0, select.POLLIN)
+
+def closed(ready):
+    return notice in ready or (0 in ready and not os.read(0, 4096))
+
+if closed(dict(events.poll(0))):
+    sys.exit(130)
+fd = None
+job = subprocess.Popen(["sh", "-c", sys.argv[1]], stdin=subprocess.DEVNULL, start_new_session=True)
+try:
+    fd = os.pidfd_open(job.pid)
+    events.register(fd, select.POLLIN)
+    while True:
+        ready = dict(events.poll())
+        if fd in ready:
+            rc = job.wait()
+            sys.exit(rc if rc >= 0 else 128 - rc)
+        if closed(ready):
+            sys.exit(130)
+finally:
+    if job.returncode is None:
+        # Hold the leader unreaped until the final group signal, so its
+        # number cannot be reused even if a descendant ignores TERM.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(job.pid, signal.SIGTERM)
+            if fd is not None:
+                select.select([fd], [], [], 2)
+            os.killpg(job.pid, signal.SIGKILL)
+        job.wait()
+"""
+
+
 def remote_script(rel, sub, cmd, env=None, prep="", key=""):
-    """The sh script run on the other machine (in ~/rel/sub). CMD runs in its own session/process group (setsid)
-    with stdin from /dev/null; a watcher reads our stdin and kills that group when it closes (we were
-    interrupted or the link dropped), so a Ctrl-C here never leaves an orphaned test run there. The --prep stamp
+    """The sh script run on the other machine (in ~/rel/sub). Setup and CMD share a new process group
+    with stdin from /dev/null. A watcher ends that group if the connection closes during startup,
+    preparation or the command itself. The --prep stamp
     lives next to the mirror (~/rel.prep), not in it, so a sync's --delete doesn't wipe it."""
     q = shlex.quote
     envs = " ".join(f"{k}={q(str(v))}" for k, v in (env or {}).items())
@@ -492,18 +673,10 @@ def remote_script(rel, sub, cmd, env=None, prep="", key=""):
                   f"  sh -c {q(prep)} </dev/null || exit 98",
                   f"  echo {q(key)} > ~/{q(rel)}.prep",
                   "fi"]
-    # a background job in a non-interactive sh gets stdin from /dev/null, so hand ssh's stdin to the watcher as fd 3
-    lines += ["exec 3<&0",
-              # through that machine's `heavy` when it has one: its check queue and memory group
-              'H=$(command -v heavy || true)',
-              f"setsid env SHAREDBOX_REMOTE=1 {envs} $H sh -c {q(shlex.join(cmd))} </dev/null 3<&- &",
-              "p=$!",
-              "( cat <&3; kill -TERM -$p ) >/dev/null 2>&1 &",  # no output fds: ssh closes when CMD ends
-              "w=$!",
-              "wait $p; rc=$?",
-              "kill $w 2>/dev/null",
-              "exit $rc"]
-    return "\n".join(lines)
+    # Use the destination's normal check queue and memory group when available.
+    lines += ['H=$(command -v heavy || true)',
+              f"exec env SHAREDBOX_REMOTE=1 {envs} $H sh -c {q(shlex.join(cmd))}"]
+    return "exec python3 -I -c " + q(_REMOTE_WATCH) + " " + q("\n".join(lines))
 
 
 def run_local(cmd, why, box_bin):
@@ -592,7 +765,7 @@ def cmd_run(sb, cfg, user, home, a, box_bin):
     sub = os.path.relpath(os.getcwd(), root)
     by_name = {r["name"]: r for r in rows}
     ready = {}
-    for name in {b for _, b in plan if b != me}:  # sync once per box, before any shard starts
+    for name in sorted({b for _, b in plan if b != me}):  # sync once per box, before any shard starts
         dest = by_name[name]["dest"]
         rel = mirror_rel(socket.gethostname(), root)
         err = sync(root, is_git, dest, rel, a.git)

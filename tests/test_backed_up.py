@@ -2,12 +2,14 @@
     python3 tests/test_backed_up.py"""
 
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -99,6 +101,108 @@ class BackedUp(unittest.TestCase):
         git(self.repo, "stash", "-q")
         self.assertFalse(sbclean.backed_up(self.repo))
 
+    def test_main_checkout_kept_while_linked_worktree_exists(self):
+        other = os.path.join(self.tmp, "elsewhere")
+        git(self.repo, "worktree", "add", "--detach", other)
+        git(other, "commit", "--allow-empty", "-qm", "detached only")
+        self.assertFalse(sbclean.backed_up(self.repo))
+
+    def test_over_budget_does_not_delete_artifact_names_or_changed_archives(self):
+        home = os.path.dirname(self.repo)
+        for name in ("node_modules", "target", "__pycache__"):
+            os.mkdir(os.path.join(self.repo, name))
+            with open(os.path.join(self.repo, name, "notes.txt"), "w") as f:
+                f.write("draft")
+        git(self.repo, "add", "-f", "node_modules")
+        git(self.repo, "commit", "-qm", "only here")
+        with open(os.path.join(self.repo, "Cargo.toml"), "w") as f:
+            f.write("project")
+        plan = {"project_ttl_days": 20, "warn_days": 3, "cache_ttl_days": 30, "tmp_ttl_days": 3, "tmp_dirs": [],
+                "archive_days": 14, "usage": 10**12, "budget": 1, "over_budget_delete": True}
+        self._ignore("node_modules/")
+        archive = os.path.join(sbclean.archive_root(home), "old-2026-01-01")
+        os.makedirs(archive)
+        git(archive, "clone", "-q", self.remote, "old")
+        with open(os.path.join(archive, sbclean.ARCHIVE_META), "w") as f:
+            f.write('{"name":"old","archived_at":1}')
+        modules = os.path.join(archive, "old", "web", "node_modules")
+        os.makedirs(modules)
+        open(os.path.join(modules, ".modules.yaml"), "w").close()
+        draft = os.path.join(modules, ".env")
+        with open(draft, "w") as f:
+            f.write("only here")
+        with mock.patch.dict(os.environ, HOME=home):
+            self.assertEqual(sbclean.run_pass(plan)["deleted"], [])
+            self.assertTrue(os.path.exists(draft))
+            for name in ("node_modules", "target", "__pycache__"):
+                self.assertTrue(os.path.exists(os.path.join(self.repo, name, "notes.txt")))
+            os.unlink(draft)
+            size = sbclean.tree_size
+
+            def edit_while_measuring(path):
+                measured = size(path)
+                if path == archive:
+                    with open(draft, "w") as f:
+                        f.write("new edit")
+                return measured
+
+            with mock.patch.object(sbclean, "tree_size", side_effect=edit_while_measuring):
+                self.assertEqual(sbclean.run_pass(plan)["deleted"], [])
+            os.unlink(draft)
+            self.assertEqual([r["path"] for r in sbclean.run_pass(plan)["deleted"]], [archive])
+
+    def test_space_pressure_reclaims_only_idle_ignored_builds(self):
+        self._ignore("target/", ".venv/", "__pycache__/", ".next/", "node_modules/")
+        home = os.path.dirname(self.repo)
+        plan = dict(project_ttl_days=20, warn_days=3, cache_ttl_days=30, tmp_ttl_days=2, tmp_dirs=[],
+                    disk_pressure=True, usage=1, budget=10)
+        for d, marker in (("target", "CACHEDIR.TAG"), (".venv", "pyvenv.cfg"), ("__pycache__", "a.pyc"),
+                          (".next", "BUILD_ID"), ("node_modules", ".package-lock.json")):
+            os.mkdir(os.path.join(self.repo, d))
+            open(os.path.join(self.repo, d, marker), "w").close()
+        modules = Path(self.repo, "node_modules")
+        for package, asset in (("core-js", "modules/esnext.map.key-by.js"), ("sql.js", "dist/worker.sql-wasm-debug.js"),
+                               ("@scope/updates", "certificates/root.pem")):
+            file = modules / package / asset
+            file.parent.mkdir(parents=True)
+            (modules / package / "package.json").touch()
+            file.touch()
+        store = modules / ".pnpm"
+        store.mkdir()
+        (store / "example.sql").touch()
+        (modules / ".pnpm-workspace-state-v1.json").touch()
+        workspace = Path(self.repo, "apps/web/node_modules")
+        for folder in (".bin", ".vite", "@scope"):
+            (workspace / folder).mkdir(parents=True)
+        (workspace / "@scope/updates").symlink_to(modules / "@scope/updates")
+        (workspace / "core-js").symlink_to(modules / "core-js")
+        self.assertIsNone(sbclean.rebuildable(str(workspace)))
+        Path(self.repo, "pnpm-lock.yaml").touch()
+        for folder, name in ((workspace, "unknown/notes"), (workspace, ".vite/local.db"), (modules, "other/local.db")):
+            file = folder / name
+            file.parent.mkdir(exist_ok=True)
+            file.touch()
+            self.assertIsNone(sbclean.rebuildable(str(folder)))
+            file.unlink()
+        (workspace / "unknown").rmdir()
+        secret = os.path.join(self.repo, ".venv", "local.sqlite")
+        open(secret, "w").close()
+        with mock.patch.dict(os.environ, HOME=home), mock.patch.object(sbclean, "my_paths", return_value=set()) as paths:
+            self.assertFalse(sbclean.run_pass(plan)["deleted"])
+            with mock.patch.object(time, "time", return_value=time.time() + 3 * 86400):
+                paths.return_value = {self.repo + "/src"}
+                self.assertFalse(sbclean.run_pass(plan)["deleted"])
+                paths.return_value = set()
+                dry = sbclean.run_pass(dict(plan, dry_run=True))["deleted"]
+                self.assertCountEqual([os.path.relpath(r["path"], self.repo) for r in dry],
+                                      ["target", "__pycache__", ".next", "node_modules", "apps/web/node_modules"])
+                # The earlier check only covered a server that was already running at the start of the pass.
+                paths.side_effect = [set()] + [{self.repo + "/src"}] * len(dry)
+                self.assertFalse(sbclean.run_pass(plan)["deleted"])
+                paths.side_effect = None
+                self.assertEqual(sbclean.run_pass(dict(plan, disk_pressure=False, usage=20))["deleted"], dry)
+                self.assertTrue(os.path.exists(secret))
+
     def test_no_remote(self):
         git(self.repo, "remote", "remove", "origin")
         self.assertFalse(sbclean.backed_up(self.repo))
@@ -120,6 +224,35 @@ class BackedUp(unittest.TestCase):
         found = sbclean.find_projects(home)
         self.assertEqual([n for n, _ in found], ["app", "old"])
 
+
+    def test_stall_skips_only_optional_project_walks(self):
+        home = os.path.dirname(self.repo)
+        for name, days in (("active", 40), ("recent", 40), ("warn", 18), ("old", 40)):
+            path = os.path.join(home, name)
+            os.makedirs(os.path.join(path, ".git"))
+            when = time.time() - days * sbclean.DAY
+            if name == "recent":
+                note = os.path.join(path, "note")
+                open(note, "w").close()
+                os.utime(note, (time.time(), when))
+            for part in (path, os.path.join(path, ".git")):
+                os.utime(part, (when, when))
+        busy = os.path.join(home, "active")
+        plan = dict(project_ttl_days=20, warn_days=3, cache_ttl_days=30, tmp_ttl_days=3, tmp_dirs=[],
+                    dry_run=True, worktree_idle_days=0, defer_project_details=True)
+        with mock.patch.dict(os.environ, HOME=home), mock.patch.object(sbclean, "my_paths", return_value={busy}), \
+                mock.patch.object(sbclean, "backed_up", return_value=True), \
+                mock.patch.object(os, "scandir", wraps=os.scandir) as scans:
+            result = sbclean.run_pass(plan)
+        visits = {call.args[0] for call in scans.call_args_list}
+        self.assertTrue(visits.isdisjoint({busy, self.repo}))
+        rows = {p["name"]: p for p in result["projects"]}
+        for name in ("active", "app", "recent"):
+            self.assertTrue(rows[name]["details_deferred"])
+            self.assertNotIn("size", rows[name])
+            self.assertNotIn("delete_on", rows[name])
+        self.assertIn("delete_on", rows["warn"])
+        self.assertEqual([a["name"] for a in result["archived"]], ["old"])
 
     def test_pass_archives_pushed_but_never_touches_unpushed_work(self):
         """The whole janitor pass, over the disk budget with deletion on: an old pushed project is archived (moved,

@@ -124,7 +124,9 @@ def friends_list(cfg):
         u = usage.get(name) or {}
         rows.append({"username": name, "email": r.get("email"), "status": r.get("status", "active"),
                      "joined": r.get("created"), "disk": u.get("disk"), "disk_budget": u.get("budget"),
-                     "over_budget": bool(u.get("over")), "last_active": seen.get(name),
+                     "disk_stale": bool(u.get("disk_stale")), "disk_measured": u.get("disk_measured"),
+                     "over_budget": None if u.get("disk_stale") or u.get("disk") is None else bool(u.get("over")),
+                     "last_active": seen.get(name),
                      "login": r.get("login"), "invited_by": r.get("invited_by"), "note": r.get("note")})
     return {"ok": True, "friends": rows, "open_requests": len(requests_list()),
             "max_users": sb.cfg_int(cfg, "MAX_USERS"), "join_mode": cfg.get("JOIN_MODE")}

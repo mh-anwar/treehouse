@@ -565,13 +565,14 @@ def sign_in_facts(home, q, now):
     ready = {sid: d for sid, d in ready_logins(home).items() if d == q["agent"] or sid == q["sign_in"]}
     if not ready:
         return {}
-    billing = sbrouterusage.billing_for_peer(home)
+    instances = sbrouterusage.provider_instances(home)
+    billing = {sid: info["billing"] for sid, info in instances.items()}
     seen = provider_checks(home, ready, billing)
     state, plans = sbrouterusage.read_state(home), sbrouterusage.summary_for_peer(home, cfg=sb.load_config(), now=now)
     rows, worked, out = exported_pauses(home), sbpause.read_state(home).get("worked") or {}, {}
     for sid, driver in ready.items():
         wish = (state.get("prefs") or {}).get(sid) or ((state.get("subs") or {}).get(sid) or {}).get("preference") or "normal"
-        x = out[sid] = {"driver": driver, "billing": billing.get(sid) or "unknown", "never": wish == "never", "allowance": sbpause.allowance(home, sid),
+        x = out[sid] = {"driver": driver, "billing": billing.get(sid) or "unknown", "never": wish == "never", "allowance": sbpause.allowance(home, sid, instances),
                         "worked": float((worked.get(sid) or {}).get(q["model"].lower()) or 0)}
         if sid in seen:
             c = seen[sid]
@@ -777,10 +778,18 @@ def pending(sent, now):
     return out
 
 
-def rooms(rows, speeds, sent, cores):
+def rooms(rows, speeds, sent, cores, here="", now=None):
     """Each machine's room with the recent starts counted: {name: room}."""
     import sbmulti
-    return {r["name"]: sbmulti.score(r["data"], speeds.get(r["name"], 1.0), sent.get(r["name"], 0) * cores) for r in rows}
+    source = next((r["data"] for r in rows if r["name"] == here or r.get("here")), {})
+    blocked = sbmulti.link_reason(source or {}, now=now)
+    out = {}
+    for r in rows:
+        name = r["name"]
+        local = name == here or r.get("here", False)
+        out[name] = 0.0 if blocked and not local else sbmulti.score(
+            r["data"], speeds.get(name, 1.0), sent.get(name, 0) * cores, local=local, now=now)
+    return out
 
 
 def choose(here, room, usable, struggling=False, warm=False, cores=0):
@@ -858,7 +867,7 @@ def choose_subscription(tool, inp, th, router_state, ready_map, now, sub_sent=No
     model = named_model or ((th or {}).get("model") or {}).get("model") or ""
     eligible = []
     for sid, s in subs_map.items():
-        if not isinstance(s, dict):
+        if not isinstance(s, dict) or s.get("id") != sid:
             continue
         if ready_map is not None and (require_ready or ready_map) and sid not in ready_map:
             continue
@@ -1105,7 +1114,7 @@ class World:
               if n != here and n not in skip]
         for t in ts:
             t.start()
-        rows = [{"name": here, "data": sbmulti.local_summary(self.sb, here, self.cfg)}]
+        rows = [{"name": here, "here": True, "data": sbmulti.local_summary(self.sb, here, self.cfg)}]
         end = time.monotonic() + PEER_TIMEOUT + 0.3
         for t in ts:
             t.join(max(0, end - time.monotonic()))
@@ -1338,7 +1347,8 @@ class World:
 
 
 def survey(w, store, here, now):
-    """The machines' numbers: {"rows", "data", "speeds", "struggling", "fit", "skipped": {machine: why it wasn't asked}}."""
+    """One survey for the call. skipped rules out all remote work, bulk rules out large transfers."""
+    import sbmulti
     skipped = store(lambda s: {n: "a start failed there in the last minutes" if recent(s, "bad", n, now, BAD_FOR) else "it doesn't answer"
                                for n in w.boxes if recent(s, "down", n, now, DOWN_FOR) or recent(s, "bad", n, now, BAD_FOR)})
     rows = w.numbers(here, [n for n in skipped if n != here])
@@ -1346,9 +1356,12 @@ def survey(w, store, here, now):
     if lost:
         store(lambda s: [stamp(s, "down", n, now) for n in lost])
     rows = [r for r in rows if r["data"]]
-    return {"rows": rows, "data": {r["name"]: r["data"] for r in rows}, "speeds": w.speeds(), "struggling": w.struggling(),
-            "fit": {r["name"] for r in rows if r["name"] != here and not sbbalance.unfit(w.cfg, {**r["data"], "maintenance": False}, DISK_FREE)},
-            "skipped": skipped}
+    data = {r["name"]: r["data"] for r in rows}
+    blocked = {n: reason for n, d in data.items() if n != here and (
+        reason := sbbalance.unfit(w.cfg, d, DISK_FREE) or sbmulti.transfer_reason(data[here], d, bulk=False, now=now))}
+    bulk = {n: reason for n, d in data.items() if n != here and (reason := sbmulti.transfer_reason(data[here], d, now=now))}
+    return {"rows": rows, "data": data, "speeds": w.speeds(), "struggling": w.struggling(),
+            "fit": set(data) - {here} - blocked.keys(), "skipped": {**skipped, **blocked}, "bulk": bulk}
 
 
 def clones_from_here(w, here, infos, project):
@@ -1412,7 +1425,24 @@ def paid_reasons(there, mine, sids, router_on):
             out[sid] = "it would use a paid key there"
         elif how and router_on and how not in ("subscription", "proxy"):
             out[sid] = "how it is paid for there isn't known"
+        elif how and router_on and not sbcapable.same_sign_in(mine.get(sid), there.get(sid)):
+            out[sid] = "the same account could not be verified here and there"
+        elif how and router_on and mine[sid]["never"]:
+            out[sid] = "that plan is set to get no new work here"
     return out
+
+
+def matching_sign_ins(w, here, peers, sid, model, now):
+    """Fresh evidence via the existing private _route-check. Cached project data can outlive a change of account."""
+    driver = w.logins().get(sid, "")
+    if not driver or w.left() < 1:
+        return {}
+    q = sbcapable.question(sbcapable.needs(), driver, sid, model)
+    got = w.check([here, *peers], q, min(CHECK_WAIT, w.left() - 0.5))
+    signs = {n: a["sign_ins"] for n, raw in got.items() if (a := sbcapable.clean_answer(raw, q, now))}
+    mine = signs.get(here, {})
+    return {n: {k for k, v in remote.items() if sbcapable.same_sign_in(mine.get(k), v)
+                and not mine[k]["never"] and not v["never"]} for n, remote in signs.items() if n != here}
 
 
 def by_needs(w, store, now, here, c):
@@ -1428,6 +1458,7 @@ def by_needs(w, store, now, here, c):
     n["commit"] = n["commit"] or facts.get("sha", "") if n["project"] else ""
     driver = w.logins().get(c["sid"]) or (c["sid"] if c["sid"] in sbcapable.PROGRAMS else "")
     q = sbcapable.question(n, driver, c["sid"], model, c["scratch"])
+    bulk = n.get("transfer") or n["shell"] or c["services"]
     others, refused_by = sorted(at["fit"]), {e["to"] for e in c["tried"]}
     answers, asked, cache = {}, set(), w.answers()
     anew = c["tried"] or store(lambda s: recent(s, "told", c["key"], now, RETRY_WINDOW))      # what was missing may be there by now
@@ -1446,7 +1477,9 @@ def by_needs(w, store, now, here, c):
         wait = min(CHECK_WAIT, w.left() - 1)
         got = w.check(names, q, wait) if wait > 0.2 else {}
         w.keep_answers({sbcapable.question_key(x, q): answers[x] for x in names if take(x, got.get(x), now)}, now)
-    for x in () if anew else [here, *others]:
+    # Auto needs a current account match on both ends, even during a burst of starts.
+    router_on = sbrouterusage.router_enabled(w.cfg, w.home)
+    for x in () if anew or router_on and not n["shell"] else [here, *others]:
         a = cache.get(sbcapable.question_key(x, q)) if isinstance(cache, dict) else None
         ts = sbcapable.number(a.get("ts")) if isinstance(a, dict) else None
         if ts is not None and 0 <= now - ts < CHECK_FRESH:
@@ -1458,7 +1491,6 @@ def by_needs(w, store, now, here, c):
     end = time.monotonic() + min(LINKS_WAIT, w.left() - 1)
     links, infos = env(end - time.monotonic()), infos(end - time.monotonic())
     infos = {x: sbcapable.clean_info(i) for x, i in infos.items() if isinstance(i, dict)}
-    router_on = sbrouterusage.router_enabled(w.cfg, w.home)
     late, address, prepare = {}, {}, []
     tell = {x for x, i in infos.items() if sbtell.supported(i, links.get(x), {"id": c["parent"]})}
     clones = clones_from_here(w, here, infos, n["project"]) if n["project"] else {}
@@ -1471,14 +1503,19 @@ def by_needs(w, store, now, here, c):
         heard = s["heard"] = sbcapable.newest(heard, [e for x, i in told.items() for e in told_by(x, i, heard, model, now)], now)
         subs = sbcapable.shared(sbcapable.with_pauses(answers, heard, model, now, sign_key), s.get("sub_sent") or {}, here, now)
         coming = pending(s.get("sent") or [], now)
-        room = rooms(at["rows"], at["speeds"], coming, sbmulti.PENDING_CORES)
+        room = rooms(at["rows"], at["speeds"], coming, sbmulti.PENDING_CORES, here, now)
         rows, has, enough = {}, {}, len(late) + len(refused_by) >= MAX_TRIES
         for x in [here, *(b for b in w.boxes if b != here)]:
             a = answers.get(x)
             stop = late.get(x) or ("a start was refused there" if x in refused_by else "")
+            no_room = "it has no room at the moment" if room.get(x, 0) <= 0 else ""
+            if x == here and not stop:
+                stop = "it is busy past its limits" if at["struggling"] else no_room
             if x != here and not stop:
-                stop = at["skipped"].get(x) or ("it doesn't answer" if x not in at["data"] else sbbalance.unfit(w.cfg, at["data"][x], DISK_FREE)) or (
-                    "it has no room at the moment" if room.get(x, 0) <= 0 else "") or (
+                copy = bulk or n["project"] and a and (not a["project"] or n["commit"] and a["commit"] is not True)
+                stop = at["skipped"].get(x) or ("it doesn't answer" if x not in at["data"] else "") or (
+                    at["bulk"].get(x) if copy else "") or no_room or (
+                    "no sign-in to verify here" if router_on and not n["shell"] and not c["sid"] else "") or (
                     "this T3 has no link to it" if not links.get(x) and not n["shell"] else "") or (
                     "its T3 link changed" if a and a["env"] and links.get(x) and a["env"] != links[x] else "") or (
                     "other machines refused this start already" if enough else "")
@@ -1514,7 +1551,7 @@ def by_needs(w, store, now, here, c):
         can = sbcapable.usable(rows, here)
         if here in can:
             full = c["services"] and not sbworkspace.fits(at["data"][here], c["services"]["memory_gb"], pending(s.get("sent") or [], now).get(here, 0))
-            to = choose(here, room, can - {here}, at["struggling"] or full, c["warm"], at["data"][here].get("ncpu") or 0)
+            to = choose(here, room, can - {here}, full, c["warm"], at["data"][here].get("ncpu") or 0)
         else:
             to = max(sorted(can), key=lambda x: room.get(x, 0), default="")
         if to and to not in asked and to in answers and now + time.monotonic() - t0 - answers[to]["ts"] > CHECK_AGAIN:
@@ -1544,7 +1581,7 @@ def by_needs(w, store, now, here, c):
     def jobs(s, rows, room):
         lack = [x for x, r in rows.items() if x != here and facts.get("url") and [k["what"] for k in r["checks"] if k["state"] != "ok"] == ["project"]
                 and not recent(s, "cant", f"{x}:{n['project']}", now, CANT_FOR) and not recent(s, "prepare", f"{x}:{n['project']}", now, PREPARE_EVERY)]
-        return sorted(lack, key=lambda x: -(room.get(x) or 0))[:PREPARE_AT_ONCE]
+        return sorted(lack, key=lambda x: (-(room.get(x) or 0), x))[:PREPARE_AT_ONCE]
     rows = store(lambda s: judge_all(s)[0])      # a remembered refusal may be mended by now
     again = [x for x in answers if x not in asked and rows[x]["state"] != "ok" and now - answers[x]["ts"] > CHECK_AGAIN]
     if again and w.left() > ASK_LEFT:
@@ -1595,12 +1632,16 @@ def told_by(machine, info, heard, model, now):
 def needs_from(a):
     """The needs `box balance --explain` was given."""
     if a.needs:
-        text = sys.stdin.read(1 << 20) if a.needs == "-" else open(a.needs, errors="replace").read()
+        if a.needs == "-":
+            text = sys.stdin.read(1 << 20)
+        else:
+            with open(a.needs, errors="replace") as f:
+                text = f.read()
         n = sbcapable.parse(text, key=repo_key)
         if n is None:
             raise sbcapable.Unclear("there is no treehouse-needs block in it")
         return {**n, "shell": a.shell and not n["provider"] and not n["model"]}
-    return sbcapable.needs(a.project, a.commit, a.tool, "", a.provider, a.model, a.shell, key=repo_key)
+    return sbcapable.needs(a.project, a.commit, a.tool, "", a.provider, a.model, a.shell, key=repo_key, transfer=getattr(a, "transfer", ""))
 
 
 def explain(w, n, cwd):
@@ -1972,7 +2013,7 @@ def _place(event, w, store, now, said):
         """The start stays for a reason the caller can take away: asked about it once while this machine is nearly full."""
         import sbmulti
         at, envs = look(), w.envs(wait=False)
-        room = rooms(at["rows"], at["speeds"], pending(store(lambda s: s.get("sent") or []), now), sbmulti.PENDING_CORES)
+        room = rooms(at["rows"], at["speeds"], pending(store(lambda s: s.get("sent") or []), now), sbmulti.PENDING_CORES, here, now)
         mine = at["data"].get(here) or {}
         cores = mine.get("ncpu") or 0
         to = choose(here, room, {n for n in at["fit"] if envs.get(n)}, at["struggling"])
@@ -2147,6 +2188,13 @@ def _place(event, w, store, now, said):
     import sbmulti
     at = look()
     rows, data, speeds, struggling, fit = (at[k] for k in ("rows", "data", "speeds", "struggling", "fit"))
+    if not cap:
+        skipped = dict(at["skipped"])
+        if needs or facts and not facts["branch"] and not on_origin:
+            fit = fit - at["bulk"].keys()
+            skipped.update(at["bulk"])
+        if skipped:
+            entry["rejected"] = skipped
     cores = data[here].get("ncpu") or 0
     parent = th["model"] or {}
     selections = [target.get("modelSelection") or {}] if launch else [target]
@@ -2168,6 +2216,8 @@ def _place(event, w, store, now, said):
         wrong = misfit(ask, own_checkout, head, w.logins() if cap["provider"] else {})
         if wrong:
             return told_once(store, entry, key, now, wrong) or stay("its needs don't fit the call", th_local=th)
+    import sbrouterusage
+    router_on = sbrouterusage.router_enabled(w.cfg, w.home)
     known, clones = {}, {}      # links and projects: only asked for when the work could move
     jobs = []
 
@@ -2175,7 +2225,7 @@ def _place(event, w, store, now, said):
         """(machine, why) with the starts of this very moment counted in, and this one counted for the next; None when
         it takes `known`. Under the lock: nothing slow in here."""
         coming = pending(s.get("sent") or [], now)
-        room = entry["room"] = rooms(rows, speeds, coming, sbmulti.PENDING_CORES)
+        room = entry["room"] = rooms(rows, speeds, coming, sbmulti.PENDING_CORES, here, now)
         full = needs and not sbworkspace.fits(data[here], needs["memory_gb"], coming.get(here, 0))
 
         def best(usable, warm=warm):
@@ -2198,9 +2248,7 @@ def _place(event, w, store, now, said):
             if not linked:
                 return here_since("it needs commits that are only on this machine")
         # Never automatically route a flat-rate subscription onto a remote pay-per-token API key
-        import sbrouterusage
         local_subs = (sbrouterusage.read_state(w.home).get("subs") or {}) if os.path.exists(sbrouterusage.state_path(w.home)) else {}
-        router_on = sbrouterusage.router_enabled(w.cfg, w.home)
         mine = known.get("billing") or {}      # without the router there is no state to ask: what the sign-in itself says
 
         def peer_billing_ok(n):
@@ -2217,7 +2265,7 @@ def _place(event, w, store, now, said):
                     return False
             return True
         rejected = {}
-        for n in linked:
+        for n in sorted(linked):
             if n not in infos:
                 rejected[n] = "no worker information"
                 continue
@@ -2228,6 +2276,8 @@ def _place(event, w, store, now, said):
                 rejected[n] = "worker information is being refreshed"
             elif needs_tell and n not in known["tell"]:
                 rejected[n] = "it cannot send updates to the parent thread"
+            elif router_on and any(sid not in known["matches"].get(n, ()) for sid, _, _ in requests):
+                rejected[n] = "the same account could not be verified here and there"
             elif not peer_billing_ok(n):
                 rejected[n] = "incompatible billing"
             else:
@@ -2240,7 +2290,7 @@ def _place(event, w, store, now, said):
                         rejected[n] = reason
                         break
         if rejected:
-            entry["rejected"] = rejected
+            entry.setdefault("rejected", {}).update(rejected)
         able = linked - rejected.keys()
         if best(able) == here:
             if not infos:
@@ -2253,6 +2303,11 @@ def _place(event, w, store, now, said):
             if n in able and not has[n] and infos[n].get("back"):
                 has[n] = pid
                 known["here_only"].add(n)
+        # An installed project can take a lightweight task on Wi-Fi. Never prime a new clone there.
+        for n in sorted(able & at["bulk"].keys()):
+            if not has.get(n) or n in known["here_only"]:
+                entry.setdefault("rejected", {})[n] = at["bulk"][n]
+                able.remove(n)
         if needs:       # only machines that have rehearsed its services and have the memory for them
             rid = sbworkspace.recipe_id(needs)
             for n in has:
@@ -2273,7 +2328,7 @@ def _place(event, w, store, now, said):
         if not has.get(top) and not scratch and not needs:
             # the next best too: one copy is one machine to go to, and that one fills up
             lack = sorted((n for n in able if not has.get(n) and room[n] > 0
-                           and not recent(s, "cant", f"{n}:{project}", now, CANT_FOR)), key=lambda n: (n != top, -room[n]))
+                           and not recent(s, "cant", f"{n}:{project}", now, CANT_FOR)), key=lambda n: (n != top, -room[n], n))
             for n in lack[:PREPARE_AT_ONCE]:
                 if not recent(s, "prepare", f"{n}:{project}", now, PREPARE_EVERY):
                     stamp(s, "prepare", f"{n}:{project}", now)
@@ -2313,9 +2368,10 @@ def _place(event, w, store, now, said):
         envs = {}      # both can take seconds the first time: at once
         links = threading.Thread(target=lambda: envs.update(w.envs()), daemon=True)
         links.start()
+        matches = w.later(lambda: matching_sign_ins(w, here, sorted(fit), ask["sid"], ask["model"], now), {}) if router_on else None
         infos = w.infos(sorted(fit))
         links.join()
-        known.update(envs=envs, infos=infos, here_only=set(), billing=w.billing())
+        known.update(envs=envs, infos=infos, here_only=set(), billing=w.billing(), matches=matches(w.left() - 0.2) if matches else {})
         known["tell"] = {n for n, i in infos.items() if sbtell.supported(i, envs.get(n), th)}
         # a machine whose copy was cloned from the folder here has the project, but its origin is this machine's branches:
         # only for work whose exact commit the new session fetches from here
@@ -2360,15 +2416,14 @@ def _place(event, w, store, now, said):
     if tool == "delegate_task" and to in known["tell"]:
         rewritten["task"] += known.get("address") or sbtell.try_note(here, to, th["id"], base)
     picked_sub = cap_sub
-    import sbrouterusage
     if cap:
         routed(cap_sub, to)
         rewritten = rewrite_subscription(tool, rewritten, cap_sub, th) if cap_sub else rewritten
-    elif sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
+    elif router_on and tool in ("delegate_task", "t3_thread_launch"):
         peer_info = (known.get("infos") or {}).get(to) or {}
         _, model, explicit = requests[0]
         peer_ready = {sid: driver for sid, driver in (peer_info.get("ready") or {}).items()
-                      if not provider_reason(peer_info, sid, model, now, explicit)
+                      if sid in known["matches"].get(to, ()) and not provider_reason(peer_info, sid, model, now, explicit)
                       and (peer_info.get("billing") or {}).get(sid) in ("subscription", "proxy")}
         peer_subs = peer_info.get("router") or {}
         # Evaluate the target machine's own router/billing summary atomically under lock (never local router.json).
@@ -2391,6 +2446,9 @@ def _place(event, w, store, now, said):
             sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],
                                                    "sub": picked, "label": (peer_subs.get(picked) or {}).get("label", picked),
                                                    "machine": to, "why": pwhy})
+    # Bind the checked instance even when the caller inherited it. The worker's default may be different.
+    if router_on and not picked_sub and ask["sid"]:
+        rewritten = rewrite_subscription(tool, rewritten, ask["sid"], th)
     out = {"updatedInput": rewritten, "additionalContext": told(plan, tool, bool(cap))}
     if codex:
         out["permissionDecision"] = "allow"
@@ -2581,7 +2639,7 @@ def report(w, n=15):
     log, now, here = read_log(w.home), time.time(), w.here()
     rows = w.numbers(here, []) if len(w.boxes) > 1 else []
     just = pending(sent(w.home), now)
-    room = rooms([r for r in rows if r["data"]], w.speeds(), just, sbmulti.PENDING_CORES)
+    room = rooms([r for r in rows if r["data"]], w.speeds(), just, sbmulti.PENDING_CORES, here, now)
     return {"on": is_on(w.cfg, w.home), "machine_on": sbbalance.enabled(w.cfg), "here": here,
             "machines": [{"name": r["name"], "room": room.get(r["name"]), "cores": (r["data"] or {}).get("ncpu"),
                           "agents": (r["data"] or {}).get("agents"), "person": (r["data"] or {}).get("person"),
@@ -2621,7 +2679,8 @@ def report_text(r):
     for e in reversed(r["decisions"]):
         to, frm = e.get("to"), e.get("from")
         where = ("project copy" if e.get("tool") == "prepare" else f"moved to {to}" if to and to != frm else
-                 "asked to move" if str(e.get("why", "")).startswith(("asked to start", "asked if")) else "stayed here")
+                 "asked to move" if str(e.get("why", "")).startswith(("asked to start", "asked if")) else
+                 "refused" if e.get("asked") and not to else "stayed here")
         if e.get("duplicate"):
             where = "the same request" if to else "repeat held"
         if e.get("tool") == "compare":
@@ -2694,6 +2753,7 @@ def add_parsers(s, sb, cfg, user, home, remote):
     x.add_argument("--tool", action="append", default=[], metavar="\"NAME >=1.2\"", help="a program it needs (repeatable)")
     x.add_argument("--provider", default="", help="claude, codex, antigravity, or the name of a sign-in in T3")
     x.add_argument("--model", default="", help="the model it needs")
+    x.add_argument("--transfer", choices=["large"], default="", help="the task moves a lot of data")
     x.add_argument("--shell", action="store_true", help="it only runs a command: no AI sign-in needed (then: box run --on NAME)")
     x.set_defaults(fn=balance)
     s.add_parser("_balance-hook").set_defaults(fn=lambda a: run_hook(sb, cfg, user, home, sys.stdin))

@@ -154,6 +154,58 @@ class Answers(unittest.TestCase):
 
 
 class Plan(Case):
+    def test_empty_wifi_name_cannot_silently_make_a_cable_only_plan(self):
+        ts.keep("wifi-password", "sample password")
+        with self.assertRaisesRegex(ts.Stop, "Wi-Fi name"):
+            self.plan("--wifi", "")
+        self.assertFalse(ts.kept_json("plan.json"))
+        out = os.path.join(self.d, "unused.iso")
+        with self.assertRaisesRegex(ts.Stop, "Wi-Fi name"):
+            self.run_("file", "--image", self.image, "--out", out, "--host", "oakbox", "--owner", "ada",
+                      "--keys", self.keys, "--zone", "UTC", "--wifi", "")
+        self.assertFalse(os.path.exists(out))
+
+    def test_moving_an_adapter_needs_a_network_plan_for_each_machine(self):
+        ts.keep("wifi-password", "sample password")
+        first = json.loads(self.plan("--wifi", "Test net", "--json"))["plan"]
+        self.assertIn("supported Wi-Fi adapter", first)
+        self.assertIn("TH-12", first)
+        self.assertIn("skips the Wi-Fi test", first)
+        self.assertIn("through the restart", first)
+        self.assertIn("another working connection", first)
+        self.assertNotIn("sample password", first)
+        self.assertEqual(ts.full_answers(ts.kept_json("plan.json"))["wifi"], {"name": "Test net", "password": "sample password"})
+
+        ts.keep("tailscale-key", "tskey-" + "auth-kABC1CNTRL-abcDEF123")
+        second = self.plan("--host", "birchbox", "--join", "oakbox")
+        self.assertIn("No Wi-Fi details", second)
+        self.assertIn("network cable", second)
+        self.assertNotIn("Test net", second)
+        self.assertNotIn("Wi-Fi adapter", second)
+        self.assertIsNone(ts.full_answers(ts.kept_json("plan.json"))["wifi"])
+
+    def test_open_wifi_never_inherits_a_saved_password(self):
+        ts.keep("wifi-password", "saved for a different network")
+        text = self.plan("--wifi", "Guest", "--wifi-open")
+        self.assertIn("open, no password", text)
+        self.assertEqual(ts.full_answers(ts.kept_json("plan.json"))["wifi"], {"name": "Guest", "password": ""})
+        for args in (["--wifi-open"], ["--wifi-password-file", self.keys],
+                     ["--wifi", "Guest", "--wifi-open", "--wifi-password-file", self.keys]):
+            with self.assertRaises(ts.Stop):
+                self.plan(*args)
+
+    def test_secret_import_uses_the_same_private_file_checks_as_the_plan(self):
+        path = os.path.join(self.d, "pw")
+        with open(path, "w") as f:
+            f.write("  spaces stay  \n")
+        os.chmod(path, 0o644)
+        with self.assertRaisesRegex(ts.Stop, "private file"):
+            self.run_("secret", "wifi-password", "--from-file", path)
+        os.chmod(path, 0o600)
+        text = self.run_("secret", "wifi-password", "--from-file", path) + self.plan("--wifi", "Test net")
+        self.assertNotIn("spaces stay", text)
+        self.assertEqual(ts.full_answers(ts.kept_json("plan.json"))["wifi"]["password"], "  spaces stay  ")
+
     def test_one_plan_names_everything(self):
         with open(os.path.join(self.d, "ts"), "w") as f:
             f.write("tskey-" + "auth-kABC1CNTRL-abcDEF123")
@@ -252,7 +304,8 @@ class Writing(Case):
 
     def test_another_drive_is_never_opened(self):
         self.plan()
-        for now in ([], [stick(serial="OTHER")], [stick(), stick(dev="/dev/sdy")], [stick(dev="/dev/sdy")], [stick(system=True)]):
+        for now in ([], [stick(serial="OTHER")], [stick(), stick(dev="/dev/sdy")], [stick(dev="/dev/sdy")], [stick(system=True)],
+                    [stick(contents=["new partition"])]):
             with self.assertRaises(ts.Stop):
                 self.make(drives=now)
             self.assertEqual(self.opened, [], now)

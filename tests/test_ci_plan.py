@@ -24,7 +24,7 @@ class Picked(unittest.TestCase):
                 (["lib/sbbackupauto.py"], ["vm-backup", "vm-drives"]),
                 (["lib/sbt3standby.py", "lib/sbuptime.py"], ["vm-joining", "vm-standby"]),
                 (["lib/sbnixremote.py", "docs/nixos.md"], ["vm-builders"]),
-                (["lib/sbfed.py"], ["vm-builders", "vm-backup", "vm-emergency", "vm-full-disk", "vm-drives", "vm-joining"]),
+                (["lib/sbfed.py"], ["vm-builders", "vm-backup", "vm-emergency", "vm-full-disk", "vm-drives", "vm-installer-join", "vm-joining"]),
                 (["nix/tests/default.nix"], vm.EVAL),
                 (["nix/parts/something-new.nix"], everything), (["flake.lock"], everything)):
             self.assertEqual(vm.needed(paths), want, paths)

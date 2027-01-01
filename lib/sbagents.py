@@ -14,6 +14,7 @@ Stdlib only. Nothing here kills or changes anything.
 """
 
 import hashlib
+import heapq
 import os
 import re
 import stat
@@ -152,32 +153,40 @@ def claude_write(home, keys, since):
     return newest
 
 
-def _head(path, uid=None):
-    """The first HEAD_MAX bytes of a regular file, never through a link, a FIFO or a device (root reads files in
-    people's homes with this), owned by uid when given."""
+CODEX_CWD_RE = re.compile(r'"cwd"\s*:\s*"((?:[^"\\]|\\.){1,4096})"')
+
+
+def _codex_project(path, uid, cache):
+    """Read only the first line. Recheck file identity and ownership on each lookup.
+    The bounded tick cache holds encoded directories, never session contents."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
-        return ""
+        return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or (uid is not None and st.st_uid != uid):
-            return ""
-        return os.read(fd, HEAD_MAX).decode("utf-8", "replace")
+            return None
+        key = (st.st_uid, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if cache is not None and key in cache:
+            return cache[key]
+        with os.fdopen(fd, "rb", buffering=4096, closefd=False) as f:
+            line = f.readline(HEAD_MAX)
+        match = CODEX_CWD_RE.search(line.decode("utf-8", "replace"))
+        if not match:
+            return None
+        project = encode_path(match.group(1).replace("\\/", "/"))
+        if cache is not None and len(cache) < 512:
+            cache[key] = project
+        return project
     except OSError:
-        return ""
+        return None
     finally:
         os.close(fd)
 
 
-CODEX_CWD_RE = re.compile(r'"cwd"\s*:\s*"((?:[^"\\]|\\.){1,4096})"')
-
-
-def codex_write(home, keys, since, uid=None, max_files=200):
-    """Newest Codex session file written since `since` whose recorded working directory matches `keys`. Only the
-    last few days' folders are looked at, newest first."""
+def _recent_sessions(home, since):
     base = os.path.join(home, CODEX_SESSIONS)
-    files = []
     for d in _recent_dirs(base, 3):
         try:
             with os.scandir(d) as it:
@@ -186,17 +195,21 @@ def codex_write(home, keys, since, uid=None, max_files=200):
                         if e.is_file(follow_symlinks=False) and e.name.endswith(".jsonl"):
                             t = e.stat(follow_symlinks=False).st_mtime
                             if t >= since:
-                                files.append((t, e.path))
+                                yield t, e.path
                     except OSError:
                         continue
         except OSError:
             continue
-    newest = 0.0
-    for t, path in sorted(files, reverse=True)[:max_files]:
-        m = CODEX_CWD_RE.search(_head(path, uid).split("\n", 1)[0])
-        if m and any(k in encode_path(m.group(1).replace("\\/", "/")) for k in keys):
-            return max(newest, t)
-    return newest
+
+
+def codex_write(home, keys, since, uid=None, max_files=200, cache=None):
+    """Newest Codex session file written since `since` whose recorded working directory matches `keys`. Only the
+    last few days' folders are looked at, newest first."""
+    for t, path in heapq.nlargest(max_files, _recent_sessions(home, since)):
+        project = _codex_project(path, uid, cache)
+        if project is not None and any(k in project for k in keys):
+            return t
+    return 0.0
 
 
 def _recent_dirs(base, levels):
@@ -252,14 +265,14 @@ def live_sessions_in(uids, keys, proc="/proc", skip=("claude", "codex", "gemini"
     return False
 
 
-def last_project_activity(home, keys, since, now, uid=None, workdirs=(), proc="/proc"):
+def last_project_activity(home, keys, since, now, uid=None, workdirs=(), proc="/proc", codex_cache=None):
     """Newest sign that any agent of this account worked on a project: Claude transcripts, Codex sessions, Gemini
     project folders, and `now` while another agent's session runs in it. Stops early once one is newer than
     `since`. 0 when nothing matches."""
     newest = claude_write(home, keys, since)
     if newest >= since:
         return newest
-    newest = max(newest, codex_write(home, keys, since, uid))
+    newest = max(newest, codex_write(home, keys, since, uid, cache=codex_cache))
     if newest >= since:
         return newest
     newest = max(newest, gemini_write(home, workdirs, since))

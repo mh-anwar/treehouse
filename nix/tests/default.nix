@@ -107,6 +107,7 @@ in
   vm-emergency = import ./emergency.nix { inherit self pkgs lib; };
   vm-first-start = import ./first-start.nix { inherit self pkgs lib; };
   vm-joining = import ./joining.nix { inherit self pkgs lib; };
+  vm-installer-join = import ./joining.nix { inherit self pkgs lib; installer = true; };
   vm-standby = import ./standby.nix { inherit self pkgs lib; };
   vm-workspaces = import ./workspaces.nix { inherit self pkgs lib; };
   vm-full-disk = import ./full-disk.nix { inherit self pkgs lib; };

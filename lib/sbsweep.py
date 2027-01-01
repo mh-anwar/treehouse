@@ -27,6 +27,7 @@ tests/test_sweep.py runs every rule on made-up machines without root.
 Stdlib only.
 """
 
+from collections import Counter
 import hashlib
 import os
 import re
@@ -46,6 +47,7 @@ PERSONAL_RE = re.compile(r"^(tmux.*|screen|SCREEN|vim|vi|nvim|nano|emacs.*|hx|he
 MAX_FDS = 4096                     # per process, when looking for sockets and deleted files
 HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+SERVICE_IO_BPS = 8192              # About one MiB per two-minute check. Tolerate small log/heartbeat writes.
 BUSY_PCT = 0.5                     # scope CPU above this (% of one core, between two passes) = still working
 MAX_GAP = 600                      # passes further apart than this (the timer stopped): can't tell, counts as busy
 # T3 providers whose agent process lib/sbagents.py recognises by name. A scope of any other provider (acp, new ones)
@@ -143,19 +145,34 @@ def unit_of(cg):
 
 def tcp_table(proc="/proc"):
     """{socket inode: (state hex, local port, remote ip hex)} of the network namespace /proc/net shows (root's: the
-    machine's own)."""
+    machine's own). None if the table is unreadable, malformed or incomplete."""
     out = {}
     for fam in ("tcp", "tcp6"):
-        text = _read(f"{proc}/net/{fam}", 8 << 20) or ""
+        text = _read(f"{proc}/net/{fam}", 8 << 20)
+        if not text or len(text) >= 8 << 20 or "local_address" not in text.partition("\n")[0]:
+            return None
         for ln in text.splitlines()[1:]:
             p = ln.split()
             if len(p) < 10:
-                continue
+                return None
             try:
                 out[int(p[9])] = (p[3], int(p[1].rsplit(":", 1)[1], 16), p[2].rsplit(":", 1)[0])
             except (ValueError, IndexError):
-                continue
+                return None
     return out
+
+
+class TcpIndex:
+    """One immutable observation shared by all listeners and accounts during a pass."""
+
+    def __init__(self, table):
+        self.inodes = table
+        self.clients = Counter(port for state, port, _ in table.values() if state == "01")
+
+
+def tcp_snapshot(proc="/proc"):
+    rows = tcp_table(proc)
+    return TcpIndex(rows) if rows is not None else None
 
 
 def fd_facts(pid, proc="/proc", deleted=False):
@@ -166,16 +183,18 @@ def fd_facts(pid, proc="/proc", deleted=False):
         fds = os.listdir(d)
     except OSError:
         return socks, gone, False
+    complete = len(fds) <= MAX_FDS
     for fd in fds[:MAX_FDS]:
         try:
             target = os.readlink(f"{d}/{fd}")
         except OSError:
+            complete = False
             continue
         if target.startswith("socket:["):
             try:
                 socks.add(int(target[8:-1]))
             except ValueError:
-                pass
+                complete = False
         elif deleted and target.endswith(" (deleted)") and target.startswith("/") \
                 and not target.startswith(("/memfd:", "/dev/")):
             try:
@@ -183,7 +202,7 @@ def fd_facts(pid, proc="/proc", deleted=False):
             except OSError:
                 continue
             gone.append((target[:-10], st.st_blocks * 512))
-    return socks, gone, len(fds) <= MAX_FDS
+    return socks, gone, complete
 
 
 def netns(pid, proc="/proc"):
@@ -263,11 +282,16 @@ def docker_time(s):
 
 # ---------- facts per account (what the rules look at) ----------
 
-def _tree(procs):
-    kids = {}
-    for p in procs.values():
-        kids.setdefault(p["ppid"], []).append(p["pid"])
-    return kids
+class ProcessIndex:
+    """Group a single census by account, keeping parent and child links across slices."""
+
+    def __init__(self, procs):
+        self.all = procs
+        self.by_uid = {}
+        self.children = {}
+        for p in procs.values():
+            self.by_uid.setdefault(p["uid"], {})[p["pid"]] = p
+            self.children.setdefault(p["ppid"], []).append(p["pid"])
 
 
 def user_managers(procs, uid):
@@ -311,8 +335,8 @@ def scope_facts(procs, uid, known=frozenset(), tcp=None, host_ns=None, proc="/pr
              "database": sorted({p["comm"] for p in members if sbrunning.DB_RE.search(p["comm"])}),
              "orphaned_agent": [p["pid"] for p in members if sbagents.which(p["comm"], p["argv"])
                                 and (p["ppid"] in managers or p["ppid"] <= 1)]}
-        if not f["alive"] and tcp is not None:
-            f.update(_net(members, tcp, host_ns, proc))
+        if not f["alive"]:
+            f.update(_net(members, tcp, host_ns, proc) if tcp is not None else {"net_known": False})
         out.append(f)
     return out
 
@@ -331,16 +355,22 @@ def _net(members, tcp, host_ns, proc):
         s, _, complete = fd_facts(p["pid"], proc)
         inodes |= s
         known = known and complete
-        if host_ns and netns(p["pid"], proc) not in (host_ns, None):
-            known = False   # sockets in another network namespace (a container): can't see its clients
-    ports = sorted({tcp[i][1] for i in inodes if i in tcp and tcp[i][0] == "0A"})
-    clients = sum(1 for st, lport, _ in tcp.values() if st == "01" and lport in ports)
-    # its own open connections (a tunnel, ssh -R, an SSE or websocket client): it may be serving someone elsewhere
-    outbound = sum(1 for i in inodes if i in tcp and tcp[i][0] == "01")
+        if not host_ns or netns(p["pid"], proc) != host_ns:
+            known = False
+    # A missing inode may be a Unix client, UDP traffic, or a connection that
+    # changed between the census and fd reads. None proves a quiet listener.
+    index = tcp if isinstance(tcp, TcpIndex) else TcpIndex(tcp)
+    sockets = [index.inodes[i] for i in inodes if i in index.inodes]
+    ports = sorted({port for state, port, _ in sockets if state == "0A"})
+    known = (known and len(sockets) == len(inodes) and len(ports) <= 20
+             and all(state in ("01", "0A") for state, _, _ in sockets))
+    clients = sum(index.clients[port] for port in ports)
+    # Its own open connections may serve someone elsewhere.
+    outbound = sum(1 for state, _, _ in sockets if state == "01")
     return {"ports": ports[:20], "clients": clients, "outbound": outbound, "net_known": known}
 
 
-def zombie_facts(procs, uid, boot, now):
+def zombie_facts(procs, uid, boot, now, index=None):
     """[{parent pid, parent comm, count, oldest age (s), container: parent is a container's first process}]"""
     groups = {}
     for p in procs.values():
@@ -348,7 +378,7 @@ def zombie_facts(procs, uid, boot, now):
             groups.setdefault(p["ppid"], []).append(p)
     out = []
     for ppid, zs in groups.items():
-        parent = procs.get(ppid)
+        parent = (index.all if index else procs).get(ppid)
         ages = [now - (boot + z["start"] / HZ) for z in zs]
         out.append({"ppid": ppid, "pstart": parent["start"] if parent else 0,
                     "pcomm": sbrunning.clean(parent["comm"], 16) if parent else "?",
@@ -358,9 +388,9 @@ def zombie_facts(procs, uid, boot, now):
     return out
 
 
-def check_facts(procs, uid, classify):
+def check_facts(procs, uid, classify, index=None):
     """[{pid, start, label, tree cpu, state, unit}] for heavy checks (tests, builds, type checks) of `uid`."""
-    kids = _tree(procs)
+    index = index or ProcessIndex(procs)
     out = []
     for p in procs.values():
         if p["uid"] != uid or p["state"] == "Z" or p["puid"] is None or p["puid"] != uid:
@@ -368,17 +398,17 @@ def check_facts(procs, uid, classify):
         label = classify(p["argv"]) if p["argv"] else None
         if not label:
             continue
-        parent = procs.get(p["ppid"])
+        parent = index.all.get(p["ppid"])
         if parent and parent["uid"] == uid and classify(parent["argv"] or []):
             continue  # the outermost check stands for its children
         total, todo, seen = 0, [p["pid"]], set()
         while todo:
             q = todo.pop()
-            if q in seen or q not in procs:
+            if q in seen or q not in index.all:
                 continue
             seen.add(q)
-            total += procs[q]["cpu"]
-            todo += kids.get(q, [])
+            total += index.all[q]["cpu"]
+            todo += index.children.get(q, [])
         out.append({"pid": p["pid"], "start": p["start"], "label": sbrunning.clean(label, 40), "cpu": total,
                     "state": p["state"], "unit": p["unit"]})
     return out
@@ -406,10 +436,140 @@ def scope_cpu(ticks, prev, now):
     last, ts = prev.get("ticks"), prev.get("ts")
     if not isinstance(last, dict) or not isinstance(ts, (int, float)) or not 0 < now - ts <= MAX_GAP:
         return None
-    if set(last) != set(ticks):
+    if set(last) != set(ticks) or any(not isinstance(last[k], int) or ticks[k] < last[k] for k in ticks):
         return None
     used = sum(max(0, ticks[k] - int(last[k] or 0)) for k in ticks)
     return used / HZ / (now - ts) * 100
+
+
+def _service_io(members, proc):
+    """Use one counter sample per eligible process, never open its files or walk its project."""
+    totals = {"io_bytes": 0, "io_chars": 0}
+    for member in members:
+        data = _read(f"{proc}/{member['pid']}/io", 4096)
+        if not data:
+            return None
+        values = {}
+        for line in data.splitlines():
+            key, _, value = line.partition(":")
+            if key in ("read_bytes", "write_bytes", "rchar", "wchar"):
+                value = value.strip()
+                if key in values or not value.isdecimal() or len(value) > 20:
+                    return None
+                values[key] = int(value)
+        if len(values) != 4:
+            return None
+        totals["io_bytes"] += values["read_bytes"] + values["write_bytes"]
+        totals["io_chars"] += values["rchar"] + values["wchar"]
+    return totals
+
+
+def service_advice(uid, home, procs, containers, keep, previous, now, cfg, tcp, host_ns, boot, proc="/proc"):
+    """Private, report-only observations. No service here becomes an actionable sweep item.
+    Reuse the process census and only inspect sockets of this account's eligible listeners."""
+    import json
+    import sbdbidle
+    if cfg["mode"] == "off" or cfg["hackathon"] or keep is None or not host_ns or not boot:
+        return {}
+    by_unit, projects = {}, set()
+    for p in procs.values():
+        if p["uid"] != uid:
+            continue
+        unit = p["unit"]
+        if sbagents.which(p["comm"], p["argv"]):
+            try:
+                projects.add(sbagents.encode_path(os.readlink(f"{proc}/{p['pid']}/cwd")))
+            except OSError:
+                return {}  # a running agent with no known project
+        if DOCKER_SCOPE_RE.fullmatch(unit) or re.fullmatch(r"sb-[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}\.service", unit):
+            by_unit.setdefault(unit, []).append(p)
+    by_id = {c["cid"]: c for c in containers}
+    records = {}
+    for unit, members in sorted(by_unit.items()):
+        if (unit in T3_UNITS or sbrunning.SYSTEM_UNITS.match(unit) or len(members) > 128 or
+                any(p["state"] == "Z" or p["tty"] or p["start"] <= 0 for p in members)):
+            continue
+        docker = DOCKER_SCOPE_RE.fullmatch(unit)
+        kind, reason = "server", "Review this idle server."
+        if docker:
+            c = by_id.get(docker[1])
+            if not c or not sbrunning.NAME_RE.fullmatch(c["name"]) or not 0 < c["started"] <= now:
+                continue
+            name, labels = c["name"], c["labels"]
+            if (keep_match(keep, name, unit) or labels.get("treehouse.job") or
+                    any(labels.get(k) for k in sbdbidle.GROUP_LABELS)):
+                continue  # only a standalone container has an unambiguous restart command
+            raw = sbrunning._read_owned(home, [".local", "share", "docker", "containers",
+                                               c["cid"], "hostconfig.json"], uid)
+            try:
+                host = json.loads(raw) if raw else None
+            except ValueError:
+                continue
+            if not isinstance(host, dict) or sbdbidle.protected_container(host, labels):
+                continue
+            leader = next((p for p in members if p.get("nsinit")), None)
+            if not leader or netns(leader["pid"], proc) in (None, host_ns):
+                continue
+            sockets = sbdbidle.tcp_sockets(leader["pid"], proc)
+            if not sockets or any(st != "0A" for _, _, st in sockets) or not sbdbidle.unix_quiet(leader["pid"], proc):
+                continue  # outgoing connections may serve an active dependency
+            ports = sorted({loc[1] for loc, _, _ in sockets})
+            if sbrunning.DB_RE.search(c["image"] + " " + name):
+                kind, reason = "database", "Review this idle database."
+            keys = sbdbidle.stack_keys(name, [c])
+            restart = "docker start " + name
+        else:
+            name = unit[3:-8]
+            if keep_match(keep, name, unit) or not tcp:
+                continue
+            raw = sbrunning._read_owned(home, [".config", "systemd", "user", unit], uid)
+            if not raw or "ExecCondition=" in raw or "treehouse:follows-main" in raw:
+                continue
+            meta = sbrunning.parse_unit_meta(raw)
+            if not meta.get("exec") or meta.get("keep") or meta.get("importance") == "important":
+                continue
+            if meta.get("importance") == "safe-to-stop":
+                reason = "This server is marked safe to stop."
+            net = _net(members, tcp, host_ns, proc)
+            ports = net["ports"]
+            if not ports or not net["net_known"] or net["clients"] or net["outbound"]:
+                continue
+            keys = {sbagents.encode_path(k) for k in (name, meta.get("project"), meta.get("workdir")) if k}
+            restart = "box serve start " + name
+        if any(k and k in project for k in keys for project in projects):
+            continue
+        # A new process, a missed reading or a changed listener starts a fresh observation window.
+        usage = _service_io(members, proc)
+        if usage is None:
+            continue
+        ticks = {f"{p['pid']}:{p['start']}": p["cpu_all"] for p in members}
+        prev = previous.get(unit) or {}
+        sample = sbdbidle.SOCKET_SAMPLE if docker else "managed-all-sockets-v1"
+        if prev.get("sockets") != sample:
+            prev = {}
+        cpu = scope_cpu(ticks, prev, now)
+        # Cached reads and pipe writes can finish between checks without touching disk.
+        # Compare separately: an ordinary log write can appear in both sets of counters.
+        quiet = (cpu is not None and cpu < BUSY_PCT and ports == prev.get("ports") and prev.get("name") == name
+                 and now - prev["ts"] <= 300
+                 and all(type(prev.get(key)) is int and 0 <= value - prev[key] < SERVICE_IO_BPS * (now - prev["ts"])
+                         for key, value in usage.items()))
+        since = prev["since"] if quiet else now
+        checks = prev["checks"] + 1 if quiet else 1
+        rec = {"ticks": ticks, "ts": now, "ports": ports, "name": name, "since": since, "checks": checks}
+        records[unit] = rec
+        age = now - (boot + max(p["start"] for p in members) / HZ)
+        rec["sockets"] = sample
+        rec.update(usage)
+        if docker:
+            age = min(age, now - c["started"])
+        if checks >= 3 and min(now - since, age) >= cfg["server_idle_h"] * 3600:
+            rec["advice"] = {"kind": kind, "name": name, "reason": reason,
+                             "evidence": f"No connections in {checks} checks over {int((now - since) / 60)} minutes.",
+                             "usage": {"uptimeSeconds": int(age),
+                                       "rssMiB": sum(max(0, p["rss"]) for p in members) // (1 << 20)},
+                             "recovery": restart}
+    return records
 
 
 def decide_scope(f, prev, now, cfg, t3, keep=frozenset()):
@@ -431,7 +591,7 @@ def decide_scope(f, prev, now, cfg, t3, keep=frozenset()):
     if pct is None or pct >= BUSY_PCT:
         st["busy"] = now
     st["ticks"], st["ts"] = f.get("ticks") or {}, now
-    if f.get("clients") or f.get("outbound"):
+    if f.get("clients") or f.get("outbound") or not f.get("net_known", True):
         st["client"] = now
     if keep_match(keep, f["unit"], *f["comms"]):
         return None, st
@@ -566,7 +726,7 @@ def _gb(n):
 # ---------- one pass over an account (census + rules) ----------
 
 def account_pass(uid, home, procs, state, now, cfg, t3, keep, tcp=None, host_ns=None, proc="/proc",
-                 containers=(), alive=None, classify=None, boot=0, deleted=False):
+                 containers=(), alive=None, classify=None, boot=0, deleted=False, index=None):
     """(items, new state) for one account. state: this account's part of the janitor's state."""
     items, new = [], {"scopes": {}, "checks": {}, "jobs": {}}
     known = t3.get("known") or set()
@@ -577,12 +737,12 @@ def account_pass(uid, home, procs, state, now, cfg, t3, keep, tcp=None, host_ns=
         if it:
             items.append(it)
     dead_units = {it["unit"] for it in items if it["rule"].startswith("leftover")}
-    for z in zombie_facts(procs, uid, boot, now):
+    for z in zombie_facts(procs, uid, boot, now, index):
         it = decide_zombies(z, now, cfg, uid)
         if it and z["unit"] not in dead_units:
             items.append(dict(it, uid=uid))
     if classify:
-        for c in check_facts(procs, uid, classify):
+        for c in check_facts(procs, uid, classify, index):
             if c["unit"] in dead_units:
                 continue
             k = f"{c['pid']}:{c['start']}"

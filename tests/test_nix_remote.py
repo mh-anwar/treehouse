@@ -3,11 +3,13 @@ trusted, and the build hook's wire format. python3 -m unittest tests.test_nix_re
 
 import io
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
@@ -118,13 +120,18 @@ class Where(unittest.TestCase):
         self.assertEqual(place(1, "birchbox", {"birchbox": 1.0}, self.VM), ["birchbox"])
         self.assertEqual(place(1, "birchbox", {"birchbox": 1.0, "oakbox": 24.0}, self.VM, lost={"oakbox"}), ["birchbox"])
 
-    def test_over_wifi_only_when_this_machine_is_full(self):
-        def go(mine, wifi=False, peers=None):
-            return nr.choose(self.VM, "birchbox", {"birchbox": mine, "oakbox": 24.0, "elmbox": 12.0}, peers or PEERS, [],
+    def test_only_small_builds_cross_wifi_when_this_machine_is_full(self):
+        def go(mine, wifi=False, peers=None, small=False):
+            return nr.choose(dict(self.VM, small=small), "birchbox", {"birchbox": mine, "oakbox": 24.0, "elmbox": 12.0}, peers or PEERS, [],
                              NOW, "x86_64-linux", (), (), wifi)
-        self.assertEqual((go(4.0), go(4.0, wifi=True), go(0.5, wifi=True)), ("oakbox", None, "oakbox"))
+        self.assertEqual((go(4.0), go(4.0, wifi=True), go(0.5, wifi=True)), ("oakbox", None, None))
+        self.assertEqual(go(0.5, wifi=True, small=True), "oakbox")
         air = dict(PEERS, oakbox=dict(PEERS["oakbox"], wifi=True))
         self.assertEqual((go(4.0, peers=air), go(0.5, peers=air)), ("elmbox", "elmbox"), "a wired one first")
+
+    def test_tied_remote_builders_use_the_same_order_as_sessions(self):
+        rooms = {"birchbox": 1.0, "oakbox": 16.0, "elmbox": 16.0}
+        self.assertEqual(nr.choose(self.VM, "birchbox", rooms, PEERS, [], NOW, "x86_64-linux", ()), "elmbox")
 
     def test_on_wifi(self):
         with tempfile.TemporaryDirectory() as d:
@@ -135,9 +142,23 @@ class Where(unittest.TestCase):
                     f.write("Iface\tDestination\n" + "".join(f"{n} 00000000 0100000A 0003 0 0 {m} 00000000\n" for n, m in rows))
                 self.assertIs(nr.on_wifi(d + "/route", d + "/net"), want, rows)
 
-    def test_a_machine_low_on_disk_gets_nothing(self):
-        self.assertTrue(nr.low_disk({"disk_free": 9.6}))
-        self.assertFalse(nr.low_disk({"disk_free": 28.0}) or nr.low_disk({}) or nr.low_disk({"disk_free": None}))
+    def test_store_cleanup_only_defers_builds_during_io_pressure_below_the_configured_floor(self):
+        import sbcommon as sb
+        busy = sb.PRESSURE["psi_io"][0] + 1
+        # The store has 8 GiB free. The user disk has 80 GiB.
+        def space(path="/home"):
+            return 160 << 30, (8 if path == "/nix/store" else 80) << 30
+
+        with mock.patch.object(sb, "disk_free", side_effect=space) as disk, mock.patch.object(nr, "read_json") as marker:
+            for floor, pressure, expected in [
+                (12 << 30, busy, True), (str(12 << 30), busy, True),
+                (8 << 30, busy, False), (0, busy, False), (None, busy, False),
+                (12 << 30, busy - 1, False), (12 << 30, None, False),
+            ]:
+                marker.return_value = {"minFree": floor}
+                self.assertIs(nr.defer_remote_build(pressure), expected, (floor, pressure))
+            disk.side_effect = OSError
+            self.assertFalse(nr.defer_remote_build(busy))
 
     def test_a_hand_out_fades_as_the_load_shows_it(self):
         jobs = [{"m": "oakbox", "cores": 8, "t": NOW}]
@@ -228,11 +249,11 @@ class Hook(unittest.TestCase):
                     f.write(body)
             os.chmod(f"{d}/nix", 0o755)
             run = (f"import os, sys, runpy; [os.dup2(os.open(os.devnull, os.O_RDWR), n) for n in (4, 5)]; sys.path.insert(0, {os.path.join(ROOT, 'lib')!r}); import sbnixremote as nr;"
-                   f"nr.DIR = {d!r}; nr.on_wifi = lambda: False; J = nr.Jobs; nr.Jobs = lambda: J({d + '/jobs.json'!r});"
+                   f"nr.DIR = {d!r}; J = nr.Jobs; nr.Jobs = lambda: J({d + '/jobs.json'!r});"
                    f"sys.argv = ['hook', {d + '/nix'!r}, '__build-remote', '3'];"
                    f"g = runpy.run_path({os.path.join(ROOT, 'lib', 'sharedbox-nix-hook')!r}, run_name='hook');"
                    f"R = g['main'].__globals__['Rooms'];"
-                   f"R.__init__ = lambda s, me, peers: None; R.here = lambda s: {rooms['birchbox']};"
+                   f"R.__init__ = lambda s, me, peers: setattr(s, 'wifi', False); R.here = lambda s: {rooms['birchbox']};"
                    f"R.all = lambda s: {rooms!r}; sys.exit(g['main']())")
             msg = (nr.num(1) + nr.string("cores") + nr.string("0") + nr.num(1) + nr.string("builders")
                    + nr.string(builders) + nr.num(0) + nr.string("try") + nr.num(1) + nr.string("x86_64-linux")
@@ -241,6 +262,34 @@ class Hook(unittest.TestCase):
             r = subprocess.run([sys.executable, "-c", run], input=msg, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                timeout=60, env=dict(os.environ, MODE=mode, LIB=os.path.join(ROOT, "lib")))
             return r.returncode, r.stdout.decode()
+
+    def test_live_link_and_disk_conditions_on_switch_and_retry(self):
+        import sbmulti
+        rooms_type = runpy.run_path(os.path.join(ROOT, "lib", "sharedbox-nix-hook"))["Rooms"]
+        peers = {"oakbox": dict(PEERS["oakbox"], wifi=True)}
+        rooms = rooms_type("birchbox", peers)
+        fresh = {"kind": "wired", "at": time.time(), "mbps": 1000}
+        remote = {"ncpu": 20, "link": fresh}
+        with mock.patch.object(sbmulti, "local_link", return_value=fresh), mock.patch.object(rooms, "here", return_value=1), \
+                mock.patch.object(sbmulti, "fetch_box", return_value=(remote, "")):
+            def choose():
+                rooms.asked = 0
+                return nr.choose({"small": False}, "birchbox", rooms.all(), peers, [], NOW, "x86_64-linux", (), wifi=rooms.wifi)
+            self.assertEqual(choose(), "oakbox")
+            remote["link"] = {"kind": "wifi", "at": time.time()}
+            self.assertIsNone(choose())
+            remote.update(link=fresh, reply_ms=300)
+            self.assertIsNone(choose())
+            remote["reply_ms"] = 20
+            for disk in ({"disk_free": 9.6}, {"disk_free_b": 2 << 30}, {"disk_free": 28.0, "nix_defer": True}):
+                remote.update(disk)
+                self.assertIsNone(choose(), disk)
+                for key in disk:
+                    remote.pop(key)
+            remote.update(disk_free=None, nix_defer=1)
+            self.assertEqual(choose(), "oakbox")  # only a boolean true pauses incoming builds
+            remote.update(disk_free=28.0, nix_defer=False)
+            self.assertEqual(choose(), "oakbox")
 
     def test_hands_the_build_over(self):
         rc, out = self.run_hook()

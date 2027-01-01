@@ -1,10 +1,13 @@
-{ self, pkgs, lib }:
-# A new machine joins three linked ones with a code, and leaves again (docs/joining.md): real treehouse machines, their own
+{ self, pkgs, lib, installer ? false, previousPackage ? null }:
+assert previousPackage == null || installer;
+# The installer path stages a code before first setup and joins a pair of linked machines.
+# The CLI path joins three linked ones and leaves again (docs/joining.md): real treehouse machines, their own
 # units, website, SSH and accounts. One of the three is off meanwhile, the new one loses power half way, and another computer in
 # the network tries with a guessed code, with the real one afterwards, and with the removed machine's place. Tailscale isn't in the
 # test: a stand-in says each machine's address and who answers a ping.
 let
-  ips = { birchbox = "100.64.0.1"; oakbox = "100.64.0.2"; elmbox = "100.64.0.3"; cedarbox = "100.64.0.9"; };
+  ips = { birchbox = "100.64.0.1"; oakbox = "100.64.0.2"; cedarbox = "100.64.0.9"; }
+    // lib.optionalAttrs (!installer) { elmbox = "100.64.0.3"; };
   net = ip: {
     networking.interfaces.eth1.ipv4.addresses = lib.mkForce [ { address = ip; prefixLength = 24; } ];
     networking.firewall.trustedInterfaces = [ "eth1" ];
@@ -23,9 +26,11 @@ let
       *) exit 1 ;;
     esac
   '';
-  machine = name: { ... }: {
+  candidate = self.packages.${pkgs.stdenv.hostPlatform.system}.treehouse;
+  machine = name: { config, ... }: {
     imports = [ self.nixosModules.default (net ips.${name}) ];
     virtualisation = { cores = 2; memorySize = 2048; };
+    virtualisation.restrictNetwork = lib.mkIf installer true;
     networking.hostName = name;
     environment.systemPackages = [ (lib.hiPrio (tailscale ips.${name})) ];
     boot.loader.grub.enable = false;
@@ -40,6 +45,49 @@ let
       settings = { WEB_BIND = ips.${name}; AUTO_UPDATE = "0"; };
     };
     services.smartd.enable = lib.mkForce false;
+    # Only the joining machine starts on the previous release. Both system closures
+    # stay available in the guest throughout switching and recovery.
+    services.treehouse.package = lib.mkIf (name == "cedarbox" && previousPackage != null) previousPackage;
+    specialisation.upgrade = lib.mkIf (name == "cedarbox" && previousPackage != null) {
+      configuration.services.treehouse.package = lib.mkForce candidate;
+    };
+    # The isolated LAN deliberately cannot download tools. Exercise the actual
+    # first-start and state updates without scheduling unrelated internet retries.
+    systemd.services.treehouse-tools-first.enable = lib.mkIf installer false;
+
+    # Rehearse just the USB installer's handoff. The disposable guest is the target root.
+    # The LAN is up for the two real preflight checks, and join-run must wait for setup.
+    systemd.services.treehouse-setup.preStart = lib.mkIf (installer && name == "cedarbox") ''
+      if ! test -e /etc/sharedbox/sharedbox.conf; then
+        export TREEHOUSE_ZONEINFO=${pkgs.tzdata}/share/zoneinfo
+        ssh-keygen -q -t ed25519 -N "" -f /run/test-owner
+        ${pkgs.python3}/bin/python3 - <<'PY'
+      import importlib.machinery, importlib.util, json
+      from pathlib import Path
+      tool = "${config.services.treehouse.package}/share/treehouse/src/nix/tools/treehouse-install"
+      loader = importlib.machinery.SourceFileLoader("treehouse_install", tool)
+      ti = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+      loader.exec_module(ti)
+      ti.MNT, ti.AUTO = "", "/run/test-answers"
+      invite = Path("/tmp/shared/invite.json")
+      ti.write(ti.AUTO, json.dumps(dict(host="cedarbox", owner="ada", zone="UTC",
+               keys=[Path("/run/test-owner.pub").read_text()], join_code=json.loads(invite.read_text())["code"])), 0o600)
+      invite.unlink()
+      answers = ti.auto_answers()
+      Path(ti.AUTO).unlink()
+      for _ in range(2):
+          assert ti.try_code(answers) == (True, "birchbox")
+      answers["membership"] = ti.linked(answers)
+      ti.write_settings(answers)
+      ti.write_join(answers)
+      PY
+        cd /etc/sharedbox
+        test "$(stat -c %a:%U fed)" = 700:root
+        test "$(stat -c %a:%U fed/join.json)" = 600:root
+        grep -qx BOX_ROLE=secondary sharedbox.conf
+        grep -qx JOIN_MODE=closed sharedbox.conf
+      fi
+    '';
   };
   # what any other computer in the network can send
   stranger = pkgs.writeText "stranger.py" ''
@@ -53,23 +101,35 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "treehouse-joining";
-  nodes = (lib.genAttrs (lib.attrNames ips) machine) // {
+  name = if installer then "treehouse-installer-join" else "treehouse-joining";
+  nodes = (lib.genAttrs (lib.attrNames ips) machine) // lib.optionalAttrs (!installer) {
     stranger = { ... }: {
       imports = [ (net "100.64.0.66") ];
       virtualisation.memorySize = 512;
       environment.systemPackages = [ pkgs.python3 pkgs.openssh pkgs.curl ];
     };
   };
-  testScript = ''
+  testScript = { nodes, ... }: ''
     import json
     IPS = json.loads('${builtins.toJSON ips}')
-    before = {"birchbox": birchbox, "oakbox": oakbox, "elmbox": elmbox}
+    before = {"birchbox": birchbox, "oakbox": oakbox}
+  '' + (if installer then ''
+    initial = list(before.values())
+    for m in initial:
+        m.start()
+  '' else ''
+    before["elmbox"] = elmbox
+    initial = [*before.values(), cedarbox]
     start_all()
-    for m in (*before.values(), cedarbox):
+    stranger.succeed("ssh-keygen -q -t ed25519 -N ''' -f /root/key")
+
+    def stranger_tries(code, name="cedarbox"):
+        return json.loads(stranger.succeed(f"python3 ${stranger} {code} {name} 100.64.0.66"))
+
+  '') + ''
+    for m in initial:
         m.wait_for_unit("treehouse-setup.service", timeout=900)
         m.wait_for_unit("sharedbox-web.service")
-    stranger.succeed("ssh-keygen -q -t ed25519 -N ''' -f /root/key")
 
     def box(m, args, stdin=""):
         """(exit code, output) of the owner account's `box ARGS`."""
@@ -78,13 +138,13 @@ pkgs.testers.runNixOSTest {
     def boxes(m):
         return set(json.loads(box(m, "friends boxes --json")[1])["boxes"])
 
-    def stranger_tries(code, name="cedarbox"):
-        return json.loads(stranger.succeed(f"python3 ${stranger} {code} {name} 100.64.0.66"))
+    def wait_for_links():
+        birchbox.wait_until_succeeds("su - ada -c 'box machines check cedarbox --json' | grep -q '\"complete\": true'", timeout=900)
 
     def trusted(m):
         return set(m.succeed("cut -d' ' -f1 /etc/sharedbox/fed/allowed_signers").split())
 
-    with subtest("three machines linked by hand, as before, with a friend"):
+    with subtest("existing linked machines with a friend"):
         line = " ".join(f"{n}={IPS[n]}" for n in before)
         for n, m in before.items():
             code, out = box(m, f'friends boxes "{line}" --json')
@@ -95,9 +155,50 @@ pkgs.testers.runNixOSTest {
         for _ in range(2):
             for m in before.values():
                 m.succeed("sharedbox-admin fed-sync >&2")
-        assert trusted(oakbox) == {"birchbox", "elmbox"}, trusted(oakbox)
+        assert trusted(oakbox) == set(before) - {"oakbox"}, trusted(oakbox)
         oakbox.succeed("id dave")
 
+  '' + (if installer then ''
+    with subtest("an unattended installer joins on first boot without a CLI join"):
+        # Only the isolated driver share carries the one-use invite, never the store or a command line.
+        birchbox.succeed("umask 077; su - ada -c 'box machines add cedarbox --json' > /tmp/shared/invite.json")
+        cedarbox.start()
+        cedarbox.wait_for_unit("treehouse-setup.service", timeout=900)
+        cedarbox.wait_until_succeeds("id dave", timeout=300)
+        wait_for_links()
+        assert "cedarbox" in trusted(oakbox)
+
+    def check_secondary():
+        cedarbox.wait_until_succeeds("test ! -e /tmp/shared/invite.json && test ! -e /etc/sharedbox/fed/join.json", timeout=60)
+        cedarbox.succeed("grep -qx BOX_ROLE=secondary /etc/sharedbox/sharedbox.conf")
+        birchbox.succeed("sharedbox-successor may-run site")
+        assert cedarbox.execute("sharedbox-successor may-run site")[0] == 1
+        assert trusted(cedarbox) == set(before)
+        cedarbox.wait_until_succeeds("su - dave -c 'ssh -o BatchMode=yes oakbox hostname' | grep -qx oakbox", timeout=400)
+        return cedarbox.succeed("ssh-keygen -lf /etc/sharedbox/fed/box_ed25519.pub")
+
+    with subtest("the joined machine keeps its identity and role after a restart"):
+        identity = check_secondary()
+        cedarbox.shutdown()
+        cedarbox.start()
+        cedarbox.wait_for_unit("treehouse-setup.service", timeout=900)
+        assert check_secondary() == identity
+  '' + lib.optionalString (previousPackage != null) ''
+    with subtest("switch the joined system to the candidate and back"):
+        original = cedarbox.succeed("readlink -f /run/current-system").strip()
+        updated = "${nodes.cedarbox.specialisation.upgrade.configuration.system.build.toplevel}"
+        assert original != updated
+        cedarbox.succeed("test $(readlink -f /usr/lib/sharedbox) = ${previousPackage}/lib/sharedbox")
+        cedarbox.succeed("su - dave -c 'echo preserved > ~/before-upgrade'")
+        for system, pkg in [(updated, "${candidate}"), (original, "${previousPackage}")]:
+            cedarbox.succeed(f"{system}/bin/switch-to-configuration test 2>&1", timeout=900)
+            cedarbox.wait_for_unit("treehouse-setup.service", timeout=900)
+            cedarbox.succeed(f"test $(readlink -f /run/current-system) = {system}")
+            cedarbox.succeed(f"test $(readlink -f /usr/lib/sharedbox) = {pkg}/lib/sharedbox")
+            cedarbox.succeed("su - dave -c 'grep -qx preserved ~/before-upgrade'")
+            assert check_secondary() == identity
+            wait_for_links()
+  '' else ''
     with subtest("a peer observes a dashboard crash and automatic recovery while the network stays up"):
         def observe():
             data = birchbox.succeed("/usr/lib/sharedbox/sharedbox-health sample >&2 && tail -1 /var/lib/sharedbox/health/metrics.jsonl")
@@ -166,7 +267,7 @@ pkgs.testers.runNixOSTest {
     with subtest("the machine that was off catches up by itself"):
         elmbox.start()
         elmbox.wait_until_succeeds("grep -q '^BOXES=.*cedarbox=100.64.0.9' /etc/sharedbox/sharedbox.conf", timeout=900)
-        birchbox.wait_until_succeeds("su - ada -c 'box machines check cedarbox --json' | grep -q '\"complete\": true'", timeout=900)
+        wait_for_links()
         code, out = box(birchbox, "machines joining cedarbox --json")
         assert json.loads(out)["state"] == "joined", out
 
@@ -208,5 +309,5 @@ pkgs.testers.runNixOSTest {
         cedarbox.wait_until_fails("grep -rqE 'birchbox|oakbox|elmbox' /home/dave/.ssh/authorized_keys /home/dave/.ssh/config", timeout=400)
         cedarbox.fail("su - dave -c 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no 100.64.0.2 true'")
         cedarbox.succeed("test $(curl -s -o /dev/null -w %{http_code} http://100.64.0.2:8090/api/peer/roster) = 403")
-  '';
+  '');
 }

@@ -7,6 +7,7 @@ An agent writes what its task needs into the task text, because T3's tools have 
     commit: 0123456789abcdef0123456789abcdef01234567
     tools: node >=22 <25, ffmpeg
     isolation: worktree
+    transfer: large
     provider: codex
     model: some-model
     ```
@@ -30,7 +31,7 @@ import re
 
 FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 NAME = "treehouse-needs"
-FIELDS = ("project", "commit", "tools", "isolation", "provider", "model", "attempt")
+FIELDS = ("project", "commit", "tools", "isolation", "provider", "model", "attempt", "transfer")
 PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9.-]*(?::\d+)?(?:/[\w.~-]+)+", re.I)
 COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 TOOL_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.+-]{0,40})(?:\s+(.*)|((?:[<>=]).*))?")
@@ -57,10 +58,14 @@ class Unclear(ValueError):
 
 # ---------- what is asked for ----------
 
-def needs(project="", commit="", tools=(), isolation="", provider="", model="", shell=False, key=str.lower):
+def needs(project="", commit="", tools=(), isolation="", provider="", model="", shell=False, key=str.lower, transfer=""):
     """The checked needs. key: how a repository address becomes the project's identity (sbplace.repo_key)."""
     out = {"project": "", "commit": str(commit or "").strip().lower(), "tools": [], "isolation": str(isolation or "").strip().lower(),
            "provider": str(provider or "").strip(), "model": str(model or "").strip(), "shell": bool(shell)}
+    if transfer not in ("", "large"):
+        raise Unclear("transfer can only be large")
+    if transfer:
+        out["transfer"] = transfer
     if project:
         out["project"] = key(str(project).strip())
         if not PROJECT_RE.fullmatch(out["project"]):
@@ -282,6 +287,13 @@ def live_windows(sub, now):
     """{kind: reset} of the readings recent enough to tell whose they are."""
     return {w["kind"]: w["resets_at"] for w in (sub.get("plan") or {}).get("windows") or ()
             if w.get("resets_at", 0) > now and now - w.get("read_at", 0) < READING_MAX}
+
+
+def same_sign_in(local, remote):
+    """Only affirmative account evidence for Auto. A proxy URL or coincident resets cannot identify a person."""
+    return bool(local and remote and local["driver"] == remote["driver"] and
+                local["billing"] == remote["billing"] == "subscription" and
+                local["allowance"] and local["allowance"] == remote["allowance"])
 
 
 def same_allowance(a, b, now):
@@ -533,7 +545,7 @@ def summary_text(count):
 def explain_text(d):
     n = d["needs"]
     asked = [n["project"], n["commit"] and "commit " + n["commit"][:12], *((t["name"] + " " + t["spec"]).strip() for t in n["tools"]),
-             n["provider"], n["model"], "no AI sign-in" if n["shell"] else ""]
+             n["provider"], n["model"], "large transfer" if n.get("transfer") else "", "no AI sign-in" if n["shell"] else ""]
     lines = ["The task needs: " + (", ".join(x for x in asked if x) or "nothing in particular")]
     for m in d["machines"]:
         lines.append(f"  {m['name'] + (' (here)' if m['name'] == d['here'] else ''):<22} " + (

@@ -34,6 +34,8 @@ TESTS = {
     "vm-drives": ["nix/tests/drives.nix", "lib/sbdrives.py", "lib/sbclean.py", "lib/sharedbox-janitor", "lib/sbbackupauto.py",
                   "systemd/sharedbox-drives.*", *FED, *SETUP],
     "vm-first-start": ["nix/tests/first-start.nix", "nix/parts/first-start.nix", "lib/treehouse-screen", "lib/sbconsole.py"],
+    "vm-installer-join": ["nix/tests/joining.nix", "nix/tools/treehouse-install", "nix/tools/treehouse-setup",
+                          "nix/tools/treehouse-stick", "lib/sbjoin.py", "lib/sbadminjoin.py", *FED, *SETUP],
     "vm-joining": ["nix/tests/joining.nix", "lib/sbjoin.py", "lib/sbadminjoin.py", "lib/sbadminowner.py", "lib/sbboxfed.py",
                    "lib/sbuptime.py",
                    "systemd/sharedbox-join.*", "systemd/sharedbox-fed.*", *FED],

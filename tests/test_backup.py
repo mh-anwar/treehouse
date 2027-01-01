@@ -40,8 +40,13 @@ bk = load("sbbackup_test", os.path.join(LIB, "sharedbox-backup"))
 tune = load("sbtune_backup", os.path.join(LIB, "sharedbox-tune"))
 sb = bk.sb
 import sbproblems  # noqa: E402
-bk.auto.estimate = lambda paths, patterns: 1000   # never walk this machine's homes
-bk.auto.free_total = lambda p: (500 << 30, 1000 << 30)   # nor go by how full its disk is
+
+
+def fake_disk(case):
+    # Keep host walks and drive capacity out of these fixtures without
+    # changing the shared backup module for unrelated tests at import time.
+    case.enterContext(mock.patch.object(bk.auto, "estimate", return_value=1000))
+    case.enterContext(mock.patch.object(bk.auto, "free_total", return_value=(500 << 30, 1000 << 30)))
 
 
 def rd(p):
@@ -56,6 +61,7 @@ def ids(name="oakbox"):
 
 class Backup(unittest.TestCase):
     def setUp(self):
+        fake_disk(self)
         self.d = tempfile.mkdtemp()
         self.saved = (bk.PASS_FILE, bk.STATE, bk.EXTRA_EXCLUDES, bk.same_drive_as_system, bk.shutil.which,
                       sb.log_event, bk.HAND, sb.CONF_PATH)
@@ -69,6 +75,7 @@ class Backup(unittest.TestCase):
         self.repo = os.path.join(self.d, "drive", "restic")
         self.calls = []
         self.rc = {}
+        self.help = "  --no-scan   skip the progress estimate"
         sb.CONF_PATH = os.path.join(self.d, "sharedbox.conf")
         with open(sb.CONF_PATH, "w") as f:
             f.write("MEMORY_LOW=16G\n")
@@ -78,6 +85,8 @@ class Backup(unittest.TestCase):
          sb.CONF_PATH) = self.saved
 
     def fake(self, cmd, env=None, **kw):
+        if cmd[1:] == ["help", "backup"]:
+            return subprocess.CompletedProcess(cmd, 0, self.help, "")
         self.calls.append(cmd)
         verb = cmd[1]
         if verb == "init":
@@ -103,10 +112,15 @@ class Backup(unittest.TestCase):
         st = json.loads(rd(bk.STATE))
         self.assertEqual((st["files"], st["error"]), (42, ""))
         backup = self.calls[1]
+        # Quiet mode alone still walks every directory twice. A host that
+        # downgrades restic must still take its next backup without the flag.
+        self.assertIn("--no-scan", backup)
         self.assertIn("/etc", backup)
         excl = backup[backup.index("--exclude-file") + 1]
         self.assertFalse(os.path.exists(excl))   # temp file cleaned up
+        self.help = "older backup command"
         self.assertEqual(self.go(), 0)            # second run: no init, same password
+        self.assertNotIn("--no-scan", self.calls[-1])
         self.assertEqual([c[1] for c in self.calls], ["init", "backup", "backup"])
         self.assertEqual(rd(bk.PASS_FILE), pw)
 
@@ -206,6 +220,8 @@ class Fake:
 
     def __call__(self, cmd, env=None, input=None, **kw):
         cmd = list(cmd)
+        if cmd[1:] == ["help", "backup"]:
+            return subprocess.CompletedProcess(cmd, 0, "--no-scan", "")
         self.users.append("sbbackup" if cmd[0] == "setpriv" else "root")
         self.locked.append(self.lock_held())
         if cmd[0] == "setpriv":
@@ -263,6 +279,7 @@ class Base(unittest.TestCase):
     URL = "rest:http://100.64.0.2:8484/oakbox/"
 
     def setUp(self):
+        fake_disk(self)
         self.d = tempfile.mkdtemp()
         names = ("PASS_FILE", "STATE", "EXTRA_EXCLUDES", "REMOTE_FILE", "SERVE_ETC", "SERVE_DROPIN", "SERVE_STATE",
                  "REST_SERVER", "SERVE_LIB", "SERVE_CACHE", "SEEN_FILE", "SERVE_LOCK", "HTPASSWD", "SERVE_DROPINS",
@@ -450,6 +467,7 @@ class RemoteSource(Base):
 class Serve(Base):
     def setUp(self):
         super().setUp()
+        self.addCleanup(shutil.rmtree, self.d)
         self.dir = os.path.join(self.d, "machines")
         self.conf(BACKUP_SERVE_DIR=self.dir)
 
@@ -677,11 +695,20 @@ class Serve(Base):
         return {x for c in self.run.calls if c[1] == "forget" for x in c[2:] if re.fullmatch(r"[0-9a-f]{64}", x)}
 
     def arrive(self, batches):
-        """[(when the keeper's hourly check runs, [(id, claimed time, tags)])]: the snapshot files appear, then the
-        check notes them. Returns what restic would list."""
-        for at, snaps in sorted(batches, key=lambda b: b[0]):
+        """Keep real snapshot files and the first and last on-disk checks. Replay intervening
+        arrivals with the same recorder, without walking the growing repository for every batch."""
+        seen = None
+        for i, (at, snaps) in enumerate(sorted(batches, key=lambda b: b[0])):
             self.run.snapshots += [self.snap("oakbox", sid, claimed, tags) for sid, claimed, tags in snaps]
-            bk.serve_refresh(at)
+            if i == 0 or i == len(batches) - 1:
+                if seen is not None:
+                    bk.save_seen(seen)
+                bk.serve_refresh(at)
+            else:
+                if seen is None:
+                    seen, problem, _ = bk.load_seen()
+                    self.assertFalse(problem)
+                bk.record_seen(seen, "oakbox", {s["id"] for s in self.run.snapshots}, at)
 
     def history(self, now, days=40, p="0"):
         """An honest machine: a backup an hour for `days` days, noted by the keeper's check every 6 hours. IDs
@@ -739,6 +766,7 @@ class Serve(Base):
         self.arrive(self.history(now + 14 * 86400, days=14, p="a")[1:])
         rc, gone, p = self.prune_at(now + 14 * 86400)
         self.assertEqual((rc, p["odd"]), (0, 25))
+        self.assertTrue(gone)
         self.assertFalse({x for x in gone if x[0] == "b"})
 
     def test_a_copied_folder_or_moved_file_times_change_nothing(self):
@@ -890,7 +918,9 @@ class Serve(Base):
                 batches.append((now, [("f" * 64, now - 10 * 3600 - 60, ("hourly",))]))   # "Nov 30, 23:59"
             self.arrive(batches)
             return self.prune_at(later)
-        _rc, ref, _p = run(False)
+        rc, ref, _ = run(False)
+        self.assertEqual(rc, 0)
+        self.assertTrue(ref)
         self.tearDown()
         self.setUp()
         rc, gone, p = run(True)

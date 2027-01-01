@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -113,20 +114,75 @@ JANITOR_SUMMARY = os.path.join(sb.STATE_DIR, "janitor", "summary.json")
 KEEP_FILE = os.path.join(HOME, ".config", "treehouse", "keep-running")
 
 
+def service_advice():
+    """Read only this account's recent, root-published observations. Never inspect services here."""
+    path = os.path.join(sb.USER_STATE, ME.pw_name, "service-idle.json")
+    limit = 64 << 10
+    try:
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            st = os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != ME.pw_gid
+                    or stat.S_IMODE(st.st_mode) != 0o640 or st.st_size > limit):
+                return None
+            report = json.loads(f.read(limit + 1))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(report, dict) or report.get("version") != 1:
+        return None
+    ts, items = report.get("generatedAt"), report.get("items")
+    if (type(ts) is not int or not 0 <= time.time() - ts <= 600
+            or not isinstance(items, list) or not 0 < len(items) <= 60):
+        return None
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) - {"usage"} != {"kind", "name", "reason", "evidence", "recovery"}:
+            return None
+        if "usage" in item:
+            usage = item["usage"]
+            if (not isinstance(usage, dict) or set(usage) != {"uptimeSeconds", "rssMiB"}
+                    or any(type(n) is not int or not 0 <= n <= 2**53 - 1 for n in usage.values())):
+                return None
+        kind, name, reason = item["kind"], item["name"], item["reason"]
+        if (kind not in ("database", "server") or not isinstance(name, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", name)
+                or not isinstance(item["evidence"], str)
+                or not re.fullmatch(r"No connections in [1-9][0-9]* checks over [1-9][0-9]* minutes[.]", item["evidence"])):
+            return None
+        # Only display fixed hints for the observed service. No free-form shell commands.
+        recovery = item["recovery"]
+        managed = kind == "server" and recovery == f"box serve start {name}"
+        if ((recovery != f"docker start {name}" and not managed) or recovery in seen
+                or (reason != f"Review this idle {kind}."
+                    and not (managed and reason == "This server is marked safe to stop."))):
+            return None
+        seen.add(recovery)
+    return {"generatedAt": ts, "items": items}
+
+
 def janitor_report():
     """This account's findings from root's last look (USER_STATE/<me>/janitor.json, readable only by us)."""
-    rep = sb.read_json(os.path.join(sb.USER_STATE, ME.pw_name, "janitor.json"), {}) or {}
+    try:
+        rep = sb.read_json(os.path.join(sb.USER_STATE, ME.pw_name, "janitor.json"), {}) or {}
+    except OSError:
+        return None
     return rep if isinstance(rep, dict) else {}
 
 
 def janitor_view(with_summary=False):
     rep = janitor_report()
-    out = {"ok": True, "mode": str(rep.get("mode") or str(CFG.get("JANITOR_MODE") or "report")),
+    readable = rep is not None
+    rep = rep or {}
+    out = {"ok": readable, "mode": str(rep.get("mode") or str(CFG.get("JANITOR_MODE") or "report")),
            "hackathon": bool(rep.get("hackathon")), "ts": int(rep.get("ts") or 0),
            "items": [i for i in rep.get("items") or [] if isinstance(i, dict)],
            "done": [d for d in rep.get("done") or [] if isinstance(d, dict)]}
+    if not readable:
+        out["error"] = "Your cleanup report is unavailable. Try again after the next sweep."
     if with_summary:
-        s = sb.read_json(JANITOR_SUMMARY, {}) or {}
+        try:
+            s = sb.read_json(JANITOR_SUMMARY, {}) or {}
+        except OSError:
+            s = {}
         out["machine"] = s if isinstance(s, dict) else {}
     return out
 
@@ -220,6 +276,8 @@ def janitor_stop(ident):
 
 
 def janitor_text(v):
+    if not v["ok"]:
+        return v["error"]
     lines = [janitor_mode_line(v)]
     if v["ts"] and time.time() - v["ts"] > 900:
         lines.append(f"(Last look {sbrunning.ago(time.time() - v['ts'])} ago.)")
@@ -253,6 +311,15 @@ def janitor_text(v):
     if done:
         lines.append(f"\nStopped in the last day: {len(done)} (" + ", ".join(
             sb.printable(d.get("what", ""))[:60] for d in done[-3:]) + ")")
+    if advice := v.get("serviceAdvice"):
+        lines.append(f"\nIdle services in your account at {fmt_ts(advice['generatedAt'])}. Review only.")
+        for item in advice["items"]:
+            lines.append(f"  {item['name']} · {item['reason']} {item['evidence']}")
+            if usage := item.get("usage"):
+                minutes = usage["uptimeSeconds"] // 60
+                age = f"{minutes // 1440}d {minutes // 60 % 24}h" if minutes >= 1440 else f"{minutes // 60}h {minutes % 60}m"
+                lines.append(f"      Up at least {age} · {usage['rssMiB']} MiB summed resident memory.")
+            lines.append(f"      If stopped, restart with {item['recovery']}")
     lines.append("\nbox janitor stop ID stops one now (only when your user asks). box help janitor explains the rules.")
     return "\n".join(lines)
 
@@ -287,6 +354,8 @@ def cmd_janitor(a):
         return emit(admin_request({"action": "janitor", "op": "act" if a.arg == "on" else "report"}, 60), a.json)
     owner = ME.pw_name in sb.admin_users(CFG)
     v = janitor_view(with_summary=owner and a.all)
+    if advice := service_advice():
+        v["serviceAdvice"] = advice
     if a.json:
         print(json.dumps(v, indent=2))
         return

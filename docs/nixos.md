@@ -300,6 +300,18 @@ All containers of system Docker share one group, `containers.slice`, with one me
 Reached, the kernel stops the biggest program in the containers, never an agent. Test and build containers stay in
 `heavy.slice`. A container joins the group when it is started after Docker itself has restarted.
 
+On a fresh installation, a newly joined machine or an upgrade, both the system job slice and each account's
+job slice use disk weight 20. The memory module delegates the I/O controller within each account.
+Both user settings accept local overrides. An existing user manager may need its next normal start
+to pick up delegation. No running sessions need to be stopped for this change.
+New `heavy` commands also request best-effort I/O priority 7 when available, including without a user manager.
+These are relative priorities during contention. Devices and schedulers differ in which controls they honor.
+Neither sets a bandwidth cap. Long-running services and work sent to a separate build daemon keep their own settings.
+
+The check queue admits one job at a time when either the 10-second or 60-second average of full disk stalls
+reaches 25 percent. Already admitted jobs keep running. The queue waits for 30 seconds clear before restoring
+parallel starts. Memory and free-space checks still apply. The queue works even on devices that ignore weights.
+
 ### 3.6 Dev tools (`devbox`)
 
 - **nix-ld** with a broad set of libraries: downloaded binaries run (node, the agents' native binaries, T3,
@@ -354,8 +366,9 @@ up in the store of the machine that asked, with the same output and exit code. N
   the same score as `box boxes` minus the builds it just handed out, and passes the build to Nix's own remote
   builder. Nothing runs in the background and there is no list of builders to keep.
 - **What moves.** A build goes only where there is clearly more room (1.5 times this machine's and a core more), so the
-  biggest idle machine keeps its own builds. A machine with less than 15 % of its disk free gets none. Over Wi-Fi (its own or the other's)
-  a build moves only when this machine is full: the disk images would take longer to copy than to build. Glue (config files, wrappers) stays while this machine has 2 free cores.
+  biggest idle machine keeps its own builds. A receiver needs 15% and at least 4 GiB of disk space free.
+  A poor link at either end keeps the build here. Only small builds such as config files and wrappers can move over
+  Wi-Fi, and only with less than one core free here. On cable those builds stay while this machine has 2 free cores.
   Builds with network access (fixed-output fetches) never move: they would have the other machine's network.
 - **Trust.** Each machine has a root-only SSH key (`/etc/sharedbox/fed/nix_ed25519`); its public half travels in the
   signed roster, and `fed-sync` writes the others' into `/var/lib/treehouse/nix/authorized_keys`, each valid only from

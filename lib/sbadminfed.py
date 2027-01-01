@@ -249,11 +249,58 @@ RECORD_PEERS = os.path.join(sb.STATE_DIR, sbrecord.REL, "peers.json")   # root 0
 RECORD_RETRY_S = 1800   # a full record that couldn't be fetched is asked for again after this
 
 
+def sample_usb_wifi(machine, previous):
+    """Remember the latest confirmed sample locally between full-record updates. On removal the
+    last positive observation travels with the record, never the time we noticed it was gone."""
+    now = int(time.time())
+    rows = sbrecord.usb_wifi_history(previous, now=now)
+    found = sbrecord.usb_wifi()
+    active = {(x["usb"], x["mac"]) for x in rows if x["in_sample"]}
+    if active and found is not None:
+        path = os.path.join(os.path.dirname(RECORD_SELF), "usb-wifi.json")
+        stamp = sbrecord.digest([machine, rows])
+        if active == found:
+            try:
+                sb.write_json(path, {"sample": stamp, "ts": now}, mode=0o600)
+            except OSError:
+                pass  # the last published sighting still stands
+        else:
+            try:
+                sample = sb.read_json(path, None)
+            except (OSError, ValueError, RecursionError):
+                sample = None  # an unreadable timestamp cannot invalidate the entire machine record
+            if isinstance(sample, dict) and sample.get("sample") == stamp and \
+                    type(sample.get("ts")) is int and 0 < sample["ts"] <= now:
+                for row in rows:
+                    if row["in_sample"]:
+                        row["last_seen"] = max(row["last_seen"], sample["ts"])
+    return sbrecord.usb_wifi_history(rows, found, now)
+
+
+def save_record(rec, saved):
+    """Sample only the Wi-Fi interfaces on a cache hit, without running daily inventory again."""
+    previous = saved.get("usb_wifi") if isinstance(saved, dict) and saved.get("machine") == rec.get("machine") else None
+    history = sample_usb_wifi(rec.get("machine"), previous)
+    if rec is saved and history == (previous or []):
+        return rec
+    rec.pop("usb_wifi", None)
+    if history:
+        rec["usb_wifi"] = history
+        while history and len(json.dumps(rec)) > sbrecord.MAX_RECORD_BYTES:
+            history.pop()
+        if not history:
+            del rec["usb_wifi"]
+    os.makedirs(os.path.dirname(RECORD_SELF), mode=0o755, exist_ok=True)
+    sb.write_json(RECORD_SELF, rec, mode=0o600)
+    return rec
+
+
 def record_self(cfg, me, my_role):
     """This machine's record (lib/sbrecord.py), saved root-only; None if it couldn't be made (never stops a sync).
     Only as root: the serial numbers, drive health and startup files need it (and tests don't run as root)."""
     if os.geteuid() != 0:
         return None
+    saved = None
     try:  # once a day, or at once when something it records about the machine itself changed
         saved = sb.read_json(RECORD_SELF, None)
         laptops = []
@@ -265,7 +312,7 @@ def record_self(cfg, me, my_role):
         key = sbrecord.change_key(cfg, me, my_role, bool(public_tunnel(cfg)), laptops=laptops)
         if isinstance(saved, dict) and saved.get("key") == key and \
                 time.time() - float(saved.get("ts") or 0) < sbrecord.every_s(cfg):
-            return saved
+            return save_record(saved, saved)
     except Exception as e:  # noqa: BLE001
         print(f"fed-sync: record key: {e!r}", file=sys.stderr)
         key = ""
@@ -291,9 +338,7 @@ def record_self(cfg, me, my_role):
                  "accounts": accts}
         rec = sbrecord.collect(sb, cfg, me, my_role, sb.STATE_DIR, extra)
         rec["key"] = key
-        os.makedirs(os.path.dirname(RECORD_SELF), mode=0o755, exist_ok=True)
-        sb.write_json(RECORD_SELF, rec, mode=0o600)
-        return rec
+        return save_record(rec, saved)
     except Exception as e:  # noqa: BLE001
         print(f"fed-sync: record: {e!r}", file=sys.stderr)
         return None
@@ -348,7 +393,8 @@ def records_publish(cfg, me, mine, docs):
             if peer == me or not isinstance(d, dict):
                 continue
             try:  # one machine's odd record never stops the others' views
-                r = record_full(cfg, peer, d, peers, now) or sbrecord.clean_record(d.get("record"), peer)
+                r = record_full(cfg, peer, d, peers, now) or sbrecord.public_copy(
+                    sbrecord.clean_record(d.get("record"), peer))
                 if r:
                     sbrecord.view(r, "", False)  # the shape every view needs
                     recs[peer] = (int(d.get("ts") or 0), r)

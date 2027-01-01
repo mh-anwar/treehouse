@@ -120,10 +120,20 @@ class Idle(unittest.TestCase):
     def copies(self):
         return sorted(os.listdir(self.dest))
 
+    def no_walk(self, **plan):
+        """The top-level facts alone should rule out every folder in this pass."""
+        with mock.patch.object(os, "scandir", wraps=os.scandir) as walk:
+            self.go(**plan)
+        walk.assert_not_called()
+
     def test_an_idle_folder_moves_and_its_path_goes_on_working(self):
         p = self.folder("render")
-        self.assertEqual(self.go(days=0.1)["moved"], 0)     # used 2.4 hours ago
-        self.assertEqual(self.go()["moved"], 1)
+        self.no_walk(days=0.1)     # used 2.4 hours ago
+        # A nested read matters even if the folder and all change times look old.
+        now = time.time()
+        os.utime(p + "/sub/b", (now + 0.3 * DAY, now))
+        self.assertEqual(self.go()["moved"], 0)
+        self.assertEqual(self.go(days=1)["moved"], 1)
         self.assertTrue(os.path.islink(p))
         self.assertEqual(os.path.dirname(os.readlink(p)), self.dest)
         with open(p + "/soft") as f:
@@ -135,14 +145,13 @@ class Idle(unittest.TestCase):
     def test_a_folder_deleted_mid_pass_is_skipped_not_a_crash(self):
         """The idle list is made first and each folder checked later: one its owner deleted in between crashed the pass."""
         gone, kept = self.folder("gone"), self.folder("kept")
-        real = sbclean.tree_size
+        real = D.plain
 
-        def size_then_delete(p):
-            n = real(p)
+        def delete_before_check(p):
             if p == gone:
                 shutil.rmtree(gone)
-            return n
-        with mock.patch.object(sbclean, "tree_size", size_then_delete):
+            return real(p)
+        with mock.patch.object(D, "plain", delete_before_check):
             rep = self.go()
         self.assertEqual(rep["moved"], 1)
         self.assertTrue(os.path.islink(kept))
@@ -154,7 +163,7 @@ class Idle(unittest.TestCase):
         os.mkfifo(self.folder("pipe") + "/sub/fifo")
         self.assertEqual(self.go()["moved"], 0)
         self.folder("big")
-        self.assertEqual(self.go(room=2000)["moved"], 0)    # no room there
+        self.no_walk(room=2000)    # no folder worth moving could fit
         self.assertEqual(self.go(move=False)["moved"], 0)
 
     def test_used_while_it_was_copied(self):
@@ -208,7 +217,8 @@ class Idle(unittest.TestCase):
     def test_old_ones_go_with_their_link(self):
         p = self.folder("render")
         self.go()
-        self.go(days=13)
+        self.no_walk(days=1, want=1 << 40)  # not even under pressure
+        self.no_walk(days=13)               # enough room to keep it for the full 14 days
         self.assertTrue(os.path.exists(p + "/a"))
         self.assertGreater(self.go(days=3, want=1 << 40)["freed"], 0)   # sooner when that drive is short of room
         self.assertEqual((os.listdir(self.tmp), self.copies()), ([], []))
@@ -250,9 +260,9 @@ class Idle(unittest.TestCase):
         with mock.patch("builtins.open", mock.mock_open(read_data=table)):
             self.assertTrue(sbclean.on_other_drive(p))
         with mock.patch.object(sbclean, "on_other_drive", return_value=True):
-            sbclean.clean_caches(plan, self.home, later, set(), False, False)
+            sbclean.clean_caches(plan, self.home, later, set(), False)
         self.assertTrue(os.path.islink(p))
-        sbclean.clean_caches(plan, self.home, later, set(), False, False)   # that drive isn't mounted: a dead link
+        sbclean.clean_caches(plan, self.home, later, set(), False)   # that drive isn't mounted: a dead link
         self.assertFalse(os.path.lexists(p))
         self.assertEqual(len(self.copies()), 1)
 

@@ -177,13 +177,16 @@ def box_section(n_events=30, btn=None, slot=None, where=None):
             svcs = [x for x in u.get("services") or [] if isinstance(x, dict) and x.get("name") != "t3"]
             svc_html = " ".join(f'<span class="pill {"ok" if x.get("state") == "running" else ""}">'
                                 f'{e(str(x.get("name") or "?"))}</span>' for x in svcs) or '<span class="mut">none</span>'
-            disk = (e(size(u["disk"])) + (f' <span class="mut">/ {e(size(u["budget"]))}</span>'
-                                               if u.get("budget") else "")) if u.get("disk") is not None else "–"
+            disk = e(sb.disk_usage_text(u, size))
+            if u.get("budget"):
+                disk += f' <span class="mut">/ {e(size(u["budget"]))}</span>'
             try:
                 joined = time.strftime("%b %d, %Y", time.localtime(float(r.get("created"))))
             except (TypeError, ValueError):
                 joined = "?"
-            over = ' <span class="pill bad">over disk budget</span>' if u.get("over") else ""
+            over = ""
+            if u.get("disk") is not None and not u.get("disk_stale") and u.get("over"):
+                over = ' <span class="pill bad">over disk budget</span>'
             if stt != "active":
                 over += f' <span class="pill warn">{"Paused" if stt == "suspended" else e(stt)}</span>'
             acts = ""
@@ -213,8 +216,8 @@ def box_section(n_events=30, btn=None, slot=None, where=None):
                    + btn("invite", "Create their account", attrs=" class='inv'",
                          extra="<input type='email' name='email' placeholder='their email' aria-label='Their email' required>"
                                "<input name='note' placeholder='name (optional)' aria-label='Their name (optional)' maxlength='120' class='short'>")
-                   + "<p class='sub' style='margin-bottom:0'>Their account is made right away and they sign in with that "
-                   "email. You get a message to send them; nothing is emailed for you.</p>" + open_invites(btn)
+                   + "<p class='sub'>Their account is created right away. Send them the link to sign in with this "
+                   "email. No invitation is sent automatically.</p>" + open_invites(btn)
                    + "</section></div>")
     return "".join(out)
 

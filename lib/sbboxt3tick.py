@@ -96,6 +96,10 @@ def t3_db_work(db=None, now=None, *, first_busy=False):
     db, now = db or t3_db_path(), now or time.time()
     if not os.path.exists(db):
         return [], 0, 0
+    # A progress handler cannot interrupt a blocked disk read. Avoid pinning
+    # the chat WAL at all while the machine is already waiting for storage.
+    if first_busy and sb.read_psi("io").get("full", 0) >= 25:
+        return ["disk is busy, idle check deferred"], now, 0
     iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t))  # noqa: E731
     done = ", ".join(f"'{x}'" for x in T3_DONE)
     old = iso(now - T3_STALE)

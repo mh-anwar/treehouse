@@ -23,6 +23,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
@@ -117,6 +118,47 @@ def cmd_freed(cfg, a):
         print(f"{point}: " + (", ".join(f"{sb.size_text(n)} {what}" for n, what in g["grew"]) or "nothing big is new"))
 
 
+def finish_sample(now, state, previous_hour):
+    """Use the persisted sample hour so delayed timers still trim once per UTC day.
+
+    Advance before trying, even on a full disk. A backwards clock resets the baseline without trimming.
+    """
+    sb.write_json(SAMPLE_STATE, state, mode=0o600)
+    if previous_hour is not None and previous_hour // 24 >= state["hour"] // 24:
+        return
+
+    # jsonl() tolerates partial reads for reports. A replacement needs a complete read.
+    tmp = None
+    try:
+        with open(METRICS, "rb") as src, tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(METRICS), delete=False) as dst:
+            tmp = dst.name
+            continued = False
+            while line := src.readline(1 << 20):
+                if continued or not line.endswith(b"\n"):  # preserve unusually long rows in bounded chunks
+                    continued = not line.endswith(b"\n")
+                    dst.write(line)
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                ts = row.get("ts") if isinstance(row, dict) else None
+                if isinstance(ts, (int, float)) and ts >= now - KEEP:
+                    dst.write(line)
+            dst.flush()
+            os.fchmod(dst.fileno(), os.fstat(src.fileno()).st_mode & 0o777)
+            os.fsync(dst.fileno())
+        os.replace(tmp, METRICS)
+    except OSError as e:
+        print(f"metrics retention: {e!r}", file=sys.stderr)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def cmd_sample(cfg, a):
     disk_reserve(cfg, time.time())
     os.makedirs(HDIR, mode=0o755, exist_ok=True)
@@ -182,14 +224,7 @@ def cmd_sample(cfg, a):
     state = {"total": total, "idle": idle, "hour": hour}
     if public:
         state["outage"] = sbuptime.expedite(cfg, public, st.get("outage"), rec["ts"])
-    sb.write_json(SAMPLE_STATE, state, mode=0o600)
-    if os.path.getsize(METRICS) > 24 << 20 or now % 86400 < 60:   # trim about once a day
-        keep = jsonl(METRICS, now - KEEP)
-        tmp = METRICS + ".tmp"
-        with open(tmp, "w") as f:
-            for r in keep:
-                f.write(json.dumps(r, separators=(",", ":")) + "\n")
-        os.replace(tmp, METRICS)
+    finish_sample(now, state, st.get("hour"))
     telemetry(cfg)
     try:
         sbmail.retry_due(cfg)
@@ -373,6 +408,12 @@ def stopped_box_services():
     return out
 
 
+def account_disk_readings():
+    """Latest janitor measurements for the weekly report, including interrupted counts."""
+    users = (sb.read_json(sb.USAGE, {}) or {}).get("users") or {}
+    return {u: sb.disk_usage_text(d, sb.human) for u, d in users.items() if isinstance(d, dict)}
+
+
 def gather(cfg, since):
     now = time.time()
     m = jsonl(METRICS, since)
@@ -406,9 +447,7 @@ def gather(cfg, since):
                 d = usage.setdefault(u, {})
                 d["mem_peak"] = max(d.get("mem_peak", 0), mem)
     g["usage"] = usage
-    disk = (sb.read_json(sb.USAGE, {}) or {}).get("users", {})
-    # the janitor writes {"disk": bytes used, "budget": ...} per account (sharedbox-web reads the same key)
-    g["disk_users"] = {u: d.get("disk") for u, d in disk.items() if isinstance(d, dict)}
+    g["disk_users"] = account_disk_readings()
 
     # boots / uptime
     up = float(open("/proc/uptime").read().split()[0])
@@ -779,7 +818,7 @@ def build_report(cfg, g, findings, new_ids, resolved):
     for u, d in rows[:8]:
         disk = g["disk_users"].get(u)
         us.append(f"{u}: {d.get('cpu_h', 0):.1f} CPU-hours, RAM peak {sb.human(d.get('mem_peak', 0))}"
-                  + (f", disk {sb.human(disk)}" if disk else ""))
+                  + (f", disk {disk}" if disk else ""))
     ev = g["events"]
     if ev.get("user_created"):
         us.append("New friends: " + ", ".join(e["user"] for e in ev["user_created"]))
@@ -1019,6 +1058,16 @@ def new_keys(findings):
     return [f for f in findings if f["id"].startswith("newkey:")]
 
 
+def sampling_problems(now):
+    try:
+        last = os.path.getmtime(METRICS)
+    except FileNotFoundError:
+        return []
+    if now - last > 30 * 60:
+        return [("red", "metrics sampling has stopped (no new sample for over 30 minutes)")]
+    return []
+
+
 def cmd_check(cfg, a):
     """Hourly: email only about urgent things that weren't already reported."""
     import sbproblems
@@ -1027,9 +1076,7 @@ def cmd_check(cfg, a):
     findings = au.run_all(deep=False)
     g = gather(cfg, since)
     urgent = [(l, m) for l, m in problems(cfg, g, findings) if l == "red"]
-    stale = (time.time() - os.path.getmtime(METRICS)) / 60 if os.path.exists(METRICS) else None
-    if stale and stale > 30:
-        urgent.append(("red", "metrics sampling has stopped (no new sample for over 30 minutes)"))
+    urgent += sampling_problems(time.time())
     urgent += cloudflare_usage(cfg)
     urgent += domain_problem(cfg)
     steps = update_steps(cfg) if a.send else []

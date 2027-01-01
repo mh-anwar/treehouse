@@ -237,10 +237,23 @@ class Compare(unittest.TestCase):
         def row(name, score, ok=True):
             return {"name": name, "score": score, "ok": ok, "here": name == "oakbox"}
         rows = [row("oakbox", 7.0), row("birchbox", 6.5), row("elmbox", 20.0)]
+        tied = [row("oakbox", 7), row("elmbox", 9), row("birchbox", 9)]
+        self.assertEqual(r.choose(tied, ["elmbox", "birchbox"], "oakbox"), "birchbox")
         self.assertEqual(r.choose(rows, ["birchbox"], "oakbox"), "birchbox", "known faster and free: goes, idle here or not")
         self.assertEqual(r.choose([row("oakbox", 7.0), row("birchbox", 2.0)], ["birchbox"], "oakbox"), "oakbox")
         self.assertEqual(r.choose([row("oakbox", 0.5), row("birchbox", 2.0)], ["birchbox"], "oakbox"), "birchbox")
         self.assertEqual(r.choose([row("oakbox", 0.5), row("birchbox", 9.0, False)], ["birchbox"], "oakbox"), "oakbox")
+
+    def test_comparison_never_copies_after_all_links_fail_the_speed_check(self):
+        rows = [{"name": n, "dest": n, "score": 4, "here": False, "ok": True} for n in ("oakbox", "elmbox")]
+        mem = mock.Mock()
+        mem.command.return_value = {}
+        with tempfile.TemporaryDirectory() as mem.dir, mock.patch.object(r, "Job"), mock.patch.object(r, "freeze") as freeze, \
+                mock.patch.object(r, "rooms", return_value=(rows, "here")), mock.patch.object(r, "quick_link", return_value=False) as link:
+            result = r.learn({"cwd": os.getcwd(), "argv": [], "around": []}, mem.dir, mem)
+            self.assertIn("fast enough", result["why"])
+            self.assertEqual([c.args[1] for c in link.call_args_list], ["elmbox", "oakbox"])
+            freeze.assert_not_called()
 
     def test_believe(self):
         self.assertEqual(r.believe("test", {}, "x", 0, "5 passed"), "")
@@ -467,15 +480,17 @@ class WholeRun(Case):
         write(self.root + "/t.py", "")
         self.here = self.home + "/here"
 
-    def go(self, far, rsync=0, rc=0, clean=True, keep=False):
+    def go(self, far, rsync=0, rc=0, clean=True, keep=False, full=None):
         """(exit code, output, how often it ran here)"""
         write(self.bin + "/rsync", "#!/bin/sh\nexec sleep 30\n" if rsync == "slow" else f"#!/bin/sh\nexit {rsync}\n", 0o755)
         write(self.here, "")
+        pressure = {} if full is None else {"full": full}
         code = f"""
 import os, sys, time
 sys.path.insert(0, {os.path.join(ROOT, 'lib')!r})
 import pwd, sbroute as r, sbcommon as sb
-real = pwd.getpwuid
+sb.read_psi = lambda kind, **kw: {pressure!r}
+r.agent_env, r.listening = dict, set
 class P:
     pw_dir, pw_name, pw_uid = {self.home!r}, "alice", os.getuid()
 pwd.getpwuid = lambda u: P
@@ -507,11 +522,22 @@ r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
         with open(self.here) as f:
             return p.returncode, p.stdout, len(f.readlines())
 
-    def test_moves(self):
-        rc, out, here = self.go("ok", rc=9)
+    def test_disk_stalls_keep_the_check_local_without_forgetting_a_good_comparison(self):
+        rc, out, here = self.go("ok", rc=9, full=25)
+        self.assertEqual((rc, here), (9, 1), out)
+        rc, out, here = self.go("ok", rc=9, keep=True)  # missing pressure data allows normal routing
         self.assertEqual((rc, here), (0, 0), out)
         self.assertIn("from there", out)
         self.assertIn("ran on oakbox", out)
+
+    def test_a_stall_during_the_check_skips_the_background_project_walk(self):
+        job = r.Job(["python3", "-m", "pytest"], self.root, {}, self.home)
+        for full, expected in ((24, True), (25, False)):
+            with self.subTest(full=full), mock.patch.object(r, "run_here", return_value=(3, "", r.MIN_S)), \
+                    mock.patch.object(r.sb, "read_psi", return_value={"full": full}), \
+                    mock.patch.object(r, "wrote", side_effect=OSError) as walk:
+                self.assertEqual(r.run_and_learn(job, r.Memory(self.home), [], {}, []), 3)
+                self.assertEqual(walk.called, expected)
 
     def test_every_way_it_can_go_wrong_ends_with_this_machines_answer(self):
         for far, rsync in (("down", 0), ("busy", 0), ("dies", 0), ("killed", 0), ("ok", 12), ("fails", 0)):
@@ -548,7 +574,8 @@ r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
             time.sleep(2)
             with open(r_, "rb") as f:
                 n = len(f.read())
-            return n, p.wait(20), p.stderr.read()
+            _, errors = p.communicate(timeout=20)
+            return n, p.returncode, errors
         self.start = start
         self.assertEqual(self.go("ok", clean=False), (3000001, 0, b""))
 
@@ -646,7 +673,8 @@ exit {rc}
         d, lib, usr = self.home + "/route-bin", self.home + "/lib", self.home + "/usr"
         for p in (d, usr):
             os.makedirs(p)
-        write(usr + "/python3", open(SHIM).read(), 0o755)      # the same program, but not the same file
+        with open(SHIM) as shim:
+            write(usr + "/python3", shim.read(), 0o755)      # the same program, but not the same file
         os.symlink(SHIM, d + "/python3")
         write(self.home + "/real/python3", '#!/bin/sh\necho "real $*"\n', 0o755)
         write(lib + "/sharedbox-route", f'#!/bin/sh\nexec {usr}/python3 -I "$0" "$@"\n', 0o755)

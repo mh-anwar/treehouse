@@ -64,7 +64,6 @@ BAD_DAYS = 7           # a command that gave another answer there isn't tried ag
 LOST_S = 3600          # one that got no answer there (busy, away, not set up) is tried again after this
 FAILS_AGREE = 2        # failing runs that matched before a failure there is believed without running it here
 COPY_MAX = 6 << 30     # a project bigger than this with its dependencies isn't copied
-SLOW_KBS = 4000        # a comparison's copying over a slow link (Wi-Fi) leaves room for everyone else on it
 COPY_MIN = 8.0         # seconds copying may take at least before the command runs here instead
 DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
@@ -318,9 +317,10 @@ def surroundings(root, sub, kind="test", ports=None):
     the tools' configuration (SETTINGS, INSTALLED). And what is here but not on the far side: .env files, other files Git
     ignores by name (numbers in it don't count) and, where a check could read them, by content, and for tests the servers
     here that the project names by port. A clean comparison holds for every worktree that has no others (known)."""
-    seen, envs = [re.sub(r"\d+", "#", n) for n in left_out(root) if not match(os.path.basename(n.rstrip("/")), SECRETS)], []
-    seen += left_out_contents(root, left_out(root))
-    for d in sorted({root, os.path.join(root, sub)}):
+    hidden = left_out(root)
+    seen, envs = [re.sub(r"\d+", "#", n) for n in hidden if not match(os.path.basename(n.rstrip("/")), SECRETS)], []
+    seen += left_out_contents(root, hidden)
+    for d in sorted({root, os.path.normpath(os.path.join(root, sub))}):
         seen += [f"{n} {content(os.path.join(d, n), 32 << 20)}" for n in INSTALLED if os.path.exists(os.path.join(d, n))]
         with contextlib.suppress(OSError):
             for e in sorted(os.scandir(d), key=lambda e: e.name):
@@ -758,7 +758,7 @@ class Run:
                       *filters(tracked_secrets(job.root), [*self.hidden, *leave])]
         self.out, self.fresh = out, fresh
         self.err = tempfile.TemporaryFile()
-        self.p, self.kbs = None, 0
+        self.p = None
 
     def far(self):
         self.err.seek(0)
@@ -827,7 +827,7 @@ class Run:
                 return d["rc"], text.text(), d["changed"]
 
     def rsync(self, *args, timeout):
-        argv = ["rsync", f"--bwlimit={self.kbs}", "-a", "-z", "--zc=lz4", "-e", shlex.join(ssh_argv(self.job.home)), *args]
+        argv = ["rsync", "-a", "-z", "--zc=lz4", "-e", shlex.join(ssh_argv(self.job.home)), *args]
         try:
             r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                timeout=timeout, preexec_fn=die_with_parent)
@@ -1059,12 +1059,7 @@ def add_parsers(s, cfg, home):
 
 def rooms(cfg, job, mem):
     """sbmulti.survey's rows with the work sent from here a moment ago counted in."""
-    rows, me = sbmulti.survey(sb, cfg, pwd.getpwuid(os.getuid()).pw_name, job.home, check_ssh=False)
-    wait, sp = mem.pending(), sbmulti.speeds(cfg)
-    for r in rows:
-        if r["ok"] and wait.get(r["name"]):
-            r["score"] = sbmulti.score(r["data"], sp.get(r["name"], 1.0), wait[r["name"]])
-    return rows, me
+    return sbmulti.survey(sb, cfg, pwd.getpwuid(os.getuid()).pw_name, job.home, check_ssh=False, pending=mem.pending())
 
 
 def choose(rows, good, me):
@@ -1072,7 +1067,7 @@ def choose(rows, good, me):
     of them that is as free as it was then, even when this machine is idle too; else one with clearly more room."""
     rows = [r for r in rows if r["here"] or r["name"] in good]
     free = [r for r in rows if not r["here"] and r["ok"] and r["score"] >= ROOM]
-    return max(free, key=lambda r: r["score"])["name"] if free else sbmulti.pick(rows, me)
+    return min(free, key=lambda r: (-r["score"], r["name"]))["name"] if free else sbmulti.pick(rows, me)
 
 
 def write_all(fd, data):
@@ -1141,6 +1136,11 @@ def run_here(argv, env):
     return (128 - rc if rc < 0 else rc), text.text(), time.time() - t0
 
 
+def disk_stalled():
+    # Use the check queue's short and long windows. Missing readings leave routing alone.
+    return sb.read_psi("io", include_recent=True).get("full", 0) >= sbmulti.DISK_FULL_PSI
+
+
 def main_run(local, argv):
     """argv on the best machine. local: the command line that runs it here."""
     env = dict(os.environ)
@@ -1160,6 +1160,10 @@ def main_run(local, argv):
         if job.kind not in on:
             stay("not a check that can move" if not job.kind else f"{job.kind} checks don't move")
         env = here_env    # looked at and judged: nothing it starts asks again
+        # Don't wait for the machine survey to detect a stalled source.
+        # Project searches, fingerprints and routing locks all precede it.
+        if disk_stalled():
+            stay("this machine is waiting on disk", env)
         if (why := job.stay()):
             if job.root:
                 Memory(home).stayed(job, why)
@@ -1272,6 +1276,10 @@ def run_and_learn(job, mem, local, here_env, around):
     t0 = time.time()
     rc, text, secs = run_here(local, here_env)
     try:
+        # A long run can itself have filled the disk queue. Avoid another
+        # fingerprint and manifest walk, and keep the last clean timings.
+        if secs >= MIN_S and disk_stalled():
+            return rc
         if secs >= MIN_S and mem.command(job.key).get("machines"):    # slower here today: a machine that wasn't sooner may be now
             mem.command(job.key, lambda r: timed(r, secs, text))
         why = f"it takes only {secs:.0f} s here" if secs < MIN_S else f"it ended with {rc}" if rc >= 126 else \
@@ -1349,24 +1357,22 @@ def learn(d, home, mem, only=""):
         others = [r for r in others if learn_lock(mem, r["name"], locks)]
         if not others:
             return {"why": "another comparison is running"}
-        others.sort(key=lambda r: -r["score"])
+        others.sort(key=lambda r: (-r["score"], r["name"]))
         row = next((r for r in others if quick_link(home, r["dest"])), None)
-        slow, row = row is None, row or others[0]
+        if row is None:
+            return {"why": "no link was fast enough to copy the project"}
         for name, lock in locks.held.items():
             if name != row["name"]:
                 lock.close()
         out = {"clean": True, "at": now, "around": d["around"], "why": ""}
-        frozen = tempfile.mkdtemp(prefix="as-it-was-", dir=mem.dir)
-        try:
+        with tempfile.TemporaryDirectory(prefix="as-it-was-", dir=mem.dir) as frozen:
             why = freeze(job, d, frozen)
             if why == TOO_BIG:
                 out.update(clean=False, why=why)
             elif why:
                 return {"why": why}
             else:
-                learn_there(job, d, row, frozen, out, slow)
-        finally:
-            subprocess.run(["rm", "-rf", frozen], check=False)
+                learn_there(job, d, row, frozen, out)
 
         def note(r):
             r.update(cmd=shlex.join(normal(job.argv))[:200], project=job.name, sub=job.sub, kind=job.kind, at=now)
@@ -1392,7 +1398,7 @@ def freeze(job, d, to):
         if run.size() > COPY_MAX:
             return TOO_BIG
         subprocess.run(["rsync", "-a", *(f"--exclude={x}" for x in DEPS), *run.rules, job.root + "/", to + "/"],
-                       stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600)
+                       stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600, preexec_fn=die_with_parent)
         if fingerprint(job.root) != d["print"]:
             return "the project changed before its files were set aside"
         d["rules"] = run.rules
@@ -1401,7 +1407,7 @@ def freeze(job, d, to):
                 if n in dirs or n in files:
                     os.makedirs(os.path.join(to, os.path.relpath(at, job.root)), exist_ok=True)
                     subprocess.run(["cp", "-al", os.path.join(at, n), os.path.join(to, os.path.relpath(at, job.root), n)],
-                                   stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600)
+                                   stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600, preexec_fn=die_with_parent)
             dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
     except subprocess.SubprocessError as e:
         return f"its files couldn't be set aside ({e})"
@@ -1422,11 +1428,10 @@ def learn_lock(mem, machine, locks):
     return True
 
 
-def learn_there(job, d, row, frozen, out, slow=False):
+def learn_there(job, d, row, frozen, out):
     """Two runs on the other machine compared with the one here, into out."""
     for _ in range(2):      # twice: a flaky command shows itself, and the second copy costs what every later one will
         t0, run = time.time(), Run(job, row["name"], row["dest"], 1800, fresh=True, src=frozen, rules=d["rules"])
-        run.kbs = SLOW_KBS if slow else 0
         try:
             rc, text, changed = run.go()
         except Lost as e:

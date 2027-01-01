@@ -4,9 +4,11 @@
 import io
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import shutil
+import select
 import tempfile
 import time
 import unittest
@@ -67,6 +69,98 @@ class Score(unittest.TestCase):
 
     def test_speeds_parse_and_ignore_junk(self):
         self.assertEqual(m.speeds({"BOX_SPEED": "oakbox=0.45, x=abc y=99 Big=2"}), {"oakbox": 0.45, "big": 2.0})
+
+
+class Routing(unittest.TestCase):
+    def test_route_changes_and_equal_cost_paths_disclose_no_interface_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "lan/device").mkdir(parents=True)
+            (p / "lan/type").write_text("1")
+            (p / "lan/speed").write_text("1000")
+            (p / "radio/phy80211").mkdir(parents=True)
+            (p / "wireless").write_text("radio: 0000  24.  -81.  -256.\n")
+
+            def sample(metric):
+                (p / "route").write_text("Iface Destination\ninvalid row\n"
+                    "radio 00000000 0 0000 0 0 1 00000000\nradio 00000000 0 0003 0 0 1 00000080\n"
+                    f"lan 00000000 0 0003 0 0 100 00000000\nradio 00000000 0 0003 0 0 {metric} 00000000\n")
+                return m.local_link(p / "route", p, p / "wireless", 1000)
+
+            self.assertEqual(sample(600), {"kind": "wired", "mbps": 1000, "at": 1000})
+            for metric in (50, 100):
+                self.assertIn("weak", m.link_reason({"link": sample(metric)}, now=1000))
+            (p / "lan/carrier").write_text("0")
+            self.assertEqual(sample(600), {"kind": "wifi", "dbm": -81, "at": 1000})
+            (p / "wireless").unlink()
+            self.assertEqual(sample(600), {"kind": "wifi", "at": 1000})
+            (p / "route").unlink()
+            self.assertEqual(m.local_link(p / "route", p, now=1000), {"kind": "unknown", "at": 1000})
+
+    def test_first_install_join_and_mixed_version_upgrade(self):
+        sb = mock.Mock()
+        sb.tailscale_ip4.return_value = "100.64.0.1"
+        sb.boxes.return_value = {"here": "100.64.0.1"}
+        local = {"ncpu": 4}
+        peers = {"100.64.0.2": {"v": 1, "ncpu": 48, "wifi": True}, "100.64.0.3": {"v": 1, "ncpu": 12}}
+        def survey():
+            with mock.patch.object(m, "local_summary", return_value=local), mock.patch.object(m, "ssh_dest", return_value="dest"), \
+                    mock.patch.object(m, "fetch_box", side_effect=lambda ip, port: (m.clean_box(peers[ip]), "")):
+                rows, me = m.survey(sb, {}, "ada", "/home/ada", check_ssh=False, pending={"oakbox": 1})
+            return m.pick(rows, me), rows
+        self.assertEqual(survey()[0], "here")
+        sb.boxes.return_value.update(oakbox="100.64.0.2", elmbox="100.64.0.3")
+        best, rows = survey()
+        self.assertEqual(best, "elmbox")
+        self.assertTrue(rows[-1]["ok"])   # explicit --on still works
+        self.assertIn("Wi-Fi", rows[-1]["why"])
+        self.assertNotIn("oakbox", dict(m.plan_shards(10, rows, "here")).values())
+        peers["100.64.0.2"].update(wifi=False, link={"kind": "wired", "at": time.time(), "mbps": 1000})
+        self.assertEqual(survey()[0], "oakbox")
+        local.update(wifi=True)
+        self.assertEqual(survey()[0], "here")
+
+    def test_unknown_link_keeps_the_wifi_flag_at_either_end(self):
+        peer = m.clean_box({"v": 1, "ncpu": 8, "wifi": True, "link": {"kind": "unknown", "at": 1000}})
+        self.assertEqual(m.score(peer, now=1000), 4)
+        for source, dest in ((peer, {}), ({}, peer)):
+            self.assertFalse(m.transfer_reason(source, dest, bulk=False, now=1000))
+            self.assertIn("Wi-Fi", m.transfer_reason(source, dest, now=1000))
+        # A positive flag can't make an expired or incomplete reading usable.
+        for link in ({"kind": "unknown", "at": 909}, {"kind": "unknown"}):
+            self.assertEqual(m.score({**peer, "link": link}, now=1000), 0)
+
+    def test_slow_answer_is_measured_here_and_cannot_be_forged(self):
+        body = io.BytesIO(json.dumps({"v": 1, "ncpu": 48, "reply_ms": 0}).encode())
+        with mock.patch.object(m._OPENER, "open", return_value=body), mock.patch.object(m.time, "monotonic", side_effect=[1, 1.4]), \
+                mock.patch.object(m, "in_maintenance", return_value=False):
+            data, why = m.fetch_box("100.64.0.2", 1)
+        self.assertEqual((why, data["reply_ms"], m.score(data)), ("", 400, 0))
+        self.assertEqual(m.score(dict(data, reply_ms=100)), 24)
+
+    def test_stale_malformed_and_low_disk(self):
+        for sample in ({"kind": "wifi", "at": 909}, {"kind": "wired", "at": 1031}, {"kind": "wired", "at": True},
+                       {"kind": "wired", "at": 1000, "mbps": 10}, {"kind": "wifi", "at": 1000, "dbm": -75}, [], None):
+            d = m.clean_box({"v": 1, "ncpu": 8, "link": sample})
+            self.assertEqual(m.score(d, now=1000), 0)
+            self.assertEqual(m.score(d, local=True, now=1000), 8)
+            self.assertTrue(m.transfer_reason(d, {}, now=1000))
+        for pressure in ({"disk_free": 14.9}, {"disk_free_b": 3 << 30}, {"disk_total_b": 100 << 30, "disk_free_b": 10 << 30}):
+            self.assertEqual(m.score({"ncpu": 24, **pressure}), 0)
+        self.assertEqual(m.score({"ncpu": 24, "psi_io": 50}), 12)
+        stalled = m.clean_box({"v": 1, "ncpu": 24, "psi_io_full": 25})
+        self.assertEqual(m.score(stalled), 0)
+        self.assertTrue(m.transfer_reason(stalled, {}))
+        self.assertFalse(m.transfer_reason(stalled, {}, bulk=False))
+        self.assertIsNone(m.clean_box({"v": 1, "psi_io_full": 101}))
+        for value in (True, -1, float("inf"), float("nan"), "20"):
+            self.assertIsNone(m.clean_box({"v": 1, "disk_free_b": value}))
+
+    def test_shards_and_ties_do_not_depend_on_response_order(self):
+        rows = [row("oakbox", 8), row("elmbox", 8), row("here", 1)]
+        for order in (rows, rows[::-1], rows[1:] + rows[:1]):
+            self.assertEqual(m.pick(order, "here"), "elmbox")
+            self.assertEqual(m.plan_shards(3, order, "here"), [(0, "elmbox"), (1, "elmbox"), (2, "oakbox")])
 
 
 class PersonHere(unittest.TestCase):
@@ -142,20 +236,26 @@ class Identity(unittest.TestCase):
         self.assertEqual(m.ssh_dest("mt", "100.64.0.12", "ada", self.home, lambda n: ""), "ada@100.64.0.12")
 
 
-def run_script(script, home, close_after=None):
-    """Run a generated remote script with local sh, stdin held open like ssh does (closing it = interrupt)."""
-    p = subprocess.Popen(["sh", "-c", script], env={"HOME": home, "PATH": "/usr/bin:/bin"},
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if close_after is not None:
-        import time
-        time.sleep(close_after)
-        p.stdin.close()
-    out = p.stdout.read()
-    rc = p.wait(20)
-    p.stdout.close()
-    if not p.stdin.closed:
-        p.stdin.close()
-    return rc, out
+def run_script(script, home, *, disconnect=None):
+    """Keep the local equivalent of the SSH pipe open until the requested phase."""
+    with subprocess.Popen(["sh", "-c", script], env={"HOME": home, "PATH": "/usr/bin:/bin"},
+                          stdin=subprocess.DEVNULL if disconnect == "early" else subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        if disconnect == "ready":
+            if not select.select([p.stdout], [], [], 10)[0] or p.stdout.readline() != b"ready\n":
+                raise AssertionError("remote command never started")
+            p.stdin.close()
+        try:
+            rc = p.wait(10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            raise
+        if disconnect:
+            closed = select.poll()
+            closed.register(p.stdout, select.POLLHUP)
+            if not closed.poll(2000):
+                raise AssertionError("a remote child still holds the output pipe")
+        return rc, p.stdout.read()
 
 
 class SyncAndScript(unittest.TestCase):
@@ -191,7 +291,7 @@ class SyncAndScript(unittest.TestCase):
                 self.assertEqual(f.read(), text)
 
     def test_prep_key_changes_with_lockfile(self):
-        d = tempfile.mkdtemp()
+        d = self.enterContext(tempfile.TemporaryDirectory())
         k0 = m.prep_key(d, "npm ci")
         with open(os.path.join(d, "package-lock.json"), "w") as f:
             f.write("{}")
@@ -202,7 +302,7 @@ class SyncAndScript(unittest.TestCase):
 
     def test_remote_script_runs_and_returns_exit_code(self):
         """Run the generated script with a local sh, a fake HOME as the 'remote' home."""
-        home = tempfile.mkdtemp()
+        home = self.enterContext(tempfile.TemporaryDirectory())
         os.makedirs(os.path.join(home, "rel", "sub"))
         s = m.remote_script("rel", "sub", ["sh", "-c", 'echo "$BOX_SHARD:$(basename $PWD)"; exit 3'],
                             {"BOX_SHARD": 2}, prep="touch prepped", key="k1")
@@ -218,17 +318,23 @@ class SyncAndScript(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(home, "rel", "sub", "prepped")), "prep re-ran with same key")
 
     def test_remote_script_missing_folder(self):
-        self.assertEqual(run_script(m.remote_script("nope", ".", ["true"]), tempfile.mkdtemp())[0], 97)
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(run_script(m.remote_script("nope", ".", ["true"]), home)[0], 97)
 
     def test_closing_stdin_kills_the_remote_job(self):
-        home = tempfile.mkdtemp()
-        os.makedirs(os.path.join(home, "rel"))
-        import time
-        t = time.time()
-        rc, _ = run_script(m.remote_script("rel", ".", ["sleep", "30"]), home, close_after=0.5)
-        self.assertNotEqual(rc, 0)
-        self.assertLess(time.time() - t, 10)
-
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home, "rel")
+            root.mkdir()
+            # A link already lost during shell startup must not start setup or work.
+            script = m.remote_script("rel", ".", ["touch", "ran"], prep="touch prepared", key="key")
+            self.assertEqual(run_script(script, home, disconnect="early")[0], 130)
+            self.assertEqual(list(root.iterdir()), [])
+            # Synchronize on actual command output instead of a launch-time guess.
+            wait = "echo ready; exec sleep 15"
+            for prep in (False, True):
+                script = m.remote_script("rel", ".", ["sh", "-c", wait], prep=wait if prep else "", key="key")
+                self.assertEqual(run_script(script, home, disconnect="ready")[0], 130)
+                self.assertFalse(Path(home, "rel.prep").exists())
 
 
 class PeerAnswers(unittest.TestCase):

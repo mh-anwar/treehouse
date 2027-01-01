@@ -874,9 +874,16 @@ def portal_result(res, btn, base=""):
         busy = view == "request-update"  # the update has only started; a check mark would claim it's done
         return notice(e(sb.printable(msg)[:300]), "busy" if busy else "ok")
     if res.get("invite_message") is not None and res.get("ok"):
+        link = safe_url(res.get("invite_link"), ("https://",))
+        email = e(res.get("invite_email") or "")
+        hint = f"Ask them to sign in with <b>{email}</b>." if email else "Send your friend this sign-in link."
+        address = f'<p>{hint}</p><p><code><output id="invite-link">{e(link)}</output></code></p>' if link else ""
+        copy = '<button type="button" class="sm" data-copy="invite-link">Copy link</button>' if link else ""
         return (f"<div class='card'><h3>Invite ready{(' for ' + e(res['invite_user'])) if res.get('invite_user') else ''}"
-                f"</h3><p>Send them this:</p><pre style='white-space:pre-wrap;user-select:all'>"
-                f"{e(str(res['invite_message']))}</pre></div>")
+                f'</h3>{address}<div class="acts">{copy}'
+                '<button type="button" class="sm secondary" data-copy="invite-message">Copy message</button></div>'
+                f'<details class="byhand"{"" if link else " open"}><summary>Preview message</summary>'
+                f'<p><output id="invite-message">{e(str(res["invite_message"]))}</output></p></details></div>')
     if res.get("pair_url"):
         return f"""<div class="card"><h3>Your T3 is ready</h3>
 <p><a class="btn" href="{e(safe_url(res['pair_url']))}" target="_blank" rel="noopener">Open T3</a></p>
@@ -932,6 +939,11 @@ def landing(email=None):
 <p><a class="btn secondary" href="/cdn-cgi/access/logout">Sign in with a different email</a></p></div>""", gate=True, member=False)
 
 
+def invite_form_token(tok, email):
+    # A second submit may arrive after the invite record is gone, even from a different sign-in.
+    return token_for("gate", f"invite:{sb.token_hash(tok)}:{email}")
+
+
 def invite_page(tok, err=None, form=None, email=None):
     e = html.escape
     form = form or {}
@@ -939,25 +951,28 @@ def invite_page(tok, err=None, form=None, email=None):
     if not inv:
         return page("Invite", """<div class="box"><h1>This invite link doesn't work</h1>
 <p>It was already used or it has expired. Ask your friend for a new one.</p></div>""", gate=True, member=False)
-    if str(inv.get("email") or "").lower() != (email or ""):
+    if not email or str(inv.get("email") or "").lower() != email:
         return page("Invite", f"""<div class="box"><h1>This invite is for a different email</h1>
 <p>You're signed in as <b>{e(email or '?')}</b>, but this invite was made for another address.
 Sign out and sign in with the email your friend invited, or ask the friend who invited you for an invite for
 this one.</p><p><a class="btn secondary" href="/cdn-cgi/access/logout">Sign in with a different email</a></p></div>""",
                 gate=True, member=False)
-    ftok = token_for("gate", "invite:" + sb.token_hash(tok))
-    email_field = f"<p class='mut'>Signed in as <b>{e(email)}</b>. That's your login from now on.</p>"
+    ftok = invite_form_token(tok, email)
     return page("Join", f"""<div class="box"><h1>Join {e(BRAND)} on {e(here_name())}</h1>
-<p>Your friend invited you. Pick a username and you're in. No app to install, this works on a phone too.</p>
-{f'<p class="err">{e(err)}</p>' if err else ''}
+<p>Signed in as <b>{e(email)}</b>. This is the email you'll use to come back.</p>
+<p>We'll choose a free username for you. Your dashboard opens next.</p>
+{f'<p role="alert" class="err">{e(plain_error(err))}</p>' if err else ''}
 <form method="post" action="/i/{e(tok)}"><input type="hidden" name="token" value="{ftok}">
-<label for="jn-user">Username (3–16 lowercase letters or digits)</label>
-<input id="jn-user" name="username" value="{e(form.get('username', ''))}" pattern="[a-z][a-z0-9]{{2,15}}" required
+<details class="byhand" open>
+<summary>Choose a username instead</summary>
+<label for="jn-user">Username (optional)</label>
+<input id="jn-user" name="username" value="{e(form.get('username', ''))}" pattern="[a-z][a-z0-9]{{2,15}}"
+ aria-describedby="jn-rule" maxlength="16"
  autocomplete="off" autocapitalize="none" spellcheck="false">
-{email_field}
+<p class="sub" id="jn-rule">Use 3–16 lowercase letters or digits, starting with a letter.</p></details>
 <button type="submit">Create my account</button></form>
 <h2>What you get</h2><ul>
-<li>Your own T3: a chat app where you talk to an AI agent (Claude, ChatGPT or Gemini) and it builds things for you. It uses your own AI account.</li>
+<li>Your own T3 workspace. Sign in to your own AI account to start working with an agent.</li>
 <li>{e(limits_text())}</li>
 <li>{e(archive_text())}</li>
 </ul></div>""", gate=True, member=False)

@@ -32,6 +32,7 @@ import socket
 import selectors
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -53,14 +54,17 @@ PKG_WAIT_MAX = 3600      # a package install still running when the agents' wait
 
 
 def du(path):
+    """Only a successful, complete summary is evidence, including a genuine zero."""
     try:
-        r = subprocess.run(["du", "-sx", "--block-size=1", path], capture_output=True, text=True, timeout=600)
-    except subprocess.TimeoutExpired:  # a hung filesystem must not stall the whole cleanup run
+        r = subprocess.run(["du", "-sx", "--block-size=1", "--", path], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    try:
-        return int(r.stdout.split()[0])
-    except (IndexError, ValueError):
+    # du can emit a numeric subtotal even when it could not read part of the home.
+    if r.returncode:
         return None
+    match = re.fullmatch(rb"([0-9]{1,20})\t" + re.escape(os.fsencode(path)) + rb"\n", r.stdout)
+    return int(match[1]) if match else None
 
 
 def user_pass(pw, plan, cmd="_pass", check=None, prefix=(), timeout=PASS_TIMEOUT):
@@ -692,7 +696,6 @@ def cmd_run(cfg, a):
     free_pct = 100 * box["disk_free"] / box["disk_total"]
     low = sb.disk_low(cfg, box["disk_total"], box["disk_free"])
     critical = free_pct < float(cfg["DISK_CRITICAL_FREE_PCT"])
-    scale = 0.5 if low else 1.0
     grace = 0 if critical else sb.cfg_int(cfg, "OVER_BUDGET_GRACE_HOURS") * 3600
     if low:
         sb.log_event("disk_pressure", None, free_pct=round(free_pct, 1), critical=critical)
@@ -707,36 +710,59 @@ def cmd_run(cfg, a):
             pw = pwd.getpwnam(name)
             lim = sb.user_limits(cfg, rec)
             budget = int(float(lim["DISK_BUDGET_GB"]) * (1 << 30))
-            used = du(pw.pw_dir) or 0
+            used = du(pw.pw_dir)
             st = state.setdefault(name, {})
-            over = used > budget
-            if over and not st.get("over_since"):
+            over = used > budget if used is not None else None
+            if used is None:
+                # A failed scan neither starts nor ends an existing grace period.
+                if not a.dry_run:
+                    sb.log_event("janitor_error", name, error="DiskUsageUnavailable")
+            elif over and not st.get("over_since"):
                 st["over_since"] = now
                 sb.log_event("over_budget", name, used=used, budget=budget)
             elif not over:
                 st.pop("over_since", None)
             deadline = st["over_since"] + grace if over else None
+            previous = prev.get("users", {}).get(name) or {}
+            quota = {
+                "disk": used if used is not None else previous.get("disk"),
+                "disk_stale": used is None,
+                "disk_measured": int(time.time()) if used is not None else previous.get("disk_measured"),
+                "budget": budget, "over": over, "over_deadline": deadline,
+            }
+            # An unrelated cleanup failure must not discard the last reading either.
+            usage_out["users"][name] = {**previous, **quota, "freed": 0}
             plan = {
-                "usage": used, "budget": budget, "over": over, "over_deadline": deadline,
+                # The account pass independently compares usage and budget. Send
+                # neither on failure. TTLs and live machine pressure still apply.
+                "usage": used, "budget": budget if used is not None else None,
+                "over": over, "over_deadline": deadline,
                 "over_budget_delete": bool(over and now >= deadline),
-                "force_caches": critical,
-                "project_ttl_days": sb.cfg_int(cfg, "PROJECT_TTL_DAYS") * scale,
-                "cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS") * scale,
+                # du may have taken minutes. Check current stalls before walking
+                # projects again for optional status details. Never defer twice.
+                "defer_project_details": (not a.user and not a.dry_run and not st.get("details_deferred")
+                                          and sb.read_psi("io", include_recent=True).get("full", 0) >= 25),
+                "project_ttl_days": sb.cfg_int(cfg, "PROJECT_TTL_DAYS"),
+                **cache_plan(cfg, low or critical, over),
                 "tmp_ttl_days": tmp_ttl_days(cfg, low),
                 "warn_days": sb.cfg_int(cfg, "WARN_DAYS"),
                 "archive_days": sb.cfg_int(cfg, "ARCHIVE_DAYS"),
-                "worktree_idle_days": int(cfg.get("WORKTREE_IDLE_DAYS", "7") or 0) * scale,
+                "worktree_idle_days": int(cfg.get("WORKTREE_IDLE_DAYS", "7") or 0),
                 "dry_run": a.dry_run, "box": box,
             }
             rep = user_pass(pw, plan)
+            if plan["defer_project_details"] and any(p.get("details_deferred") for p in rep["projects"]):
+                st["details_deferred"] = True
+            else:
+                st.pop("details_deferred", None)
             for d in rep.get("archived", []):
                 if a.dry_run:
                     print(f"{name}: would archive {sb.human(d['bytes']):>8} ~/{sb.printable(d['name'])}")
                 else:
                     sb.log_event("archived", name, project=d["name"], bytes=d["bytes"])
             archive_warning(cfg, name, rec, st, rep["projects"], a.dry_run)
-            if rep["freed"]:
-                used = max(0, used - rep["freed"]) if not a.dry_run else used
+            if rep["freed"] and used is not None and not a.dry_run:
+                quota["disk"] = max(0, used - rep["freed"])
             for d in rep["deleted"]:
                 if a.dry_run:
                     print(f"{name}: would delete {sb.human(d['bytes']):>8} {sb.printable(d['path'])}  "
@@ -744,8 +770,7 @@ def cmd_run(cfg, a):
                 elif d["bytes"] > 50 << 20 or "project" in d["reason"]:
                     sb.log_event("deleted", name, path=d["path"], bytes=d["bytes"], reason=d["reason"])
             usage_out["users"][name] = {
-                "disk": used, "budget": budget, "over": over, "over_deadline": deadline,
-                "projects": len(rep["projects"]),
+                **quota, "projects": len(rep["projects"]),
                 "pending_deletions": [p["name"] for p in rep["projects"] if p.get("delete_on")],
                 # the same with the day each moves to the archive, for the dashboard's "Keep it" (newer pages)
                 "pending": [{"name": p["name"], "on": p["delete_on"]} for p in rep["projects"] if p.get("delete_on")],
@@ -756,7 +781,7 @@ def cmd_run(cfg, a):
             # events.jsonl is world-readable: keep the friend-controlled error text in the journal only
             sb.log_event("janitor_error", name, error=type(e).__name__)
             print(f"{name}: error: {str(e)[-1000:]!r}", file=sys.stderr)
-    owner_cache_passes(cfg, users, a, low)
+    owner_cache_passes(cfg, users, a, low or critical)
     if low:
         low_disk_copies(cfg, a)
     if not a.dry_run:
@@ -778,14 +803,18 @@ def tmp_ttl_days(cfg, low):
     return min(days, TMP_LOW_DAYS) if low else days
 
 
+def cache_plan(cfg, low, over=False):
+    return {"disk_pressure": bool(low or over), "cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS")}
+
+
 def owner_cache_passes(cfg, users, a, low):
     """The owner accounts get no budget and no project archiving, but caches nothing has used for
-    CACHE_TTL_DAYS (and what uv/pnpm can prune) still go: they otherwise grow without end."""
+    CACHE_TTL_DAYS still apply."""
     names = set(sb.admin_users(cfg))
     owner = sb.owner_account(cfg)
     if owner:
         names.add(owner.pw_name)
-    plan = {"cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS"), "tmp_ttl_days": tmp_ttl_days(cfg, low),
+    plan = {**cache_plan(cfg, low), "tmp_ttl_days": tmp_ttl_days(cfg, low),
             "dry_run": a.dry_run}
     for name in sorted(names - set(users)):
         if a.user and name != a.user:
@@ -1296,7 +1325,7 @@ def link_pass(cfg, users, now=None):
 
 # ---------- sweep (every 2 minutes): the smart janitor (rules in lib/sbsweep.py) ----------
 # Root reads /proc, the cgroup tree and a few files in each home (never through a link), applies the rules and
-# writes what it found: each account's own report (USER_STATE/<user>/janitor.json, 0640 root:<their group>, read
+# writes what it found: each account's own report (USER_STATE/<user>/janitor.json, root-owned, read
 # by `box janitor` and the dashboard) and a machine-wide summary with counts only (janitor/summary.json, 0644).
 # It acts only with JANITOR_MODE=act, never in hackathon mode, and only on items whose waiting time is over, after
 # reading everything again right before: a scope is stopped AS ITS ACCOUNT (systemctl --user stop), a job
@@ -1377,20 +1406,37 @@ def sweep_containers(procs, uid, home):
     return out
 
 
-def sweep_one(cfg, sc, uid, pw, procs, state, now, ctx):
+def sweep_identity(pw):
+    """A recycled uid or changed home must never inherit waiting times or another user's log."""
+    return [pw.pw_uid, pw.pw_name, pw.pw_gid, pw.pw_dir]
+
+
+def sweep_one(cfg, sc, uid, pw, procs, state, now, ctx, index=None):
     """(items, new state) for one account from an already-read census."""
     import sbcheckq
     import sbdbidle
     import sbsweep
+    keep = sbdbidle.keep_list(pw.pw_dir, uid, strict=True)
+    if keep is None:
+        return [], {}  # no action without knowing what this account asked to keep
     containers = sweep_containers(procs, uid, pw.pw_dir)
     for c in containers:
         if c["labels"].get("treehouse.job") == "1":
             ctx["clients"][uid, c["cid"]] = c["labels"].get("treehouse.client", "")
-    return sbsweep.account_pass(
+    items, new = sbsweep.account_pass(
         uid, pw.pw_dir, procs, state, now, sc, sweep_t3(procs, uid, pw.pw_dir, ctx["boot"]),
-        sbdbidle.keep_list(pw.pw_dir, uid), ctx["tcp"], ctx["host_ns"],
-        containers=containers, alive=proc_alive, classify=sbcheckq.classify,
-        boot=ctx["boot"], deleted=ctx["deleted"])
+        keep, ctx["tcp"], ctx["host_ns"], containers=containers, alive=proc_alive, classify=sbcheckq.classify,
+        boot=ctx["boot"], deleted=ctx["deleted"], index=index)
+    if ctx.get("advice") is not None:
+        try:
+            records = sbsweep.service_advice(uid, pw.pw_dir, procs, containers, keep, state.get("services") or {},
+                                             now, sc, ctx["tcp"], ctx["host_ns"], ctx["boot"])
+            if records:
+                new["services"] = records
+                ctx["advice"][uid] = [r["advice"] for r in records.values() if "advice" in r][:60]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"{pw.pw_name}: idle service check unavailable: {type(e).__name__}", file=sys.stderr)
+    return items, new
 
 
 def sweep_act(cfg, sc, it, pw, state, now, ctx):
@@ -1398,11 +1444,17 @@ def sweep_act(cfg, sc, it, pw, state, now, ctx):
     import sbdbidle
     import sbsweep
     uid = pw.pw_uid
+    try:
+        current = pwd.getpwnam(pw.pw_name)
+    except (KeyError, OSError):
+        return False, "account unavailable; left alone"
+    if sweep_identity(current) != sweep_identity(pw):
+        return False, "account changed; left alone"
     if it["rule"] in ("leftover", "leftover-server"):
         if not sbagents_scope_ok(it.get("unit")):
             return False, "not an agent-session scope"
         fresh = sbsweep.read_procs({uid})
-        ctx2 = dict(ctx, tcp=sbsweep.tcp_table(), deleted=False)
+        ctx2 = dict(ctx, tcp=sbsweep.tcp_snapshot(), deleted=False, advice=None)
         # judged again against the previous pass (the same interval, fresh readings)
         items, _ = sweep_one(cfg, sc, uid, pw, fresh, (ctx.get("prev") or {}).get(str(uid)) or {}, now, ctx2)
         again = next((x for x in items if x["id"] == it["id"]), None)
@@ -1427,6 +1479,9 @@ def sweep_act(cfg, sc, it, pw, state, now, ctx):
             return False, "its Docker can't be reached"
         fresh = sbsweep.read_procs({uid})
         cs = [c for c in sweep_containers(fresh, uid, pw.pw_dir) if c["cid"] == cid]
+        keep = sbdbidle.keep_list(pw.pw_dir, uid, strict=True)
+        if keep is None or (cs and sbsweep.keep_match(keep, cs[0]["name"])):
+            return False, "keep list changed or unavailable; left alone"
         prev = ((ctx.get("prev") or {}).get(str(uid)) or {}).get("jobs", {}).get(cid) or {}
         again = sbsweep.decide_job(cs[0], prev, now, sc, proc_alive, ctx["boot"])[0] if cs else None
         if not again or not sbsweep.ready(again, now):
@@ -1476,36 +1531,49 @@ def cmd_sweep(cfg, a):
     a.dry_run = a.dry_run or bool(a.state)
     state_path = a.state or SWEEP_STATE   # --state: a dry run that keeps its own waiting times (read-only trials)
     state = sb.read_json(state_path, {}) or {}
-    if not isinstance(state, dict) or state.get("boot") != bid:  # a new boot: every waiting time starts over
+    if not bid or not isinstance(state, dict) or state.get("boot") != bid:  # a new boot: every waiting time starts over
         state = {"boot": bid, "accounts": {}, "nudged": {}, "deleted_ts": 0}
     state["nudged"] = {k: v for k, v in (state.get("nudged") or {}).items()   # reminders older than a day: forgotten
                        if isinstance(v, (int, float)) and now - v < 86400}
-    found = {}
-    if sc["mode"] != "off":
-        procs = sbsweep.read_procs(set(accts))
-        ctx = {"clients": {}, "tcp": sbsweep.tcp_table(), "host_ns": sbsweep.netns(1), "boot": sbsweep.boot_time(),
+    found, advice = {}, {}
+    if sc["mode"] == "off":
+        state["accounts"] = {}
+    else:
+        everyone = sbsweep.read_procs(set(accts))
+        index = sbsweep.ProcessIndex(everyone)
+        ctx = {"clients": {}, "advice": advice, "tcp": sbsweep.tcp_snapshot(), "host_ns": sbsweep.netns(1),
+               "boot": sbsweep.boot_time(),
                "deleted": now - float(state.get("deleted_ts") or 0) >= SWEEP_DELETED_EVERY}
         if ctx["deleted"]:
             state["deleted_ts"] = now
-        ctx["prev"] = dict(state.get("accounts") or {})
+        ctx["prev"] = {}
         new_accounts = {}
         for uid, pw in accts.items():
+            procs = index.by_uid.get(uid)
+            if not procs:
+                continue  # no scopes or containers, discard any old waiting times
+            identity = sweep_identity(pw)
+            prev = (state.get("accounts") or {}).get(str(uid)) or {}
+            if not isinstance(prev, dict) or prev.get("identity") != identity:
+                prev = {}
+            ctx["prev"][str(uid)] = prev
             try:
-                items, new = sweep_one(cfg, sc, uid, pw, procs, (state.get("accounts") or {}).get(str(uid)) or {},
-                                       now, ctx)
+                items, new = sweep_one(cfg, sc, uid, pw, procs, prev, now, ctx, index)
             except Exception as e:  # noqa: BLE001 - one account's trouble never stops the others
                 print(f"{pw.pw_name}: sweep error: {e!r}", file=sys.stderr)
-                items, new = [], (state.get("accounts") or {}).get(str(uid)) or {}
-            new_accounts[str(uid)] = new
-            found[uid] = items
-        if not ctx["deleted"]:  # keep the last deleted-files findings between their looks
-            for uid, items in found.items():
-                old = (sb.read_json(os.path.join(sb.USER_STATE, accts[uid].pw_name, "janitor.json"), {}) or {})
+                continue  # an incomplete observation restarts this account's waiting times
+            if not ctx["deleted"] and prev.get("deleted"):
+                old = sb.read_json(os.path.join(sb.USER_STATE, pw.pw_name, "janitor.json"), {}) or {}
                 kept = old.get("_deleted") if isinstance(old, dict) else None
                 items += [dict(x, _kept=True) for x in kept or [] if isinstance(x, dict) and isinstance(x.get("id"), str)
                           and x.get("rule") == "deleted-open" and x.get("verdict") == "flag"]
+            if any(it["rule"] == "deleted-open" for it in items):
+                new["deleted"] = True
+            if any(new.values()):
+                new_accounts[str(uid)] = dict(new, identity=identity)
+            found[uid] = items
         state["accounts"] = new_accounts
-    act = sc["mode"] == "act" and not sc["hackathon"] and not a.dry_run
+    act = bool(bid) and sc["mode"] == "act" and not sc["hackathon"] and not a.dry_run
     log = read_sweep_log(now)
     acts = 0
     for uid, items in found.items():
@@ -1526,7 +1594,8 @@ def cmd_sweep(cfg, a):
                 done, what = False, f"error: {e!r}"[:300]
             if not what:
                 continue
-            rec = {"ts": int(now), "user": pw.pw_name, "rule": it["rule"], "id": it["id"], "done": done,
+            rec = {"ts": int(now), "user": pw.pw_name, "identity": sweep_identity(pw),
+                   "rule": it["rule"], "id": it["id"], "done": done,
                    "result": what, "what": it["what"], "mem": int(it.get("mem") or 0)}
             log.append(rec)
             sweep_log_append(rec)   # at once: a pass killed later (its time limit) still has the record
@@ -1551,16 +1620,16 @@ def cmd_sweep(cfg, a):
     if sc["mode"] != "off":
         try:
             import sbstewards
-            jobs = sbstewards.job_snapshot(accts, procs, ctx["clients"])
-            state["stewards"] = sbstewards.measure(state.get("stewards", {}), procs, *sbstewards.counters(accts),
+            jobs = sbstewards.job_snapshot(accts, everyone, ctx["clients"])
+            state["stewards"] = sbstewards.measure(state.get("stewards", {}), everyone, *sbstewards.counters(accts),
                                                    int(now), jobs)
             owner = sb.owner_account(cfg) if state["stewards"]["active"] else None
-            sbstewards.publish(accts, owner, state["stewards"], procs, ctx["tcp"], ctx["host_ns"])
+            sbstewards.publish(accts, owner, state["stewards"], everyone, ctx["tcp"], ctx["host_ns"])
         except Exception as e:  # noqa: BLE001 - a missing counter must never interrupt the janitor
             print(f"service waste report: {e!r}", file=sys.stderr)
     sb.write_json(SWEEP_STATE, state, mode=0o600)
     try:
-        sweep_publish(sc, accts, found, log, now)
+        sweep_publish(sc, accts, found, log, now, advice)
     except Exception as e:  # noqa: BLE001 - the reports are best effort; state and log are already safe
         print(f"sweep reports: {e!r}", file=sys.stderr)
     try:  # trim: the last week, at most 2000 lines
@@ -1572,12 +1641,32 @@ def cmd_sweep(cfg, a):
         print(f"sweep log: {e!r}", file=sys.stderr)
 
 
-def sweep_publish(sc, accts, found, log, now):
-    """Each account's report (0640 root:<group>) and the machine-wide summary (counts only, 0644)."""
+def sweep_grant_read(path, pw):
+    """The report starts root-only. Grant the current account read access without trusting a shared group."""
+    # Linux posix_acl_xattr v2, equivalent to setfacl --set u::rw-,u:UID:r--,g::---,m::r--,o::---
+    # without a subprocess per account. The mask supplies the group mode bits, but no group gets access.
+    nobody = 0xffffffff
+    entries = ((1, 6, nobody), (2, 4, pw.pw_uid), (4, 0, nobody), (16, 4, nobody), (32, 0, nobody))
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    # Pin the inode before rechecking the account, so a replacement never inherits this grant.
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f:
+        try:
+            if pwd.getpwnam(pw.pw_name) == pw:
+                os.setxattr(f.fileno(), "system.posix_acl_access", acl)
+        except KeyError:
+            pass  # the account disappeared
+
+
+def sweep_publish(sc, accts, found, log, now, advice):
+    """Each account's private report and the machine-wide summary (counts only, 0644)."""
+    import sbmsg
     import sbsweep
     summary = {"ts": int(now), "mode": sc["mode"], "hackathon": sc["hackathon"], "accounts": {},
                "done_24h": 0, "freed_24h": 0}
+    owners = sbmsg.primary_owners()
+    by_name = {}
     for r in log:
+        by_name.setdefault(r.get("user"), []).append(r)
         if r.get("done") and now - r["ts"] < 86400:
             summary["done_24h"] += 1
             summary["freed_24h"] += int(r.get("mem") or 0)
@@ -1587,12 +1676,26 @@ def sweep_publish(sc, accts, found, log, now):
                "items": [sbsweep.public_item(it, now) for it in items],
                "_deleted": [it for it in items if it["rule"] == "deleted-open"],
                "done": [{k: r[k] for k in ("ts", "rule", "done", "result", "what", "mem") if k in r}
-                        for r in log if r.get("user") == pw.pw_name][-50:]}
+                        for r in by_name.get(pw.pw_name, ()) if r.get("identity") == sweep_identity(pw)][-50:]}
         d = os.path.join(sb.USER_STATE, pw.pw_name)
         try:
             os.makedirs(d, mode=0o755, exist_ok=True)
             if not os.path.islink(d):
-                sb.write_json(os.path.join(d, "janitor.json"), rep, mode=0o640, owner=(0, pw.pw_gid))
+                # Only publish service advice to verified private groups.
+                private = sbmsg.private_gid(pw.pw_name, owners=owners, expected=pw) == pw.pw_gid
+                path = os.path.join(d, "service-idle.json")
+                if private and advice.get(uid):
+                    sb.write_json(path, {"version": 1, "generatedAt": int(now), "items": advice[uid]},
+                                  mode=0o640, owner=(0, pw.pw_gid))
+                elif os.path.lexists(path):
+                    os.unlink(path)  # retire stale advice once, never rewrite an empty snapshot
+                report = os.path.join(d, "janitor.json")
+                sb.write_json(report, rep, mode=0o640 if private else 0o600,
+                              owner=(0, pw.pw_gid if private else 0))
+                if not private:
+                    # Root reuses deleted-open findings from this file. Keep it root-owned even when
+                    # ACLs are unavailable, in which case the caller reports that it can't read it.
+                    sweep_grant_read(report, pw)
         except OSError as e:
             print(f"{pw.pw_name}: janitor report: {e!r}", file=sys.stderr)
         if items:

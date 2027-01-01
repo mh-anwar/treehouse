@@ -36,6 +36,7 @@ import sbrouterusage
 
 JOURNAL_REL = os.path.join(".sharedbox", "router-moves.jsonl")
 REPORTS_REL = os.path.join(".sharedbox", "router-reports.json")
+NO_RESET_S = 3600          # start an unknown limit at the refusal, not when the router next wakes
 SHORT_LIMIT_S = 20 * 60    # limits under 20 min are left to T3's own retry
 GRACE_S = 120              # 2 min grace before acting on a long usage limit
 RETRY_GUARD_S = 120        # if T3's retry is due within 2 min, leave it to T3
@@ -66,7 +67,7 @@ def _iso_ts(v):
         return 0.0
 
 
-def classify_failure(failure, now, driver=""):
+def classify_failure(failure, now, driver="", failed_at=0):
     """Classify a T3 error item's `failure` dict.
 
     Returns {"action": "wait_t3"|"long_limit"|"dead_account"|"ignore", "status": int,
@@ -90,15 +91,21 @@ def classify_failure(failure, now, driver=""):
                 or code in ("api_error_429", "usagelimitexceeded", "resource_exhausted", "quota_exceeded", "model_quota_exceeded")
                 or any(p in mlow for p in QUOTA_PHRASES))
     if is_quota:
-        if reset_at > now and (reset_at - now) < SHORT_LIMIT_S:
-            return {"action": "wait_t3", "status": 429, "reset_at": reset_at, "scope": scope,
-                    "reason": "short usage limit"}
         # Transient RPM/TPM 429 with no reset timestamp and no explicit quota exhaustion phrase: let T3 retry first
         if reset_at == 0 and cls != "usage_limit" and not any(p in mlow for p in QUOTA_PHRASES):
             return {"action": "wait_t3", "status": 429, "reset_at": 0, "scope": scope,
                     "reason": "transient rate limit"}
+        inferred = not reset_at and bool(failed_at)
+        if inferred:
+            reset_at = int(failed_at + NO_RESET_S)
+        if reset_at and reset_at <= now:
+            return {"action": "ignore", "status": 429, "reset_at": reset_at, "scope": scope,
+                    "reason": "usage limit already expired"}
+        if reset_at and reset_at - now < SHORT_LIMIT_S:
+            return {"action": "wait_t3", "status": 429, "reset_at": reset_at, "scope": scope,
+                    "reason": "short usage limit"}
         return {"action": "long_limit", "status": 429, "reset_at": reset_at, "scope": scope,
-                "reason": msg[:160] or "usage limit reached"}
+                "inferred_reset": inferred, "reason": msg[:160] or "usage limit reached"}
 
     if "401" in code or "402" in code or ("403" in code and any(p in mlow for p in DEAD_PHRASES)) or (
             cls == "provider_error" and any(p in mlow for p in DEAD_PHRASES)):
@@ -246,7 +253,7 @@ def scan_failed_threads(home, now=None):
         rows = con.execute("""
             SELECT t.thread_id, t.title, t.project_id, t.interaction_mode, t.runtime_mode,
                    t.archived_at, t.deleted_at, t.payload_json,
-                   r.run_id, r.ordinal, r.status, r.completed_at, r.provider_instance_id, r.payload_json
+                   r.run_id, r.ordinal, r.status, COALESCE(r.completed_at, r.requested_at), r.provider_instance_id, r.payload_json
             FROM orchestration_v2_projection_threads t
             JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
             WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
@@ -274,7 +281,8 @@ def scan_failed_threads(home, now=None):
             err_doc = json.loads(err_row[0]) if err_row and err_row[0] else {}
             failure = err_doc.get("failure") if isinstance(err_doc, dict) else None
             prov_str = str(prov_id or rd.get("providerInstanceId") or "")
-            cls = classify_failure(failure, now, driver=("antigravity" if "antigravity" in prov_str.lower() else ""))
+            cls = classify_failure(failure, now, driver=("antigravity" if "antigravity" in prov_str.lower() else ""),
+                                   failed_at=_iso_ts(comp_at))
             if cls["action"] == "ignore":
                 continue
             proot = ""
@@ -614,6 +622,10 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
     tid, rid = item["thread_id"], item["run_id"]
     key = move_key(tid, rid)
     cls = item["classification"]
+    if cls["action"] not in ("dead_account", "long_limit"):
+        return {"action": cls["action"], "key": key}
+    if cls["action"] == "long_limit" and cls["reset_at"] and cls["reset_at"] <= now:
+        return {"action": "ignore", "key": key}
     journal = read_journal(home)
     for e in reversed(journal):
         if e.get("key") == key and e.get("state") in ("done", "dropped", "switched_only_held", "uncertain"):
@@ -796,7 +808,8 @@ def _narrow_recorded_limit(sub, item, seen):
     cls = item["classification"]
     if cls["status"] != 429:
         return False
-    until = cls["reset_at"] if cls["reset_at"] > seen else seen + 3600
+    # Older releases used the first scan as the start of an inferred one-hour window.
+    until = seen + NO_RESET_S if cls.get("inferred_reset") else cls["reset_at"]
     changed = False
     for row in (sub.get("refusal_state") or {}).get("out") or ():
         if isinstance(row, dict) and row.get("scope") == "account" and row.get("model") == item["model"] \

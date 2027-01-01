@@ -115,18 +115,22 @@ class Guard(unittest.TestCase):
 
 
 class Copies(unittest.TestCase):
-    def test_an_empty_history_never_replaces_the_copy_that_has_threads(self):
+    def test_low_space_or_empty_history_preserves_the_last_good_copy(self):
+        space = self.enterContext(mock.patch.object(auto, "free_total", return_value=(80 << 30, 100 << 30)))
         with tempfile.TemporaryDirectory() as d:
             src, dst = os.path.join(d, "live", "db"), os.path.join(d, "copy", "db")
             history(src, 40)
             os.makedirs(os.path.dirname(dst))
             self.assertEqual(auto.copy_db(src, dst), 0)
             os.unlink(src)
-            history(src, 0)
-            os.utime(src, (os.stat(dst).st_mtime + 60,) * 2)
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(auto.copy_db(src, dst), 1)
-            self.assertEqual(guard.threads(dst), 40)
+            for threads, free in [(41, 0), (0, 80 << 30)]:
+                history(src, threads)
+                os.utime(src, (os.stat(dst).st_mtime + 60,) * 2)
+                space.return_value = (free, 100 << 30)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(auto.copy_db(src, dst), 1)
+                self.assertEqual(guard.threads(dst), 40)
+                os.unlink(src)
 
     def test_a_history_that_is_gone_keeps_its_copy(self):
         with tempfile.TemporaryDirectory() as d:

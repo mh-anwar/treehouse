@@ -105,6 +105,7 @@ class Clients(unittest.TestCase):
 
 class DbWork(unittest.TestCase):
     def setUp(self):
+        self.pressure = self.enterContext(mock.patch.object(sb, "read_psi", return_value={}))
         self.now = time.time()
         self.db = os.path.join(tempfile.mkdtemp(dir=TMP), "statev2.sqlite")
         self.con = make_db(self.db, self.now)
@@ -159,6 +160,16 @@ class DbWork(unittest.TestCase):
     def test_quiet_fallback_keeps_timestamps(self):
         self.assertEqual(box.t3_db_work(self.db, self.now, first_busy=True),
                          box.t3_db_work(self.db, self.now))
+
+    def test_disk_pressure_defers_maintenance_before_opening_history(self):
+        self.pressure.return_value = {"full": 25}
+        with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("opened history")):
+            work, seen, _ = box.t3_db_work(self.db, self.now, first_busy=True)
+        self.assertTrue(work)
+        self.assertEqual(seen, self.now)
+        self.assertFalse(box.t3_db_work(self.db, self.now)[0])  # explicit diagnostics
+        self.pressure.return_value = {"full": 24}
+        self.assertFalse(box.t3_db_work(self.db, self.now, first_busy=True)[0])
 
     def test_slow_fallback_defers_maintenance_and_releases_snapshot(self):
         self.assertEqual(self.con.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")

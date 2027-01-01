@@ -17,6 +17,7 @@ import sbcommon as sb
 import sbcheckq
 import sbdistro
 import sbfed
+import sbnixremote
 import sbpower
 import sbrunning
 import sbuptime
@@ -67,6 +68,9 @@ def box_summary():
          "t3": "" if not t3.isdigit() else PUBLIC + "/_box/app" if PUBLIC else f"http://{ip}:{t3}"}
     # agent balancing on the other machines (lib/sbbalance.py): memory pressure, free memory and how many agents run
     d.update((k, round(b[k], 1)) for k in sb.PRESSURE)   # the other two: what an overloaded machine is short of
+    d["psi_io_full"] = b.get("psi_io_full", 0.0)
+    if sbnixremote.defer_remote_build(b["psi_io"]):
+        d["nix_defer"] = True
     d["load5"] = round(b["loadavg"][1], 2)
     d["mem_avail_b"] = b["mem_avail"]
     import sbmulti
@@ -117,8 +121,13 @@ def clean_summary(d):
         if isinstance(ppl, list) else None
     # what the balancer judges a machine by (sbmulti.score), so "most room" here is what it would say
     out.update((k, num(d.get(k), 0, 100)) for k in sb.PRESSURE)
+    out["psi_io_full"] = num(d.get("psi_io_full"), 0, 100)
     out["load5"] = num(d.get("load5"), 0, 1e5)
     out["mem_avail_b"], out["agents"] = num(d.get("mem_avail_b"), 0, 1 << 60), num(d.get("agents"), 0, 1e5)
+    import sbmulti
+    if "link" in d:
+        out["link"] = sbmulti.clean_link(d["link"])
+    out["wifi"] = d.get("wifi") is True
     out["person"], out["maintenance"] = d.get("person") is True, d.get("maintenance") is True
     ncpu = num(d.get("ncpu"), 1, 4096)
     out["ncpu"] = int(ncpu) if ncpu else None
@@ -153,9 +162,12 @@ def peer_url(ip):
 def fetch_peer(name, ip):
     data, err = None, ""
     try:
+        start = time.monotonic()
         with _OPENER.open(peer_url(ip), timeout=PEER_TIMEOUT) as r:
             body = r.read(PEER_MAX_BYTES + 1)
         data = clean_summary(json.loads(body)) if len(body) <= PEER_MAX_BYTES else None
+        if data:
+            data["reply_ms"] = round(1000 * (time.monotonic() - start))
         err = "" if data else "gave an answer this machine doesn't understand"
     except urllib.error.HTTPError as ex:
         ex.close()
@@ -420,7 +432,13 @@ def most_room(rows):
     if len(on) < 2 or not sbbalance.enabled(CFG):
         return ""
     speeds = sbmulti.speeds(CFG)
-    room, name = max((sbmulti.score(d, speeds.get(n, 1.0)), n) for n, d in on)
+    now = time.time()
+    here = next((name for name, _, local, _, _ in rows if local), "")
+    source = dict(on).get(here, {})
+    rooms = {n: sbmulti.score(d, speeds.get(n, 1.0), local=n == here, now=now)
+             if n == here or not sbmulti.transfer_reason(source, d, bulk=False, now=now) else 0 for n, d in on}
+    name = min(rooms, key=lambda n: (-rooms[n], n != here, n))
+    room = rooms[name]
     if dict(on)[name].get("level") == "busy":
         return ""
     return (f"<b>{html.escape(name)}</b> has the most room for new agent work right now." if room > 0 else

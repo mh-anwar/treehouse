@@ -34,9 +34,10 @@ CODES = {
               "Answer them with the keyboard. Nothing is erased before you type ERASE at the end.",
               "Help with the answers. For an installation without questions, make the stick with answers (docs/usb-stick.md)."),
     "TH-12": (STICK, "act", "No internet yet",
-              "Plug in a network cable. If this stick was made for a Wi-Fi network, move the computer into its reach.",
-              "The internet doesn't answer over the cable, nor over the Wi-Fi network on the stick (if it has one). A wrong Wi-Fi "
-              "password looks the same: make the stick again with the right one, or use a cable."),
+              "Plug in a network cable. If the stick has Wi-Fi details, check the signal or try another USB Wi-Fi adapter. "
+              "The installer keeps trying.",
+              "Check the router and the adapter. A wrong password looks the same. Make the stick again with the right password, "
+              "or use a cable."),
     "TH-13": (STICK, "act", "No drive to install on",
               "This computer has no built-in SATA or NVMe drive of 60 GB or more. Put one in, or check its cables.",
               "USB drives never count. A drive that is there but not listed: check the SATA mode in the firmware (AHCI, not RAID)."),
@@ -85,6 +86,10 @@ CODES = {
     "TH-27": (STICK, "wait", "Checking for a blank drive",
               "Read {percent}% of the drive. Checking the whole drive can take hours. The installer checks again before erasing.",
               "Let the check finish. A plan naming the exact drive skips this check only with permission to erase it."),
+    "TH-28": (STICK, "act", "Installed, but the USB stick may still hold your answers",
+              "Take the stick out and keep it private. The computer restarts in a minute.",
+              "The installer could not verify removal of the answers. Keep the stick private and erase it before reuse. "
+              "If it leaves your control, replace the Wi-Fi password and revoke any unused keys and codes."),
     "TH-30": (STICK, "broken", "The answers on this stick can't be used", "Make the stick again.",
               "The answers are damaged or incomplete. treehouse-stick checks them all, so make the stick again with it."),
     "TH-31": (STICK, "broken", "Tailscale didn't accept the key", "Make the stick again with a new one-time key.",

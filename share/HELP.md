@@ -41,14 +41,17 @@ Never ask for passwords or tokens in chat.
 - Projects are git repos directly in your home: `~/<name>/`. A project is **archived only when both hold**: untouched
   for {project_ttl} days (no file read or written, no process running from it, no `box serve` service pointing at it),
   and fully backed up: it has a remote, nothing uncommitted or untracked, every local branch pushed, no stash.
+  A linked worktree keeps the main checkout in place.
   Folders that aren't git repos are never archived. `box status` warns {warn} days ahead.
 - Archived = moved to `~/.sharedbox/archive/<name>-<date>/`, **restorable for {archive_days} days: `box restore NAME`**
-  (`box restore` lists them), then deleted (it's still on the remote). If the user asks where a project went, check
-  `box restore` first.
+  (`box restore` lists them). The machine checks again before deleting an archive. Local changes, unrecognized ignored files
+  or a running program keep it. If the user asks where a project went, check `box restore` first.
 - `~/services/<name>/`: code for long-running servers. `~/keep/`: must-keep files. Never auto-deleted.
-- Caches (`~/.cache`, `~/.npm`, `~/.gradle/caches`, …) unused for {cache_ttl} days are deleted. Over the disk budget,
-  caches and build outputs (`node_modules`, `target/`, `.venv`, …) go right away, then archives (oldest first).
-  A project itself is only ever archived, never deleted straight away. Unpushed work is never deleted.
+- Caches (`~/.cache`, `~/.npm`, `~/.gradle/caches`, …) unused for {cache_ttl} days are deleted.
+  When the disk runs low or your account is over budget, recognized tool caches can go after one unused day.
+  Treehouse also asks idle uv and pnpm to prune their stores. In inactive friend projects, whole ignored
+  build folders such as `node_modules/`, `.venv/` and `target/` can go after a day if tool markers identify
+  them. Local databases and environment files keep them. Over budget, older archives can go early.
 - `/tmp` files older than {tmp_ttl} days are deleted (after 1 day while the disk is low).{scratch_note}
 - Once a week caches that rebuild themselves are cleared too (`box help clean`).
 - Paths from the user's computer (`~/Downloads`, `C:\...`) don't exist here and the clipboard isn't shared. To hand
@@ -69,8 +72,9 @@ Never touched: Docker volumes (database data), running containers, images in use
 repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now (npm, go, pip, chrome, ...) waits for next week.
 - One exception: the git worktrees agents leave behind (`<repo>/.claude/worktrees/`, `~/.t3/worktrees/`,
   `~/.codex/worktrees/`). One goes only when nothing in it exists anywhere else: nothing running in it, no changed or
-  new files, ignored files only build output or copies of the main checkout's (`.env` and the like keep it), every
-  commit on a remote, unused for a week (a T3 worktree: its thread unused for 30 days). Its branch stays.
+  new files, ignored files only if rebuildable or identical to copies in the main checkout, every commit on a remote and
+  unused for a week by default. A registered server keeps it. A T3 worktree stays if the thread was used in
+  the last 30 days or the machine can't read the thread list. Its branch stays.
   `box worktrees` shows what happens to each and why; `box worktrees clean` does it now.
 - `box clean --dry-run` shows what it would free in your account now; `box clean` does it. Run it when the user
   asks for space back or you're near the disk budget, never in the middle of someone's install or build.
@@ -90,8 +94,12 @@ open. `box janitor` shows yours, each with an id and why; `box janitor --json` f
 - "Worth a look" items are never stopped by it: anything with a terminal, tmux or screen, an editor, a database, a
   leftover still using CPU, an agent whose T3 restarted, stuck checks, zombies inside a container (start it with
   `--init` next time).
-- Never looked at: `box serve` servers, T3, your databases and containers, running agent sessions, SSH logins,
-  other accounts. Unknown counts as in use.
+- Idle services in your account appear separately in `box janitor`. Each entry says what was
+  checked, how long it was quiet and how to bring it back if stopped. Missing or stale evidence hides the advice.
+  The advice never stops a service. The separate database idle rule still applies. Both checks leave a
+  container alone when a Unix socket shows possible use, its path crosses a mount, or the socket list is unavailable.
+- Cleanup leaves managed servers, T3, databases, running agent sessions, SSH logins and other accounts alone.
+  Unknown counts as in use.
 - `box janitor keep ID` puts it on `~/.config/treehouse/keep-running` (also read by the database idle stop): never
   stopped. `box janitor stop ID` stops it now: only when your user asks. Owner: `box janitor act on|off`,
   `box janitor --all` for every account's counts.
@@ -128,6 +136,9 @@ is enough (`box help guard`).
   work, prints `[treehouse] ... waits its turn (#N in line)`, and starts by itself when a slot frees (the account with
   the fewest running checks first). It isn't hung: leave it, or run it in the background and do other work.
   Watch modes and dev servers don't count; a check stops holding its slot after {check_hold} minutes.
+  When memory or disk space runs low, or all active work spends a quarter of the last minute waiting on disk,
+  running checks continue. New checks take turns one at a time until
+  the machine has had room for 30 seconds. Other machines see no spare slots during that time.
   One that uses many cores (a cargo or go build, a whole vitest suite) takes several slots, at most half. Nix builds,
   VMs and job containers are never paused; the cores they use come off the slots, at most half.
 - Checks move by themselves: with other machines linked, a type check, lint or test run you start as usual (`npm test`,
@@ -434,8 +445,10 @@ Only on the owner accounts; the machine does the work, no sudo. Add `--json` to 
   owner before remove. The owner accounts can't be changed here. The Friends tab has the same buttons.
 - `box friends email NAME EMAIL`: link an email to an account and let it sign in on the public site.
   `box friends access`: who may sign in, and how many of the site's seats are used.
-- `box invite --email E --note "who"`: make an account and a message to send them. `box friends invites` lists
-  unused invite links, `box friends invites cancel ID` stops one working.
+- `box invite --email E` creates the account now. Share the sign-in link it prints. The link itself gives no access.
+  Add `--note "who"` to remember who it is. To wait for them to accept, use `--no-create --days 3` instead.
+  That link works once for that email. They can accept the automatic username or choose another.
+  `box friends invites` lists unused one-time links. `box friends invites cancel ID` cancels one.
 - `box friends requests [--all]`: friends' `box request`s the request agent left for the owner (each is emailed
   once; what the agent did itself is in an hourly email). `box friends requests approve ID` installs a package
   request (even one the machine would never install by itself); `done ID` once it's handled (e.g. a setting the
@@ -579,15 +592,19 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   anything with `--volumes` (it deletes their data). The weekly cleanup already clears old build cache and untagged
   images (`box help clean`).
 - Never stop a database yourself because a task seems done; the user decides that. Treehouse stops database
-  containers (and their whole Supabase or compose stack) after {db_idle} with nothing connected from outside
-  the stack and no agent working on their project; the data stays. Need it again: `docker start NAME`,
+  containers (and their whole Supabase or compose stack) after {db_idle} with no outside clients, workers connected outside
+  the stack, active Docker commands or agents working on their project. Internal TCP traffic alone is fine.
+  The data stays. To bring it back, use `docker start NAME`,
   `supabase start` or `docker compose start`. If the user wants one always on, add its container or stack name
   on its own line to `~/.config/treehouse/keep-running`.
 - Test and build containers (`docker run` in the foreground, or `-d --rm`) take turns: at most {docker_jobs} run at
   once on the machine, everyone's counted, each with at most {docker_job_mem} of RAM; the next one waits (the
   command says so) and starts by itself. Databases and servers (`-d` without `--rm`, or `--restart`) are never limited.
-  A check of a few minutes may jump the queue: `TREEHOUSE_DOCKER_EXPRESS=1 docker run ...`. Don't work around the
-  limit; split the work or ask the user.
+  If chat is waiting on disk, an extra job may wait up to 12 more seconds before starting. The first job and
+  express checks skip that delay. A check of a few minutes may jump the queue with
+  `TREEHOUSE_DOCKER_EXPRESS=1 docker run ...`. Don't work around the limit. Split the work or ask the user.
+- Test and build containers default to `--ulimit core=0:0` to keep repeated crashes from filling the host disk.
+  For a debugging run, set an explicit core limit before the image name. The host may also limit dump size.
 - All your containers together have a memory limit (60% of the machine's RAM unless the owner chose another), so a
   runaway one can't take the memory of agents. Reached: the biggest program in the containers stops, and
   `--restart` brings it back.
@@ -831,6 +848,12 @@ all` everything; `--json` for scripts. `box machines record NAME` is the same.
   it stops while starting, where its backups are, and what to do if it was the main machine).
 - Friends see every machine they have an account on, without serial numbers, network card addresses, the Wi-Fi
   name, other devices or other people's servers; their own servers and laptops are in it. The owner sees all.
+- Looking for a USB Wi-Fi stick? On an owner account, `box record` shows the last machine and time recorded
+  for each stick. `box record NAME` keeps the last 12 sightings by adapter on that machine, even after unplugging.
+  A match needs the same USB model and permanent card address. Without a reliable address each machine lists
+  only the model, as “individual adapter unknown”. A sighting does not mean the stick is still plugged in.
+  Machines check every five minutes, so very brief visits can be missed. They share changes on the next sync
+  and refresh unchanged sightings hourly through the private record channel.
 - How it travels: each machine makes its record once a day, and at once after a restart or when its drives,
   startup files, role or the list of machines change. The friend-level part goes out with the signed list of
   accounts the machines already swap every 5 minutes (that is also how "not heard from" is known); the full record

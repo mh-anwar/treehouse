@@ -46,7 +46,7 @@ from sbwebusage import api_state, dashboard, sampler  # noqa: E402
 from sbwebt3app import app_prompt_result, fleet_prompt_result  # noqa: E402
 from sbwebaccount import ACCOUNT_LABEL, PEER_LABEL  # noqa: E402
 from sbwebpages import (  # noqa: E402
-    features_page, invite_page, join_page, landing, page_query, portal_page, redirect_url, result_place)
+    features_page, invite_form_token, invite_page, join_page, landing, page_query, portal_page, redirect_url, result_place)
 
 FLASH = {}  # id -> (time, who id, result): a button's outcome shown on the GET after it (post/redirect/get)
 ALLOWED_HOSTS = set()  # Host header values we answer to (DNS rebinding guard), filled in main()
@@ -758,6 +758,10 @@ class GateHandler(Handler):
         if kind == "healthz":
             return self.send(200, "ok", "text/plain")
         if CF and kind in ("invite", "login") and self.who(owner=False):
+            # A browser still signed in as a different friend must not silently open that dashboard.
+            inv = sb.gate_lookup("invites", arg)[0] if kind == "invite" else None
+            if inv and str(inv.get("email") or "").lower() != self.cf_email():
+                return self.send(200, invite_page(arg, email=self.cf_email()))
             return self.redirect("/_box/me")  # already has an account: nothing to sign up or log in to
         if kind == "invite":
             return self.send(200, invite_page(arg, email=self.cf_email()))
@@ -866,22 +870,26 @@ class GateHandler(Handler):
         ua = (self.headers.get("User-Agent") or "")[:200]
         if kind == "invite":
             cfm = self.cf_email()
-            if CF and self.who(owner=False):
-                return self.redirect("/_box/me")
-            if not hmac.compare_digest(form.get("token", ""), token_for("gate", "invite:" + sb.token_hash(arg))):
+            if not hmac.compare_digest(form.get("token", ""), invite_form_token(arg, cfm)):
                 return self.send(400, invite_page(arg, "form expired, please submit again", form, cfm))
+            existing = "/_box/me"
+            if CF and self.who(owner=False):
+                return self.redirect(existing)
             if self.limited("gate-join:" + self.client_ip(), 5):
                 return self.send(429, invite_page(arg, "too many attempts, wait 10 minutes", form, cfm))
             username = form.get("username", "").strip().lower()
-            email, eerr = (cfm, None)
-            err = sb.validate_username(username, CFG) or eerr
+            err = username and sb.validate_username(username, CFG)
             if err:
                 return self.send(400, invite_page(arg, err, form, cfm))
-            req = {"action": "join", "invite": arg, "username": username, "email": email, "ua": ua}
+            req = {"action": "join", "invite": arg, "username": username, "email": cfm, "ua": ua}
             req["cf_jwt"] = self.headers.get("X-Sharedbox-Cf-Jwt") or ""
             res = core.spool_call(req, wait=60)
             if res.get("ok"):
                 return self.redirect("/_box/me?welcome=1")
+            # Another submit may have finished while this one waited for root. Only continue
+            # for the same signed-in friend, now with one active account.
+            if (res.get("bad_invite") or res.get("already_joined")) and CF and self.who(owner=False):
+                return self.redirect(existing)
             return self.send(400, invite_page(arg, res.get("error") or "something went wrong", form, cfm))
         if CF and kind in ("login", "logout"):
             return self.redirect("/")

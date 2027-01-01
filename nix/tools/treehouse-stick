@@ -94,8 +94,10 @@ def check_zone(a, zones=None):
 
 
 def check_wifi(name, password):
-    if not name or len(name.encode()) > 32 or re.search(r"[\x00-\x1f\x7f]", name):
-        return "A Wi-Fi name has 1 to 32 characters."
+    if not isinstance(name, str) or not name or not name.isprintable() or len(name.encode()) > 32:
+        return "A Wi-Fi name needs 1 to 32 bytes of printable text."
+    if not isinstance(password, str):
+        return "The Wi-Fi password is missing."
     if password and not re.fullmatch(r"[\x20-\x7e]{8,63}|[0-9a-fA-F]{64}", password):
         return "A Wi-Fi password has 8 to 63 plain characters."
     return None
@@ -159,8 +161,10 @@ def problem_with(a, zones=None):
     bad = [ssh_key(k)[1] for k in a["keys"]]
     if any(bad):
         return next(b for b in bad if b)
-    if a.get("wifi"):
-        return check_wifi(a["wifi"].get("name", ""), a["wifi"].get("password", ""))
+    if a.get("wifi") is not None:
+        if not isinstance(a["wifi"], dict):
+            return "The Wi-Fi details are incomplete."
+        return check_wifi(a["wifi"].get("name"), a["wifi"].get("password", ""))
     return None
 
 
@@ -336,6 +340,8 @@ def the_drive(want, need=0):
         raise Stop("Two USB sticks look exactly the same. Take one out. Nothing was written.")
     if found[0]["dev"] != want["dev"]:
         raise Stop("The USB stick was plugged in again since the plan. Make a new plan. Nothing was written.")
+    if "contents" in want and found[0]["contents"] != want["contents"]:
+        raise Stop("The partitions on the USB stick changed. Make a new plan. Nothing was written.")
     if why_not(found[0], need):
         raise Stop(f"This drive can't be used: {why_not(found[0], need)}. Nothing was written.")
     return found[0]
@@ -481,8 +487,7 @@ def cmd_secret(a):
     if a.from_stdin:
         value = sys.stdin.readline().rstrip("\r\n")
     elif a.from_file:
-        with open(a.from_file) as f:
-            value = f.read().strip("\r\n")
+        value = private_secret(a.from_file)
     else:
         value = secret_window(a.what)
         if value is None:
@@ -654,7 +659,8 @@ def answers_from(a, image):
     if a.new_key and not keys:
         keys = [NEW_KEY]
     ans = {"v": 1, "host": a.host, "owner": a.owner, "zone": a.zone or zone_here(), "keys": keys, "join": a.join,
-           "others": [o for o in a.others.split(",") if o], "nopasswd": bool(a.passwordless_sudo), "wifi": {"name": a.wifi} if a.wifi else None,
+           "others": [o for o in a.others.split(",") if o], "nopasswd": bool(a.passwordless_sudo),
+           "wifi": {"name": a.wifi} if a.wifi is not None else None,
            "drive": drive_wanted(a.drive) if a.drive else None,
            "settings": shared_settings() if a.like_this_machine else {}}
     if a.source:
@@ -716,7 +722,11 @@ def secrets_for(a):
         saved = os.path.join(work_dir(), name)
         return private_secret(saved) if os.path.lexists(saved) else ""
     key = "" if a["screen_signin"] else one(a["authkey_file"], "tailscale-key").strip()
-    pw = one(a["wifi_password_file"], "wifi-password") if a["wifi"] else ""
+    if not a["wifi"] and (a["wifi_open"] or a["wifi_password_file"]):
+        raise Stop("Name the network with --wifi first.")
+    if a["wifi_open"] and a["wifi_password_file"]:
+        raise Stop("Use either --wifi-open or a Wi-Fi password file.")
+    pw = one(a["wifi_password_file"], "wifi-password") if a["wifi"] and not a["wifi_open"] else ""
     if key and check_authkey(key):
         raise Stop(check_authkey(key))
     if a["wifi"]:
@@ -761,26 +771,35 @@ def plan_text(p):
               "until someone picks a drive and confirms ERASE at the keyboard.")
     copied = ["SSH key: " + (k if k == NEW_KEY else key_line(k)) for k in a["keys"]]
     if a["wifi"]:
-        copied.append(f"The Wi-Fi network {a['wifi']['name']}" + (" and its password" if p["secrets"]["wifi"] else "")
-                      + " (stays on the new machine, removed from the stick)")
+        copied.append(f"The Wi-Fi network {a['wifi']['name']}" + (" and its password" if p["secrets"]["wifi"] else " (open, no password)")
+                      + " for any supported Wi-Fi adapter, even if you install by cable")
     if p["secrets"]["authkey"]:
         copied.append("A one-time Tailscale key (used once, then removed from the stick)")
     if p["secrets"].get("join_code"):
         copied.append("A one-time code that lets this machine join the group. Keep the stick private until it is used.")
     if a["settings"]:
         copied.append(f"{len(a['settings'])} shared settings of this treehouse machine")
-    signins = [p["password_step"]] if p["password_step"] else []
-    signins.append("Tailscale: nothing to do, the key signs the new machine in." if p["secrets"]["authkey"] else
-                   "Tailscale: when the new machine shows a code on its screen, scan it with your phone and approve.")
-    signins.append("Your AI account (Claude, ChatGPT or Google): later, on the new machine's dashboard.")
+    steps = [p["password_step"]] if p["password_step"] else []
+    if any(p["secrets"].values()):
+        steps.append("Keep the stick private. It holds readable secrets until the installer clears them.")
+    if not a["wifi"]:
+        steps.append("No Wi-Fi details will be copied. Connect a network cable with internet access.")
+    steps.append("Plug the stick into the new machine and start it from the stick (Secure Boot has to be off).")
+    if a["wifi"]:
+        steps.append("At TH-12, plug in a network cable or try another supported Wi-Fi adapter. Setup keeps trying.")
+        steps.append("A working cable skips the Wi-Fi test. Check Wi-Fi before unplugging the cable.")
+        steps.append("If you use a USB Wi-Fi adapter, keep it connected through the restart. "
+                     "Before moving it, check that this machine has another working connection.")
+    steps.append("Tailscale: nothing to do, the key signs the new machine in." if p["secrets"]["authkey"] else
+                 "Tailscale: when the new machine shows a code on its screen, scan it with your phone and approve.")
+    steps.append("Your AI account (Claude, ChatGPT or Google): later, on the new machine's dashboard.")
     out = ["THE PLAN (nothing has been changed yet)", "", "Will be ERASED:",
            f"  1. The USB stick in this computer: {drive_line(s)}", f"     On it now: {', '.join(s['contents']) or 'nothing found'}",
            f"  2. In the new machine: {target}", "Not touched: every other drive, here and there.", "", "The new machine:",
            f"  Name {a['host']}, account {a['owner']}, time zone {a['zone']}" + (f", joins {', '.join([a['join'], *a['others']])}" if a["join"] else ""),
            "  Agents of that account " + ("have full control of the machine without a password" if a["nopasswd"] else
                                           "can't change the system. You can, over SSH as root with the key below."),
-           "", "Copied to it:", *("  - " + c for c in copied), "", "What you do yourself:", *("  - " + x for x in signins),
-           "  - Plug the stick into the new machine and start it from the stick (Secure Boot has to be off).", "",
+           "", "Copied to it:", *("  - " + c for c in copied), "", "What you do yourself:", *("  - " + x for x in steps), "",
            f"Downloads: {gb(p['image']['size'])} here (deleted afterwards), several GB on the new machine.", "",
            "Say \"go\" to do exactly this."]
     return "\n".join(out)
@@ -1138,7 +1157,7 @@ def cmd_file(a):
         for _off, b in image_chunks(a.image, answers):
             f.write(b)
     print(f"{a.out}: {answers['host']}, account {answers['owner']}, {len(answers['keys'])} key(s)"
-          + (", with a Tailscale key: delete the file once the machine is up" if sec["authkey"] else ""))
+          + (". This file contains secrets. Keep it private and delete it once the machine is up." if any(sec.values()) else ""))
 
 
 def cmd_look(a):
@@ -1178,7 +1197,7 @@ def main(argv=None):
         x.add_argument("--new-key", action="store_true", help="no SSH key here yet: make one on this computer")
         x.add_argument("--zone", default="", help="time zone, e.g. Europe/Berlin (default: this computer's)")
         x.add_argument("--drive", default="", help="the one drive that may be erased there: MODEL:END-OF-SERIAL, or the end of its serial number")
-        x.add_argument("--wifi", default="", help="Wi-Fi network for when no cable has internet")
+        x.add_argument("--wifi", help="Wi-Fi network to save on this machine, even when installing by cable")
         x.add_argument("--wifi-open", action="store_true", help="that network has no password")
         x.add_argument("--wifi-password-file", default="", help="instead of `secret wifi-password`")
         x.add_argument("--authkey-file", default="", help="instead of `secret tailscale-key`")

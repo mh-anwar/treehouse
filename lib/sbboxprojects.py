@@ -437,7 +437,9 @@ def cmd_me_tick(a):
     import sbme
     sys.stdin.read(1 << 16)
     ran = False
-    if sbme.due(HOME):
+    # due() records this pass. Leave it due for the next tick if reading
+    # live chat history would add to sustained disk stalls.
+    if sb.read_psi("io").get("full", 0) < 25 and sbme.due(HOME):
         sbme.keep_history(HOME)
         me_key()
         more = me_more()
