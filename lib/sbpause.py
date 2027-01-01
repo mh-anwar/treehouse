@@ -233,6 +233,19 @@ class Look:
             part = ids[i:i + 500]
             yield from con.execute(sql.replace("(?)", "(" + ", ".join("?" * len(part)) + ")"), part)
 
+    def _limit_items(self, con, failed):
+        # Match both keys before inspecting JSON. This also works with a thread-first index.
+        # No failures means no query. Keep each batch below older SQLite's 999 parameters.
+        keys = [(r["thread"], rid) for rid, r in failed.items()]
+        for i in range(0, len(keys), 400):
+            part = keys[i:i + 400]
+            values = ", ".join(["(?, ?)"] * len(part))
+            yield from con.execute(
+                "SELECT run_id, payload_json FROM orchestration_v2_projection_turn_items "
+                f"WHERE (thread_id, run_id) IN (VALUES {values}) AND type = 'error' AND status = 'failed' "
+                "AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.failure.class') = 'usage_limit' ELSE 0 END",
+                [v for key in part for v in key])
+
     def _read(self, con):
         cut = _iso(self.now - LOOK_BACK)
         where, args = ("r.thread_id = ?", (self.only,)) if self.only else \
@@ -256,9 +269,7 @@ class Look:
                 if tid not in last or order > last[tid]:
                     last[tid], self.newest[tid] = order, r
         failed = {r["run"]: r for r in self.runs.values() if r["status"] == "failed" and (self.only or max(r["done"], r["asked"]) > self.now - LOOK_BACK)}
-        sql = ("SELECT run_id, payload_json FROM orchestration_v2_projection_turn_items WHERE type = 'error' AND status = 'failed' "
-               "AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.failure.class') = 'usage_limit' ELSE 0 END")
-        for rid, pj in con.execute(sql + " AND thread_id = ?", (self.only,)) if self.only else con.execute(sql):
+        for rid, pj in self._limit_items(con, failed):
             item = _js(pj)
             if rid in failed and (not item.get("nodeId") or not failed[rid]["root"] or item["nodeId"] == failed[rid]["root"]):   # not a subagent's
                 f, r = _sub(item, "failure"), failed[rid]

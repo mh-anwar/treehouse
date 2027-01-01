@@ -58,9 +58,40 @@ def t3_db_path():
     return os.path.join(os.environ.get("T3CODE_HOME") or os.path.join(HOME, ".t3"), "userdata", "statev2.sqlite")
 
 
-def t3_db_work(db=None, now=None):
+def _live_t3_work(con, old):
+    """Positive proof only. Match T3's small partial indexes, including the IN-list order.
+    A missing index or unknown state always falls through to the full check."""
+    import sqlite3
+    turn = "an agent turn is running"
+    for reason, sql in (
+        (turn, "SELECT 1 FROM orchestration_v2_projection_runs "
+         "WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting') "
+         "AND completed_at IS NULL AND requested_at > ? LIMIT 1"),
+        (turn, "SELECT 1 FROM orchestration_v2_projection_provider_turns "
+         "WHERE status IN ('starting','running','waiting') AND status = 'running' "
+         "AND completed_at IS NULL AND started_at > ? LIMIT 1"),
+        ("a command, tool or subagent is running",
+         "SELECT 1 FROM orchestration_v2_projection_turn_items "
+         "WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') "
+         "AND status IN ('pending', 'running', 'waiting') AND updated_at > ? LIMIT 1"),
+    ):
+        try:
+            # Do not scan older installations' tables twice.
+            plan = con.execute("EXPLAIN QUERY PLAN " + sql, (old,))
+            if any("SCAN " in row[3] and "USING" not in row[3] for row in plan):
+                continue
+            if con.execute(sql, (old,)).fetchone():
+                return reason
+        except sqlite3.Error:
+            continue
+    return ""
+
+
+def t3_db_work(db=None, now=None, *, first_busy=False):
     """(reasons T3 is working, last time work started or ended, last time a client connected) from a read-only look
-    at T3's database. A table this T3 version doesn't have counts as nothing; any other trouble counts as working."""
+    at T3's database. A table this T3 version doesn't have counts as nothing. Other trouble counts as working.
+    Maintenance only needs one live reason. In that case the tick records work at now and keeps its
+    previous client timestamp. Calls asking for every reason still get the actual timestamps."""
     import sqlite3
     db, now = db or t3_db_path(), now or time.time()
     if not os.path.exists(db):
@@ -68,49 +99,71 @@ def t3_db_work(db=None, now=None):
     iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t))  # noqa: E731
     done = ", ".join(f"'{x}'" for x in T3_DONE)
     old = iso(now - T3_STALE)
+    turn = "an agent turn is running"
     checks = [
-        ("an agent turn is running", "SELECT count(*) FROM orchestration_v2_projection_runs "
+        (turn, "SELECT 1 FROM orchestration_v2_projection_runs "
          f"WHERE status NOT IN ({done}) AND completed_at IS NULL AND requested_at > ?", (old,)),
-        ("an agent turn is running", "SELECT count(*) FROM orchestration_v2_projection_provider_turns "
-         "WHERE status = 'running' AND completed_at IS NULL AND started_at > ?", (old,)),
-        ("a command, tool or subagent is running", "SELECT count(*) FROM orchestration_v2_projection_turn_items "
-         f"WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') AND status NOT IN ({done}) AND updated_at > ?",
+        (turn, "SELECT 1 FROM orchestration_v2_projection_provider_turns "
+         "WHERE status IN ('starting','running','waiting') AND status = 'running' AND completed_at IS NULL AND started_at > ?", (old,)),
+        # Filter in T3's covering (thread_id, type, status) index before touching large item payloads.
+        ("a command, tool or subagent is running", "SELECT 1 FROM orchestration_v2_projection_turn_items "
+         "WHERE rowid IN (SELECT rowid FROM orchestration_v2_projection_turn_items "
+         f"WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') AND status NOT IN ({done})) "
+         "AND updated_at > ?",
          (old,)),
-        ("a subagent is running", "SELECT count(*) FROM orchestration_v2_projection_subagents "
+        ("a subagent is running", "SELECT 1 FROM orchestration_v2_projection_subagents "
          f"WHERE status NOT IN ({done}) AND completed_at IS NULL AND updated_at > ?", (old,)),
-        ("an agent is waiting for an answer", "SELECT count(*) FROM orchestration_v2_projection_runtime_requests "
+        ("an agent is waiting for an answer", "SELECT 1 FROM orchestration_v2_projection_runtime_requests "
          f"WHERE status NOT IN ({done}) AND resolved_at IS NULL AND created_at > ?", (old,)),
-        ("a new thread is being set up", "SELECT count(*) FROM orchestration_v2_thread_launch_workflows "
+        ("a new thread is being set up", "SELECT 1 FROM orchestration_v2_thread_launch_workflows "
          f"WHERE status NOT IN ({done}, 'committed', 'succeeded') AND updated_at > ?", (old,)),
-        ("a scheduled task is due", "SELECT count(*) FROM scheduled_tasks WHERE enabled = 1 AND next_run_at BETWEEN ? AND ?",
+        ("a scheduled task is due", "SELECT 1 FROM scheduled_tasks WHERE enabled = 1 AND next_run_at BETWEEN ? AND ?",
          (iso(now - 300), iso(now + 1800))),
     ]
     out, last_work, last_client = [], 0, 0
+    # SQLite's busy timeout only covers locks. An old schema or a cold index can
+    # keep a read snapshot alive through many writes, holding back WAL recycling.
+    # Give routine maintenance a cooperative budget, then leave the server alone.
+    deadline = time.monotonic() + 2 if first_busy else None
+    deferred = (["idle check took too long"], now, 0)
     try:
-        con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True, timeout=10)
+        con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True, timeout=1 if first_busy else 10)
     except sqlite3.Error as ex:
         return [f"can't read T3's database ({ex})"], now, 0
     try:
+        if deadline is not None:
+            con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 512)
+            live = _live_t3_work(con, old)
+            if live:
+                return [live], now, 0
         for what, sql, args in checks:
+            if deadline is not None and time.monotonic() >= deadline:
+                return deferred
             try:
-                if con.execute(sql, args).fetchone()[0] and what not in out:
+                if con.execute(sql + " LIMIT 1", args).fetchone() and what not in out:
                     out.append(what)
             except sqlite3.Error as ex:
-                if "no such table" not in str(ex) and "no such column" not in str(ex):
+                if "no such column: rowid" in str(ex) or ("no such table" not in str(ex) and "no such column" not in str(ex)):
                     out.append(f"can't tell whether {what.split(' is ')[0]} is running ({ex})")
         for sql in ("SELECT max(max(requested_at, coalesce(completed_at, ''))) FROM orchestration_v2_projection_runs",
                     "SELECT max(max(started_at, coalesce(completed_at, ''))) FROM orchestration_v2_projection_provider_turns"):
+            if deadline is not None and time.monotonic() >= deadline:
+                return deferred
             try:
                 last_work = max(last_work, iso_ts(con.execute(sql).fetchone()[0]))
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as ex:
+                if "no such table" not in str(ex) and "no such column" not in str(ex):
+                    out.append(f"can't verify the last agent activity ({ex})")
         try:
             last_client = iso_ts(con.execute("SELECT max(last_connected_at) FROM auth_sessions "
                                              "WHERE revoked_at IS NULL").fetchone()[0])
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as ex:
+            if "no such table" not in str(ex) and "no such column" not in str(ex):
+                out.append(f"can't verify the last client activity ({ex})")
     finally:
         con.close()
+    if deadline is not None and time.monotonic() >= deadline:
+        return deferred
     return out, last_work, last_client
 
 
@@ -358,10 +411,16 @@ def t3_tick(plan, now=None):
         out["action"], out["why"] = "set-up", "the owner T3 runs under box t3 from the start"
     out["lost"] = t3_lost(now)
     st = sb.read_json(T3_TICK_STATE, {}) or {}
-    work, last_work, last_client = t3_db_work(now=now)
-    work += t3_proc_work()
+    work = t3_proc_work()
     if plan.get("busy_cpu"):
         work.append("an agent is using the CPU")
+    if work:
+        last_work, last_client = now, 0
+    else:
+        work, last_work, last_client = t3_db_work(now=now, first_busy=True)
+        # A command may have started during the database check.
+        if not work:
+            work = t3_proc_work()
     out["busy"] = work
 
     def save(**kw):
@@ -482,7 +541,7 @@ def t3_agents_weight():
 def cmd_busy(a):
     """Work this account's T3 has going, as a JSON list (lib/sbbusy.py asks before an install or a restart). A question
     waiting for the person isn't work, nor is a scheduled task until it runs (one every half hour is always due soon)."""
-    why = [w for w in t3_db_work()[0] if w not in ("an agent is waiting for an answer", "a scheduled task is due")]
+    why = [w for w in t3_db_work(first_busy=True)[0] if w not in ("an agent is waiting for an answer", "a scheduled task is due")]
     print(json.dumps(why + [w for w in t3_proc_work() if "agent" in w]))
 
 

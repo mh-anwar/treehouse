@@ -49,6 +49,30 @@ def _space(folder, size):
         raise Refused("There is too little free space for another T3 history.")
 
 
+def _background_io():
+    # The command owns this process. Never promote an already idle job.
+    try:
+        pid = str(os.getpid())
+        current = subprocess.run(["ionice", "-p", pid], env={**os.environ, "LC_ALL": "C"},
+                                 capture_output=True, timeout=2)
+        if current.stdout.startswith((b"none:", b"best-effort:")):
+            subprocess.run(["ionice", "-c", "2", "-n", "7", "-p", pid], capture_output=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        pass  # optional on machines without util-linux
+
+
+def _yield_on_stalls():
+    # Some NVMe schedulers ignore ionice. Leave gaps for foreground reads on
+    # busy drives without adding more than a minute to the 30-minute transfer.
+    left = 1500
+    def step():
+        nonlocal left
+        if left and sb.read_psi("io", include_recent=True).get("full", 0) >= 25:
+            left -= 1
+            time.sleep(0.04)
+    return step
+
+
 def export(cfg, owner, machine, out):
     """Stream a self-contained database, including committed changes still in the live WAL."""
     slot = backup.site_copy(cfg, owner)
@@ -59,7 +83,7 @@ def export(cfg, owner, machine, out):
         raise Refused("There is no owner T3 history to copy.")
     with tempfile.TemporaryDirectory(dir=owner.pw_dir, prefix=".t3-send-") as tmp:
         path = Path(tmp) / src.name
-        if backup.copy_db(str(src), str(path)):
+        if backup.copy_db(str(src), str(path), yield_io=_yield_on_stalls()):
             raise Refused("Could not save the T3 history for transfer.")
         _verify(path, 2 * sb.backup_every(cfg) * 3600)
         st = path.stat()
@@ -258,6 +282,8 @@ def run(cfg, op, machine):
 
 def command(cfg, op, machine):
     try:
+        if op in ("fetch", "export", "rehearse"):
+            _background_io()
         return run(cfg, op, machine)
     except Refused as exc:
         return {"ok": False, "error": str(exc)}

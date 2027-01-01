@@ -116,6 +116,94 @@ class DbWork(unittest.TestCase):
         self.assertAlmostEqual(last_work, self.now - 3600, delta=2)
         self.assertAlmostEqual(last_client, self.now - 5400, delta=2)
 
+    def test_active_maintenance_does_not_read_history(self):
+        self.con.executescript("""
+            CREATE INDEX live_runs ON orchestration_v2_projection_runs(status,run_id)
+              WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting');
+            CREATE TABLE orchestration_v2_projection_provider_turns(status, started_at, completed_at);
+            CREATE INDEX live_turns ON orchestration_v2_projection_provider_turns(started_at)
+              WHERE status IN ('starting','running','waiting');
+            CREATE INDEX live_tools ON orchestration_v2_projection_turn_items(turn_item_id)
+              WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
+              AND status IN ('pending', 'running', 'waiting');
+        """)
+        for table, values in (
+            ("runs", "('r','queued',?,NULL)"),
+            ("provider_turns", "('running',?,NULL)"),
+            ("turn_items", "('i','dynamic_tool','running',?)"),
+        ):
+            with self.subTest(table=table):
+                self.con.execute(f"INSERT INTO orchestration_v2_projection_{table} VALUES {values}",
+                                 (iso(self.now - 60),))
+                self.con.commit()
+                observed = []
+                reader = sqlite3.connect(self.db)
+                reader.set_trace_callback(observed.append)
+                with mock.patch.object(sqlite3, "connect", return_value=reader):
+                    why, seen, _ = box.t3_db_work(self.db, self.now, first_busy=True)
+                self.assertTrue(why)
+                self.assertEqual(seen, self.now)
+                self.assertFalse(any("max(" in sql or "rowid IN" in sql for sql in observed))
+                self.assertTrue(all("USING" in self.con.execute("EXPLAIN QUERY PLAN " + sql).fetchone()[3]
+                                    for sql in observed if sql.startswith("SELECT")))
+                self.con.execute(f"DELETE FROM orchestration_v2_projection_{table} WHERE status IN ('running','queued')")
+
+    def test_unfamiliar_tool_state_is_still_busy_without_a_live_index_hit(self):
+        self.con.execute("CREATE INDEX tool_cover ON orchestration_v2_projection_turn_items(type,status)")
+        self.con.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('i','subagent','resuming',?)",
+                         (iso(self.now - 60),))
+        self.con.commit()
+        self.assertIn("a command, tool or subagent is running",
+                      box.t3_db_work(self.db, self.now, first_busy=True)[0])
+
+    def test_quiet_fallback_keeps_timestamps(self):
+        self.assertEqual(box.t3_db_work(self.db, self.now, first_busy=True),
+                         box.t3_db_work(self.db, self.now))
+
+    def test_slow_fallback_defers_maintenance_and_releases_snapshot(self):
+        self.assertEqual(self.con.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        self.con.execute("PRAGMA busy_timeout = 0")
+        self.con.executemany("INSERT INTO orchestration_v2_projection_runs VALUES (?, 'completed', ?, ?)",
+                             ((str(i), iso(self.now - 3600), iso(self.now - 1800)) for i in range(2048)))
+        self.con.commit()
+        observed = []
+        interrupted = []
+
+        class Reader(sqlite3.Connection):
+            def execute(self, *args):
+                try:
+                    return super().execute(*args)
+                except sqlite3.OperationalError as ex:
+                    if ex.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+                        interrupted.append(args[0])
+                    raise
+
+        reader = sqlite3.connect(self.db, factory=Reader)
+        reader.set_trace_callback(observed.append)
+
+        def clock():
+            return 100.0 if any("FROM orchestration_v2_projection_runs WHERE status NOT IN" in s
+                                for s in observed) else 1.0
+
+        with mock.patch.object(sqlite3, "connect", return_value=reader), mock.patch.object(time, "monotonic", clock):
+            work, seen, _ = box.t3_db_work(self.db, self.now, first_busy=True)
+        self.assertTrue(interrupted)
+        self.assertIn("idle check took too long", work)
+        self.assertEqual(seen, self.now)
+        self.assertEqual(self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+        self.assertFalse(box.t3_db_work(self.db, self.now)[0])
+
+    def test_timestamp_failure_cannot_authorize_maintenance(self):
+        for table in ("auth_sessions", "orchestration_v2_projection_runs"):
+            with self.subTest(table=table):
+                reader = sqlite3.connect(self.db)
+                reader.set_authorizer(lambda op, name, col, *_:
+                                      sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_READ and name == table
+                                      and col in ("last_connected_at", "requested_at") else sqlite3.SQLITE_OK)
+                with mock.patch.object(sqlite3, "connect", return_value=reader):
+                    reasons, _, _ = box.t3_db_work(self.db, self.now, first_busy=True)
+                self.assertTrue(any("can't verify the last" in reason for reason in reasons))
+
     def test_running_turn_subagent_and_due_task(self):
         self.con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('b', 'running', ?, NULL)",
                          (iso(self.now - 60),))
@@ -181,9 +269,10 @@ class Tick(unittest.TestCase):
                    "scheduled": False, "started": self.now - 70 * 3600, "owner": False, "ports": (20000, 20099)}
         st = self.st
         patches = {
+            "t3_connect_state": lambda: None,
             "shutil": box.shutil, "t3_ports": lambda: st["ports"], "is_t3_owner": lambda: st["owner"],
             "t3_env": lambda: ("100.64.0.5", 20000, {"T3CODE_PORT": "20099"}),
-            "t3_up": lambda h, e: st["up"], "t3_db_work": lambda now=None: (list(st["work"]), st["last_work"],
+            "t3_up": lambda h, e: st["up"], "t3_db_work": lambda now=None, first_busy=False: (list(st["work"]), st["last_work"],
                                                                            st["last_client"]),
             "t3_proc_work": lambda: list(st["proc"]), "t3_db_state": lambda: (False, st["scheduled"]),
             "t3_running_version": lambda: st["version"], "t3_write_units": lambda h, e: False,
@@ -237,6 +326,18 @@ class Tick(unittest.TestCase):
         self.assertEqual(self.tick()["action"], "")
         self.assertEqual(self.tick(busy_cpu=True)["action"], "")
         self.assertEqual(self.acted("restart"), [])
+
+    def test_active_process_skips_the_database(self):
+        with mock.patch.object(box, "t3_db_work", side_effect=AssertionError("unneeded history read")):
+            self.assertIn("an agent is using the CPU", self.tick(busy_cpu=True)["busy"])
+            self.st["proc"] = ["commands an agent started are still running"]
+            self.assertEqual(self.tick()["busy"], self.st["proc"])
+        self.assertFalse(self.acted("restart"))
+
+    def test_command_started_during_database_read_defers_restart(self):
+        with mock.patch.object(box, "t3_proc_work", side_effect=[[], ["new command"]]):
+            self.assertEqual(self.tick()["busy"], ["new command"])
+        self.assertFalse(self.acted("restart"))
 
     def test_waits_for_the_quiet_stretch(self):
         self.st["last_work"] = self.now - 5 * 60  # a turn ended five minutes ago
@@ -502,7 +603,10 @@ class OwnerChange(unittest.TestCase):
 
     def test_a_friend_or_the_owner_is_never_retired(self):
         self.st["owner"] = True
-        self.assertNotEqual(self.tick()["action"], "retired")
+        with mock.patch.object(box.subprocess, "run", side_effect=AssertionError("unexpected external CLI")):
+            reply = self.tick()
+        self.assertNotEqual(reply["action"], "retired")
+        self.assertIsNone(reply["connect"])
         self.assertFalse(os.path.exists(box.T3_RETIRED_MARK))
 
 

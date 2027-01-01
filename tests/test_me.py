@@ -71,6 +71,39 @@ class MeTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_exports_release_the_history_lock_even_on_disconnect(self):
+        sbme.ingest(self.home, "boxb")
+        opened = []
+        connect = sbme.connect
+
+        def record(*args, **kwargs):
+            opened.append(connect(*args, **kwargs))
+            return opened[-1]
+
+        with mock.patch.object(sbme, "connect", side_effect=record):
+            rows = sbme.export_since(self.home, 0, "boxb")
+            next(rows)
+            rows.close()
+            self.assertIsNone(opened[-1].lock)
+            self.assertEqual(len(list(sbme.export_since(self.home, 0, "boxb"))), 2)
+            self.assertIsNone(opened[-1].lock)
+            with self.assertRaises(ValueError):
+                sbme.export_parts(self.home, 0, "boxb", io.StringIO("{"), io.StringIO())
+            self.assertIsNone(opened[-1].lock)
+            with sbme._lock(os.path.dirname(sbme.db_path(self.home)), exclusive=True, wait=0):
+                pass
+
+    def test_legacy_export_closes_pipe_and_waits_on_bad_data(self):
+        modern = mock.Mock(returncode=2, stdout=io.StringIO(), stdin=io.StringIO())
+        old = mock.Mock(returncode=0, stdout=io.StringIO())
+        with mock.patch.object(sbme.subprocess, "Popen", side_effect=[modern, old]), \
+                mock.patch.object(sbme, "import_parts", side_effect=ValueError()), \
+                mock.patch.object(sbme, "import_lines", side_effect=ValueError()):
+            with self.assertRaises(ValueError):
+                sbme._pull_one(None, None, "oak", 0, ())
+        self.assertTrue(old.stdout.closed)
+        old.wait.assert_called_once()
+
     def test_parse_claude(self):
         s = sbme.parse(self.cl)
         self.assertEqual(s["title"], "Fix the gate")
