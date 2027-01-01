@@ -5,6 +5,7 @@ import importlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -23,10 +24,15 @@ class Pass(unittest.TestCase):
         sbtestenv.load_box()
         self.f, self.core = importlib.import_module("sbboxfed"), importlib.import_module("sbboxcore")
         path = os.path.join(tempfile.mkdtemp(dir=sbtestenv.TMP), "boxes-state.json")
-        self.up, self.asked = {"oakbox"}, []
+        self.up, self.asked, self.slow = {"oakbox"}, [], set()
+
+        def ssh(m, cmd, *a, **k):
+            if m in self.slow:
+                raise subprocess.TimeoutExpired(["ssh", m, cmd], k.get("timeout", 20))
+            return types.SimpleNamespace(returncode=0 if m in self.up else 255)
         for obj, name, value in (
                 (self.f, "FED_STATE", path), (self.core, "FED_STATE", path), (sb, "boxes", lambda c: BOXES),
-                (self.f, "fed_ssh", lambda m, cmd, *a, **k: types.SimpleNamespace(returncode=0 if m in self.up else 255)),
+                (self.f, "fed_ssh", ssh), (self.core, "fed_ssh", ssh),
                 (self.f, "fed_remote_json", lambda m, cmd, *a, **k: self.asked.append(cmd) or {
                     "logins": {"claude": {"ok": True}}, "accounts": {}, "account_groups": {"codex": ""}}),
                 (self.f, "t3_ports", lambda: None)):
@@ -53,6 +59,14 @@ class Pass(unittest.TestCase):
         self.assertGreater(st["ts"], 1)
         self.assertEqual(st["peers"]["oakbox"]["account_groups"], {"codex": "x"})
         self.assertEqual(set(self.asked), {"box _portal status"})   # nothing is copied
+
+    def test_a_machine_that_doesnt_answer_in_time_is_away_not_a_crash(self):
+        """ssh to a machine on a dropping network hung past its 20 s timeout, and the whole pass ended with TimeoutExpired."""
+        self.up, self.slow = {"oakbox", "elmbox"}, {"elmbox"}
+        self.assertEqual(self.link(note=True)["away"], ["elmbox"])
+        self.assertEqual(self.core.fed_peers(), {"oakbox": BOXES["oakbox"]})
+        self.assertFalse(self.f.fed_link_peer("elmbox", BOXES["elmbox"], False, notes := [])["ssh"])
+        self.assertEqual(notes, ["can't ssh to elmbox yet"])
 
     def test_a_relink_by_hand_leaves_the_list_alone(self):
         self.link()

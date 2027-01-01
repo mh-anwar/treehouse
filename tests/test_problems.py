@@ -94,6 +94,19 @@ class Limits(unittest.TestCase):
             m = P.merge({"birchbox": list(known.values())})
             self.assertEqual(bool(P.plan(m, [], t + HOUR)), i == 2, i)
 
+    def test_machines_that_go_down_together_count_once(self):
+        """A power cut restarts every machine; that is no machine that keeps restarting."""
+        m5 = [f"m{i}" for i in range(5)]
+        for restarts, starts in (([(m, i * 300) for i, m in enumerate(m5)], False),                # one power cut
+                                 ([(m, d * DAY + i) for d in range(3) for i, m in enumerate(m5)], True),   # three
+                                 ([(m, i * DAY) for i, m in enumerate(m5[:3])], True),             # one after another
+                                 ([("m0", i * 300) for i in range(3)], True)):                     # one machine, in a row
+            lists = {m: {} for m in m5}
+            for m, t in sorted(restarts, key=lambda r: r[1]):
+                lists[m] = P.observe(lists[m], seen([RESTART], NOW + t, m, NOW + t), NOW + t)
+            merged = P.merge({m: list(known.values()) for m, known in lists.items()})
+            self.assertEqual(bool(P.plan(merged, [], NOW + 3 * DAY)), starts, restarts)
+
     def test_a_state_must_last_two_checks(self):
         unit = "failed service: smartd.service"
         m = P.merge({"birchbox": list(P.observe({}, seen([unit]), NOW).values())})

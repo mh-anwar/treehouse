@@ -240,6 +240,8 @@ plain words what it was.
   something that runs has changed.
 - Manage: `box serve logs NAME`, `box serve restart|stop|start|rm NAME`. A keep-running server only stops with
   `box serve stop NAME --force`, and only when its owner asked.
+- After ten failures in ten minutes a server stays down (`box serve logs NAME` says why). One that failed because the machine had
+  just started and had no network yet is started again by itself, within about ten minutes of being online.
 - The user also sees and controls these on their page {portal} (Servers tab), with Keep running and hackathon buttons.
 - Their T3 isn't one of these (it starts when they open it). {t3_ports_line}
 - Never from a temporary folder (a T3 worktree under ~/.t3/worktrees, /tmp): it gets deleted and the server then
@@ -1150,8 +1152,9 @@ if it came back.
 Off until the owner account's agent runs `box problems on` (for all the linked machines; `off` the same way, `--here` for one).
 While it's on, what used to be an alert goes to an agent instead: health alerts, servers of the owner account that keep
 failing, notes agents keep leaving with `box issue` (three alike in 14 days), a machine that restarts by itself (three
-times in 14 days). Each distinct problem gets ONE T3 thread, on the machine with the most room that doesn't have the
-problem; it fixes the machine's settings (with a way back) or treehouse itself (a PR), then settles itself.
+times in 14 days; machines that go down within half an hour of each other count once: that is a power cut). Each distinct
+problem gets ONE T3 thread, on the machine with the most room that doesn't have the problem; it fixes the machine's
+settings (with a way back) or treehouse itself (a PR), then settles itself.
 The owner gets a message only for an emergency, or for a decision only they can make. No weekly report, no digest, no
 "restarted by itself", and messages about something that is over are marked done.
 - `box problems`: needs you, being worked on, waiting, done lately; `--json`. `box status` has one line about it.

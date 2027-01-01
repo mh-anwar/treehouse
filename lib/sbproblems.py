@@ -5,8 +5,8 @@ Off until PROBLEM_AGENT=on (`box problems on`, on every machine). Then:
 Notice (root, every machine, sharedbox-health's hourly check): health alerts, the owner account's servers that systemd gave
 up on, and notes agents left with `box issue` go into this machine's list, LIST (readable by the owner). One entry per
 distinct problem; it closes by itself when the problem is gone. A single restart or a single note is kept but starts
-nothing: only RESTARTS restarts or NOTES notes within EVENT_DAYS do. Crashes in treehouse itself stay with the crash
-agent (lib/sbcrash.py), which has the same shape.
+nothing: only RESTARTS restarts or NOTES notes within EVENT_DAYS do (`happened` counts them). Crashes in treehouse
+itself stay with the crash agent (lib/sbcrash.py), which has the same shape.
 
 Hand over (the owner account's tick on the main machine, lib/sbboxproblems.py): the lists of all machines are merged (`merge`),
 the next one due is chosen (`plan`: THREADS_PER_DAY a day, the same problem at most once per QUIET), and one thread
@@ -47,6 +47,7 @@ OPEN_FOR = 50 * 60           # a state (a stopped backup) must have lasted this 
 PATIENT = {"update": 6 * 3600}   # an update that failed is tried again, or somebody is at it: give that time first
 EVENT_DAYS = 14              # events (restarts, notes) count for this long
 RESTARTS, NOTES = 3, 3
+OUTAGE = 30 * 60             # machines that went down this close together had one cause: a power cut, not a fault in each
 KEEP = 60 * 86400            # closed problems are forgotten after this
 MAX_LINES, MAX_LINE = 12, 700
 MAX_OPEN = 200               # entries in one machine's list
@@ -284,7 +285,8 @@ def valid(p):
 def merge(lists, known=None):
     """{key: problem} from {machine: its entries}. Notes on two machines about the same thing are one problem, under
     the key it had before (`known`, the last merge). A problem: kind, first, last, since, times, on (machines that have
-    it now), seen_on (that ever had it), events, lines ([ts, machine, text]), closed when no machine has it."""
+    it now), seen_on (that ever had it), events ([ts, who]; a restart's "who" is the machine), lines ([ts, machine,
+    text]), closed when no machine has it."""
     out = {}
     names = {k: set(p.get("words") or []) for k, p in (known or {}).items() if p.get("kind") == "note"}
     for machine in sorted(lists):
@@ -300,7 +302,8 @@ def merge(lists, known=None):
             m["first"] = min(m["first"], p["first"])
             m["last"] = max(m["last"], p["last"])
             m["times"] += p["times"]
-            m["events"] = sorted(m["events"] + (p.get("events") or []))
+            m["events"] = sorted(m["events"] + [[t, machine if p["kind"] == "restarts" else who]
+                                                for t, who in p.get("events") or []])
             m["lines"] = sorted(m["lines"] + [[t, machine, clean(x)] for t, x in p["lines"]])[-3 * MAX_LINES:]
             m["seen_on"] = sorted({*m["seen_on"], machine})
             if p.get("closed"):
@@ -319,6 +322,19 @@ def lasted(p):
     return p["last"] - p["since"] >= OPEN_FOR
 
 
+def happened(kind, events):
+    """How many times it happened. Several machines that restarted within OUTAGE of the first one count once: a power cut
+    takes them all down, and they come back minutes apart. One machine's own restarts each count, however close."""
+    if kind != "restarts":
+        return len(events)
+    n, left = 0, sorted(events)
+    while left:
+        near = [e for e in left if e[0] - left[0][0] < OUTAGE]
+        n += 1 if len({e[1] for e in near}) > 1 else len(near)
+        left = left[len(near):]
+    return n
+
+
 def due(p, runs, now):
     """Is this problem ready for a thread now? runs: those of this problem. (True, "") or (False, why not)."""
     if not p["on"]:
@@ -329,7 +345,7 @@ def due(p, runs, now):
     need = EVENTS.get(p["kind"])
     if need:
         got = [e for e in p["events"] if e[0] > last and now - e[0] < EVENT_DAYS * 86400]
-        if len(got) < need:
+        if happened(p["kind"], got) < need:
             return False, "seen again" if last else "small"
     elif p["kind"] not in URGENT and p["last"] - p["since"] < PATIENT.get(p["kind"], OPEN_FOR):
         return False, "new"

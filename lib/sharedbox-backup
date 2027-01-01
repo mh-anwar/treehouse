@@ -1491,6 +1491,16 @@ def drop_records(name, ids):
     return ""
 
 
+def repo_locked(r, err):
+    """restic gave up on a lock another process holds (11 from restic 0.17 on, or the text before it)."""
+    return bool(err) and (getattr(r, "returncode", None) == 11 or "already locked" in err)
+
+
+def locked_note(name):
+    return (f"{name}'s own backup kept its copy locked for all of the {RETRY_LOCK[1]} this cleanup waits; the next daily "
+            "cleanup tries again")
+
+
 def prune_one(name, rec, mine, run, now, wanted=False):
     """wanted: `box backup forget` forgot snapshots since the last prune, so prune even if nothing is planned."""
     res = {"ts": int(now), "forgot": 0, "odd": 0, "odd_from": None, "odd_to": None, "untagged": 0, "warning": "",
@@ -1517,18 +1527,18 @@ def prune_one(name, rec, mine, run, now, wanted=False):
     serve_restic(rec, UNLOCK, run)
     for i in range(0, len(forget), 200):
         chunk = forget[i:i + 200]
-        _r, err = serve_restic(rec, ["forget", *RETRY_LOCK, "--quiet", *chunk], run, timeout=7200)
+        r, err = serve_restic(rec, ["forget", *RETRY_LOCK, "--quiet", *chunk], run, timeout=7200)
         if err:
-            res["error"] = err
+            res.update(error=locked_note(name), locked=True) if repo_locked(r, err) else res.update(error=err)
             return res, False
         err = drop_records(name, chunk)
         if err:
             res["error"] = err
             return res, False
     if forget or wanted:
-        _r, err = serve_restic(rec, ["prune", *RETRY_LOCK, "--quiet"], run, timeout=6 * 3600)
+        r, err = serve_restic(rec, ["prune", *RETRY_LOCK, "--quiet"], run, timeout=6 * 3600)
         if err:
-            res["error"] = err
+            res.update(error=locked_note(name), locked=True) if repo_locked(r, err) else res.update(error=err)
             return res, False
         res["forgot"] = len(forget)
         give_back(rec, run)   # and after, in case the prune itself left anything
@@ -1628,7 +1638,7 @@ def serve_prune(run=subprocess.run, now=None):
             prev = (before.get(name) or {}).get("prune") or {}
             if res.get("odd", 0) > (prev.get("odd") or 0):
                 sb.log_event("backup_odd_snapshots", None, machine=name, count=res["odd"])
-            if res["error"] and not prev.get("error"):
+            if res["error"] and not res.get("locked") and not prev.get("error"):
                 sb.log_event("backup_prune_failed", None, machine=name, why=res["error"])
             res["ok"] = not res["error"]
             res["failing"] = 0 if res["ok"] else int(prev.get("failing") or now)
@@ -1640,7 +1650,12 @@ def serve_prune(run=subprocess.run, now=None):
     if pruned:
         # rest-server counts the folder's size for --max-size only when it starts
         run(["systemctl", "try-restart", SERVE_UNIT], capture_output=True)
-    return 1 if any(r["error"] for r in results.values()) else 0
+    for name, r in sorted(results.items()):
+        if r.get("locked"):
+            print(f"backup: {r['error']}")
+    # A machine's own long backup holding its copy is no failure of the cleanup: it is noted ("failing" keeps its
+    # start, so sharedbox-health still warns after PRUNE_FAILING_S) and tried again the next day.
+    return 1 if any(r["error"] and not r.get("locked") for r in results.values()) else 0
 
 
 def serve_status(live=False, run=subprocess.run):
