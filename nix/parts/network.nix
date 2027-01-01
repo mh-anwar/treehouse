@@ -106,7 +106,13 @@ in
       # Realtek USB Wi-Fi (rtw88) loses its link in the driver's deep power saving. The driver also powers the chip
       # down while it has no connection (ips), with no setting to stop that, and sometimes can't wake it again:
       # net-guard re-plugs a spare adapter that hangs (lib/sharedbox-netguard, decide_spares).
-      boot.extraModprobeConfig = "options rtw88_core disable_lps_deep=y";
+      # The driver also moves the dongle to USB 3. USB 3 drowns out a 2.4 GHz network whenever the machine sends
+      # a lot (a backup): the dongle then falls off the USB bus and the send fails. Stay on USB 2. It is fast
+      # enough for the link, and it does not clash with 2.4 GHz.
+      boot.extraModprobeConfig = ''
+        options rtw88_core disable_lps_deep=y
+        options rtw88_usb switch_usb_mode=N
+      '';
     })
   ]);
 }
