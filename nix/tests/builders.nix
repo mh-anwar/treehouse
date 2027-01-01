@@ -5,6 +5,7 @@
 let
   machine = name: cores: { pkgs, ... }: let ip = if name == "birchbox" then "100.64.0.1" else "100.64.0.2"; in {
     imports = [ self.nixosModules.default ];
+    virtualisation.diskSize = 8192; # the 1 GiB default can never have 4 GiB free for incoming builds
     virtualisation = { inherit cores; memorySize = if cores == 1 then 2048 else 6144; writableStore = true; };
     networking.hostName = name;
     # Tailscale's address range, on the test network
