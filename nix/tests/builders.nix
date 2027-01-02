@@ -71,6 +71,14 @@ pkgs.testers.runNixOSTest {
     def build(tag, args="", user="bob"):
         return birchbox.execute(f"su - {user} -c \"nix-build --no-out-link ${expr} --argstr tag {tag} {args}\" 2>&1", timeout=300)
 
+    def quiet():
+        """Until oakbox would take a build. Room is counted from the load, which the start of a VM fills for a minute, and a
+        machine with a busy disk takes none (sbnixremote.defer_remote_build). Answers are cached for 15 s, so it has to be
+        quiet before and after that time: a timer can start something in between."""
+        calm = ("awk '{ exit !($1 < 1.5 && $2 < 1.5) }' /proc/loadavg && "
+                "grep -q '^some avg10=[0-4][.][0-9]* avg60=[0-4][.]' /proc/pressure/io")
+        oakbox.wait_until_succeeds(f"{calm} && sleep 16 && {calm}", timeout=600)
+
     def built_on(m, tag):
         return m.execute(f"ls /nix/var/log/nix/drvs/*/*job-{tag}.drv*")[0] == 0
 
@@ -78,11 +86,7 @@ pkgs.testers.runNixOSTest {
         sync()
         for m in both:
             print(m.succeed("cat /var/lib/treehouse/nix/peers.json /var/lib/treehouse/nix/authorized_keys"))
-        # room is counted from the load, which the start of a VM fills for a minute; answers are cached for 15 s
-        oakbox.wait_until_succeeds("awk '{ exit !($1 < 1.5 && $2 < 1.5) }' /proc/loadavg", timeout=600)
-        # so are its disk waits: a machine with a busy disk takes no builds (sbnixremote.defer_remote_build)
-        oakbox.wait_until_succeeds("grep -q '^some avg10=[0-4][.][0-9]* avg60=[0-4][.]' /proc/pressure/io", timeout=600)
-        oakbox.sleep(16)
+        quiet()
         oakbox.succeed("grep -q 'from=\"100.64.0.1\",restrict ssh-ed25519' /var/lib/treehouse/nix/authorized_keys")
 
     with subtest("an ordinary account's build runs on the machine with room, and its result comes back"):
@@ -106,7 +110,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the other machine deletes what nothing needs before its disk fills"):
         old = oakbox.succeed("echo leftover > /tmp/leftover && nix-store --add /tmp/leftover").strip()
-        oakbox.sleep(6)
+        quiet()
         # Nix deletes alongside a build and stops when it ends
         rc, out = build("tidy", "--argstr run 'sleep 20; echo built > \\$out'")
         assert rc == 0 and "treehouse-nix@100.64.0.2" in out, out
