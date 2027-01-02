@@ -900,7 +900,8 @@ let
       units = "find /etc/systemd/system /etc/systemd/system.attached | sort"
       before = machine.succeed(units)
       run = "su - ada -c 'cd src && {} 2>&1'"
-      print(machine.succeed(run.format("python3 -m unittest discover -s tests"), timeout=1500))
+      # 14 to 25 minutes on GitHub's runners; the job itself ends after 40 (checks.yml)
+      print(machine.succeed(run.format("python3 -m unittest discover -s tests"), timeout=2000))
       print(machine.succeed(run.format("python3 tests/e2e_gate.py ."), timeout=300))
       after = machine.succeed(units)
       assert after == before, f"a test changed this machine's units: {set(after.split()) ^ set(before.split())}"

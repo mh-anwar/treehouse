@@ -55,6 +55,10 @@ pkgs.testers.runNixOSTest {
 
     agent("bob")
     agent("carol")
+    # The tick after the start tries each account's tools (the last part here starts it itself), and its browser check
+    # listens on a port for a moment: not while the ports are compared.
+    machine.succeed("systemctl stop sharedbox-tick.timer")
+    machine.wait_until_fails("systemctl is-active sharedbox-tick.service | grep -E '^(active|activating)'", timeout=300)
     machine.succeed("ss -Hltnu | awk '{print $1, $5}' | sort > /tmp/before")
 
     with subtest("each account gets a screen, on a number of its own, without Tailscale"):

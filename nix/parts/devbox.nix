@@ -8,7 +8,7 @@ let
     "unzip" "zip" "_7zz" "p7zip" "xz" "zstd" "htop" "btop" "iotop" "sqlite" "shellcheck" "patchelf" "dnsutils" "netcat-openbsd" "acl"
     "gcc" "gnumake" "pkg-config" "cmake" "ninja" "clang" "mold" "lld" "ccache" "protobuf"
     "python3" "pipx" "uv" "nodejs_24" "pnpm" "bun" "go" "rustup" "passt" "bubblewrap" "which" "gnused" "gawk" "pciutils" "usbutils"
-    "nvme-cli" "efibootmgr" "dmidecode" "lm_sensors" "sysstat" "xvfb-run" "chromium"
+    "nvme-cli" "efibootmgr" "dmidecode" "lm_sensors" "sysstat" "xvfb-run" "xorg-server" "chromium" "unixtools.xxd" "prettier"
     "biome" "oxlint" "ruff" "ast-grep" "actionlint" "typos" "duckdb" "yq-go"
   ];
   # Rootless Docker for accounts outside the docker group: nixpkgs' wrapper under the name Docker's setup looks for
@@ -34,6 +34,7 @@ let
     "valgrind" "clang-tools" "gopls" "qemu"
     "just" "hyperfine" "delta" "bat" "fzf" "dust" "sd" "xh" "shfmt" "sccache" "entr" "parallel" "pv" "socat"
     "miller" "jc" "gitleaks" "mkcert" "age" "inotify-tools"
+    "android-tools"     # adb and fastboot, for phones; the SDK with its emulator is TOOLS_ANDROID
     "tigervnc" "jwm"    # `box screen` (lib/sbscreen.py): an X server without a display, and a small window manager
   ];
 in
@@ -66,7 +67,9 @@ in
     # A name this nixpkgs doesn't have is skipped. Headers of system libraries aren't here: nix-shell -p.
     environment.systemPackages = map (n: lib.getAttrFromPath (lib.splitString "." n) pkgs)
       (lib.filter (n: lib.hasAttrByPath (lib.splitString "." n) pkgs) (minimal ++ lib.optionals (cfg.profile == "full") full))
-      ++ lib.optional config.virtualisation.docker.enable dockerRootless;
+      ++ lib.optional config.virtualisation.docker.enable dockerRootless
+      # the system's python3 with what agents reach for to look at and change images; a virtual environment doesn't see them
+      ++ lib.optional (cfg.profile == "full") (lib.hiPrio (pkgs.python3.withPackages (p: [ p.numpy p.pillow p.opencv4 ])));
     fonts.packages = lib.optionals (cfg.profile == "full") (with pkgs; [ noto-fonts noto-fonts-color-emoji noto-fonts-cjk-sans dejavu_fonts liberation_ttf ]);
     # Prebuilt Python wheels (numpy, torch), npm modules with native parts and the like look for libstdc++, zlib
     # and friends where a normal Linux has them: every account's programs (shells, `box serve`, T3 and what it

@@ -129,7 +129,8 @@ is enough (`box help guard`).
 - Heavy work: run builds, test suites and data jobs as `heavy -- CMD` (e.g. `heavy -- npm test`). It runs in its own
   group: if memory runs out, that job stops, not your agent session, and your quick commands stay fast meanwhile.
   Output and exit code are unchanged. A job may use a quarter of the RAM. One that needs more is stopped and says so:
-  run it with fewer workers or `heavy -m 12G -- CMD`; the same command again ends the same way.
+  run it with fewer workers or `heavy -m 12G -- CMD`; the same command again ends the same way. A `heavy` job that was
+  stopped from outside says by whom: a program that sent it a signal, or the machine running out of memory.
 - Checks take turns: at most {check_slots} test runs, type checks, lints and builds run at once on the machine
   (vitest, jest, playwright test, tsc, eslint, next/vite build, pytest, cargo build/test/check/clippy, go test/build,
   anything under `heavy`), whoever started them and however. A new one over that is paused before it does any
@@ -163,6 +164,10 @@ shallow 5 s / 18 MB.
 - `--depth=1` (shallow) only for a throwaway read or a one-off build: it breaks `log`/`blame`, merges and rebases,
   and later fetches can be slow. Never on a repo the user will work in.
 - Several branches at once: `git worktree add ../<name> <branch>` (instant, shares objects) instead of a second clone.
+  A new worktree gets its packages by itself in the background (`node_modules`, `.venv`), where the main checkout has them;
+  `npm`, `npx`, `pnpm`, `bun`, `uv` and `python3` wait for that. A plain `node script.mjs` doesn't: run `npm ls` first. For a
+  commit from outside the default branch the packages' own install scripts don't run, and nothing is installed when its package
+  files differ: install yourself once you trust it. Off: the owner sets `FRESH_COPY_INSTALL=0`.
 - Waiting on GitHub Actions: never block the chat on it. Use your host's PR/CI watch tool if it has one, otherwise
   `gh run watch <id> --exit-status` as a background task.
 - Writing or fixing a workflow, include what speeds every later run:
@@ -1188,13 +1193,14 @@ The owner gets a message only for an emergency, or for a decision only they can 
 
 @@ guard
 Claude Code here checks each shell command before it runs (`/usr/lib/sharedbox/sharedbox-cmd-guard`, a hook in
-`~/.claude/settings.json`) and refuses the few that defeat themselves on this machine, saying what to do instead:
+`~/.claude/settings.json`). It refuses the few that defeat themselves on this machine, saying what to do instead:
 - `pkill -f PATTERN`, or `pgrep -f PATTERN` into `kill`: the pattern is also in your own shell's command line, so the
   shell kills itself. Use `pkill -f '[s]erver.py'` (brackets around the first letter) or kill by PID.
 - `nohup`, `setsid`, `disown`: hidden processes nobody can see or stop, gone after the nightly restart. Servers:
   `box serve add`; long jobs: your Bash tool's background mode.
-- `timeout` around a test or build: checks wait their turn here, and `timeout` kills them in the queue.
 - A loop that polls a background task's output file: you're told when it ends; the loop only blocks the chat.
+One it puts right: `timeout` around a test or build is taken out and the command runs in the background, because checks wait
+their turn here and `timeout` kills them in the queue. You are told when it ends.
 When a case really needs one of these, add the comment `# treehouse: ok` to the command. The user can remove the
 hook from `~/.claude/settings.json`; it isn't put back. Codex, Gemini and opencode have no guard: the rules say the same.
 The same hook tells an agent that got its task from another one (a subagent, a T3 delegate) once, when it starts a whole

@@ -321,7 +321,7 @@ parallel starts. Memory and free-space checks still apply. The queue works even 
   shebangs point at store paths).
 - A toolchain in the system: Node, pnpm, bun, Python, uv, pipx, Go, rustup, a JDK, gcc/clang/make/cmake, git,
   gh, ripgrep, fd, jq, yq, sqlite, duckdb, tmux, ffmpeg, ImageMagick, Chromium, xvfb, biome, oxlint, ruff,
-  ast-grep, actionlint, typos, restic.
+  ast-grep, actionlint, typos, restic. The whole list: [tools.md](tools.md).
 - Docker (rootful, as treehouse uses it elsewhere; `docker` group for the owner). A switch never restarts it, nor an
   account's own Docker: that would stop every container. A new Docker counts as an update that needs a restart.
 - Compiling C against system libraries needs `nix-shell -p <lib>`; prebuilt wheels and npm binaries don't.

@@ -82,6 +82,7 @@ Use a Tailscale account you control and a second device for the first dashboard 
 - [docs/multibox.md](docs/multibox.md): linking several machines. [docs/laptop.md](docs/laptop.md): what an agent can suggest to make your own laptop faster. [docs/glossary.md](docs/glossary.md): the words
   treehouse uses.
 - [share/HELP.md](share/HELP.md): what `box help` tells agents, topic by topic.
+- [docs/tools.md](docs/tools.md): every command line tool it installs, from `rg` to `ffmpeg`.
 - [SECURITY.md](SECURITY.md): how access is checked, and how to report a vulnerability.
 - [CONTRIBUTING.md](CONTRIBUTING.md): plain Python and bash, nothing to build. Commands and paths still use the
   project's old name, `sharedbox`.

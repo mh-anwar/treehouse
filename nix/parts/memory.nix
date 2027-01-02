@@ -1,4 +1,4 @@
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 # No machine may freeze from memory pressure (docs/nixos.md 3.5): the same numbers sharedbox-tune applies on
 # other distros, as NixOS options.
 let
@@ -37,9 +37,12 @@ in
       reportInterval = 600;
       enableNotifications = false;
       extraArgs = [
+        "-P" "${pkgs.writeShellScript "treehouse-stop-note" (builtins.readFile ../../bin/sharedbox-stop-note)}"      # notes what it is about to stop, for the job's agent
         "--avoid" "^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|claude|claude[.]exe|codex|codex-exec|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api|nix-daemon)$"
       ];
     };
+
+    systemd.services.earlyoom.serviceConfig = { RuntimeDirectory = "treehouse-stopped"; RuntimeDirectoryMode = "0755"; RuntimeDirectoryPreserve = true; };
 
     # `heavy` jobs of one account, all together (each has its own limit too; system Docker's are in the system's heavy.slice)
     systemd.user.slices.heavy = {

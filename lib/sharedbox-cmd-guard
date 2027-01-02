@@ -1,14 +1,16 @@
 #!/usr/bin/python3 -S
 """cmd-guard: a Claude Code PreToolUse hook (Bash) for the few machine rules agents keep breaking even though their
 rule file says so. Each one has a measured cost on a shared machine, and each has an easy right way, which the
-refusal names. Everything else passes untouched; this never rewrites a command.
+refusal names. One is put right instead of refused (below). Everything else passes untouched.
 
   pkill -f / pgrep -f | kill  the pattern is also in the agent's own shell command line, so the shell kills itself
                               (exit 143/144) and the tool call dies with no output. The [x]yz trick avoids it.
   nohup / setsid / disown     a hidden background process: nobody can see or stop it from the dashboard, and it dies
                               at the nightly restart. Servers: `box serve add`; long jobs: the Bash tool's background
                               mode.
-  timeout around a check      checks wait their turn in the machine's queue, so `timeout` kills them while they wait.
+  timeout around a check      checks wait their turn in the machine's queue, so `timeout` kills them while they wait. The
+                              command runs without it, in the background: the agent is told when it ends, however
+                              long that takes. Whether it may run is still asked as for any other command.
   a loop polling a background
   task's output file          the agent is told when a background task ends; the loop only blocks the chat.
 
@@ -16,7 +18,7 @@ It also tells a helper agent once that it needn't run a whole test suite (lib/sb
 next to the command's result: the command runs as it would have.
 
 `# treehouse: ok` anywhere in the command lets it run anyway (for the rare case the rule doesn't fit).
-Input: the hook's JSON on stdin. Output: nothing (allowed), a deny decision, or a line of context. Never fails closed: any error allows.
+Input: the hook's JSON on stdin. Output: nothing (allowed), a deny decision, a changed command, or a line of context. Never fails closed: any error allows.
 Stdlib only, no site packages (-S): it runs before every shell command, so it has to start in a few milliseconds."""
 
 import json
@@ -44,10 +46,15 @@ RULES = (
      "nohup/setsid/disown start a hidden process: nobody can see or stop it on the dashboard, and it is gone after "
      "the nightly restart. A server: `box serve add NAME --about \"...\" --safe-to-stop -- CMD` (`box help servers`). "
      "A long job: run it with your Bash tool's background mode (run_in_background) and you'll be told when it ends."),
-    (re.compile(CMD + r"timeout\s+(?:-\S+\s+)*[\d.]+[smhd]?\s+(?:env\s+\S+=\S+\s+)*(?:[\w.~-]*/)*(?:" + CHECKS + r")\b"),
-     "Don't wrap tests or builds in `timeout`: checks take turns on this machine, and `timeout` kills one while it "
-     "waits in line. Run it without `timeout`; if it may take over a minute, use your Bash tool's background mode."),
 )
+# `timeout [options] 300 ` in front of a check; group 1 is what comes before it
+TIMEOUT = re.compile(r"(" + CMD + r"(?:\w+=[^\s;&|'\"]*\s+)*)(?:[\w./-]*/)?timeout\s+(?:-[ks]\s+\S+\s+|-\S+\s+)*[\d.]+[smhd]?\s+"
+                     r"(?=(?:env\s+)?(?:\w+=\S+\s+)*(?:[\w.~-]*/)*(?:" + CHECKS + r")\b)")
+# a quoted text that is a command itself: `bash -c "timeout 300 npm test"`, `ssh host '...'`
+RUNS_TEXT = re.compile(r"(?:^|[\s/])(?:bash|sh|zsh|ssh|eval|docker|podman|heavy|box|nix-shell|nix)\s[^;&|\n]*$")
+BACKGROUND_MS = 7200000     # the longest Claude Code lets a background command run; what the agent had set would cut it off
+TIMEOUT_NOTE = ("[treehouse] `timeout` was taken out of this command and it runs in the background: checks take turns on this machine, "
+                "and `timeout` kills one while it waits. You are told when it ends, so don't poll or start it again.")
 POLL = re.compile(r"\b(?:until|while)\b[^\n]*?/tasks/[^\s'\"]+\.output[^\n]*?\bsleep\b"
                   r"|\b(?:until|while)\b[^\n]*?\bsleep\b[^\n]*?/tasks/[^\s'\"]+\.output", re.S)
 POLL_WHY = ("Don't poll a background task's output in a loop: you are told when a background task ends, and the "
@@ -59,20 +66,66 @@ SUITE = re.compile(r"\b(?:tests?|t|vitest|jest|mocha|pytest|unittest|nextest)\b"
 HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w-]*)\2")
 
 
-def strip_heredocs(cmd):
-    """The command without the bodies of its here-documents: text written to a file or a commit message (release
-    notes that mention a blocked command) is data, not a command."""
+def parts(cmd):
+    """The command's lines as [(line, whether it is a command)]: the body of a here-document isn't, it is text written to a
+    file or a commit message (release notes that mention a blocked command)."""
     out, lines, i = [], cmd.split("\n"), 0
     while i < len(lines):
         line = lines[i]
-        out.append(line)
+        out.append((line, True))
         i += 1
         for dash, _, word in HEREDOC.findall(line):
             while i < len(lines) and (lines[i].lstrip("\t") if dash else lines[i]) != word:
+                out.append((lines[i], False))
                 i += 1
             if i < len(lines):
-                out.append(lines[i])
+                out.append((lines[i], True))
                 i += 1
+    return out
+
+
+def strip_heredocs(cmd):
+    return "\n".join(line for line, is_cmd in parts(cmd) if is_cmd)
+
+
+def open_quote(text):
+    """Where the quote that is still open at the end of `text` starts, or -1."""
+    q, at, i = "", -1, 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and q != "'":
+            i += 1
+        elif q:
+            if c == q:
+                q, at = "", -1
+        elif c in "'\"":
+            q, at = c, i
+        i += 1
+    return at
+
+
+def without_timeout(cmd):
+    """The command with `timeout` taken from its checks; the same text when there is none."""
+    if "timeout" not in cmd or OVERRIDE in cmd:
+        return cmd
+
+    def fix(block):
+        def one(m):
+            at = open_quote(block[:m.start() + len(m.group(1))])
+            return m.group(1) if at < 0 or RUNS_TEXT.search(block[:at]) else m.group(0)
+        return TIMEOUT.sub(one, block)
+
+    out, block = [], []
+    for line, is_cmd in parts(cmd):
+        if is_cmd:
+            block.append(line)
+            continue
+        if block:
+            out.append(fix("\n".join(block)))
+            block = []
+        out.append(line)
+    if block:
+        out.append(fix("\n".join(block)))
     return "\n".join(out)
 
 
@@ -108,15 +161,23 @@ def main():
         ev = json.load(sys.stdin)
         if ev.get("tool_name") != "Bash":
             return
-        why = decide(ev.get("tool_input") or {})
+        given = ev.get("tool_input") or {}
+        why = decide(given)
+        cmd = str(given.get("command") or "")
+        new = "" if why else without_timeout(cmd)
     except Exception:  # noqa: BLE001 - a broken guard must never block the agent
         return
     if why:
         why += f" (If this case really needs it, add the comment `# {OVERRIDE}` to the command.)"
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                  "permissionDecisionReason": why}}))
-    elif (line := suite_note(ev)):    # no decision in it: whether the command may run is asked as always
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": line}}))
+        return
+    out, line = {}, suite_note(ev)
+    if new != cmd:
+        out["updatedInput"] = {**given, "command": new, "run_in_background": True, "timeout": BACKGROUND_MS}
+        line = TIMEOUT_NOTE + (" " + line if line else "")
+    if line:    # no decision in it: whether the command may run is asked as always
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **out, "additionalContext": line}}))
 
 
 if __name__ == "__main__":

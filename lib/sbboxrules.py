@@ -148,9 +148,9 @@ def tools_text():
     """`box help requests`: what this machine really has. Names only: an agent asks --version when it matters."""
     tv = tools()
     out = [tv[k]["label"] for k in ("node", "python3", "uv", "go", "rustup", "java", "gcc", "git", "gh", "rg", "fd", "jq", "sqlite3",
-                                    "tmux", "xvfb-run") if k in tv]
+                                    "tmux", "xvfb-run", "Xvfb", "adb", "xxd", "prettier") if k in tv]
     if sb.tools_profile(CFG) == "full":
-        out += ["clang", "cmake", "ninja", "mold", "sccache", "Ruby", "PHP", ".NET", "Elixir", "ffmpeg", "ImageMagick", "LaTeX", "LibreOffice",
+        out += ["NumPy, Pillow and OpenCV in python3", "clang", "cmake", "ninja", "mold", "sccache", "Ruby", "PHP", ".NET", "Elixir", "ffmpeg", "ImageMagick", "LaTeX", "LibreOffice",
                 "pandoc", "poppler", "tesseract", "graphviz", "QEMU", "Noto fonts with emoji and CJK", "psql/mysql/redis clients", "gdb",
                 "valgrind", "strace", "shellcheck", "just", "hyperfine", "delta", "xh", "fzf", "bat", "yq (jq for YAML/TOML)"]
     return ", ".join(out) or "run `box agents` to see"

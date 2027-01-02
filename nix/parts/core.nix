@@ -356,6 +356,12 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
       fetch.writeCommitGraph = true;
       gc.writeCommitGraph = true;
       protocol.version = 2;
+      # A new worktree gets its project's packages (lib/sharedbox-fresh-copy). git calls this with the commit before, all
+      # zeros for a new copy, so an ordinary checkout costs one shell. It always succeeds: git passes its exit code on.
+      hook.treehouse-fresh-copy = {
+        event = "post-checkout";
+        command = "f() { case $1 in *[!0]*) ;; *) [ -x /usr/lib/sharedbox/sharedbox-fresh-copy ] && /usr/lib/sharedbox/sharedbox-fresh-copy hook ;; esac; :; }; f";
+      };
     };
   };
   # cron/at sessions would skip the account slices: there is no cron on a treehouse NixOS machine

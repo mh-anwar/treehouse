@@ -2,7 +2,8 @@
 """sharedbox-heavy-run LIMIT CMD ARGS...: what bin/sharedbox-heavy starts inside a job's own memory group.
 
 It runs CMD and stays behind it, so that a job stopped for its memory says so. All its agent saw was "Killed" or exit
-code 143, which reads like a passing problem: one ran the same build five times, each stopped at the same limit. The
+code 143, which reads like a passing problem: one ran the same build five times, each stopped at the same limit. The same
+goes for a job another program stopped: it says which one, from the signal itself or from what earlyoom noted. The
 group is gone a moment after its last process, so only a process in it can still read why.
 CMD's output, exit code and signals are as if it ran directly: a signal sent to this process goes to CMD, and what ends
 CMD ends this process the same way.
@@ -14,6 +15,7 @@ import os
 import resource
 import signal
 import sys
+import time
 
 FORWARD = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2)
 SI_KERNEL = 0x80      # Ctrl-C in a terminal: the kernel sent it to CMD too
@@ -22,12 +24,21 @@ MOST = 0.75           # of the RAM: what heavy.slice allows all heavy jobs of an
 UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 
 
+STOPPED = os.environ.get("TREEHOUSE_STOPPED", "/run/treehouse-stopped/log")   # bin/sharedbox-stop-note
+
+
+def group(proc="/proc/self/cgroup"):
+    try:
+        with open(proc) as f:
+            return next(ln.rstrip("\n")[3:] for ln in f if ln.startswith("0::"))
+    except (OSError, StopIteration):
+        return ""
+
+
 def group_events(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
     """memory.events of the group this process is in, as {name: count}."""
     try:
-        with open(proc) as f:
-            path = next(ln.rstrip("\n")[3:] for ln in f if ln.startswith("0::"))
-        with open(f"{root}{path}/memory.events") as f:
+        with open(f"{root}{group(proc)}/memory.events") as f:
             return {k: int(v) for k, v in (ln.split() for ln in f)}
     except (OSError, ValueError, StopIteration):
         return {}
@@ -57,6 +68,47 @@ def why(ev, limit, ram):
             + (f", or more memory: `heavy -m {big} -- CMD`." if big else "; this machine can't give it much more memory."))
 
 
+def freed(since, path, mine):
+    """The program of this job that earlyoom stopped since then, or "". `mine` is this job's own group: without one
+    (no systemd user manager) the group is the whole session's, and nothing is said."""
+    if not mine.endswith(".scope"):
+        return ""
+    try:
+        with open(path) as f:
+            for ln in f:
+                at, _, _, where, name = ln.split()
+                if int(at) >= int(since) and where == mine:
+                    return name
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def sender(info):
+    """(signal, number, name) of whoever sent this process a signal. Asked at once: it may be gone a moment later."""
+    name = ""
+    if info.si_pid:
+        try:
+            with open(f"/proc/{info.si_pid}/comm") as f:
+                name = f.read().strip()
+        except OSError:
+            pass
+    return info.si_signo, info.si_pid, name
+
+
+def who(sent, freed_name):
+    """What to tell whoever started a job that was ended by a signal, when its own memory group had no part in it."""
+    if freed_name:
+        return (f"[treehouse] the machine was almost out of memory, and earlyoom stopped this job (its program `{freed_name}`) to keep the "
+                "rest running. Nothing is wrong with the job itself: run it again when fewer others run (`box status`).")
+    if not sent:
+        return ""
+    sig, pid, name = sent
+    by = f"`{name}` (process {pid})" if name else f"process {pid}, which has ended since" if pid else "a program outside this session"
+    return (f"[treehouse] this job didn't fail by itself: {by} stopped it with {signal.Signals(sig).name}. "
+            "If that wasn't meant, run it again.")
+
+
 def start(cmd, mask):
     """CMD as a child that ends with this process, with the signal mask this one was started with."""
     libc = ctypes.CDLL(None)
@@ -79,16 +131,19 @@ def start(cmd, mask):
 
 
 def wait(pid):
-    """CMD's exit status; signals that arrive meanwhile are passed on."""
+    """CMD's exit status and who sent the last signal to end it; signals that arrive meanwhile are passed on."""
+    sent = None
     while True:
         s = signal.sigwaitinfo({signal.SIGCHLD, *FORWARD})
         if s.si_signo != signal.SIGCHLD:
             if s.si_code != SI_KERNEL:
+                if s.si_signo in (signal.SIGTERM, signal.SIGHUP):
+                    sent = sender(s)
                 os.kill(pid, s.si_signo)   # not reaped yet, so the number is still CMD's
             continue
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
-            return status
+            return status, sent
 
 
 def my_turn():
@@ -115,8 +170,11 @@ def main(argv):
     my_turn()
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD, *FORWARD})
-    status = wait(start(cmd, mask))
+    began = time.time()
+    status, sent = wait(start(cmd, mask))
     text = why(group_events(), limit, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    if not text and status:
+        text = who(sent, freed(began, STOPPED, group()))
     if text:
         try:
             os.write(2, (text + "\n").encode())
