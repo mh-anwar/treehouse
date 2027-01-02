@@ -27,6 +27,7 @@ import sbfed  # noqa: E402
 import sbfollow  # noqa: E402
 import sbsuccessor  # noqa: E402
 import sbsuccessorsite as site  # noqa: E402
+import sbsuccessorgroup as group  # noqa: E402
 import sbt3refresh  # noqa: E402
 import sbunits  # noqa: E402
 import sbwitness  # noqa: E402
@@ -193,6 +194,8 @@ def stop_role_services(deadline=None):
     except OSError:
         failure = "could not revoke the local permit"
     targets = [(["systemctl"], u) for u in MOVABLE_SYSTEM_UNITS]
+    if group.members():
+        targets.extend((["systemctl"], u) for u in [group.GUARD, *group.units(group.members())])
 
     def call(cmd):
         remaining = deadline - boottime()
@@ -230,7 +233,7 @@ def stop_role_services(deadline=None):
 
 def _promote_movable_services():
     """Start movable role services after taking over the main role."""
-    subprocess.run(["systemctl", "start", site.SITE], check=True, timeout=30)
+    subprocess.run(["systemctl", "start", group.GUARD if group.members() else site.SITE], check=True, timeout=30)
     for unit in MOVABLE_SYSTEM_UNITS:
         if unit != site.SITE and (unit == "sharedbox-cloudflared.service" or sbunits.is_enabled(unit)):
             subprocess.run(["systemctl", "start", unit], capture_output=True, check=False, timeout=30)
@@ -305,10 +308,13 @@ def publish_grant(node, reply, held_permit):
         write_lease(node.epoch, node.permit_until_mono, node.name, reply.get("homes"))
     if resume:
         _promote_movable_services()
+    elif group.members():
+        subprocess.run(["systemctl", "start", group.GUARD], check=True, timeout=5)
     return True
 
 
 def cmd_run(a):
+    backend = group if group.members() else site
     cfg = sb.load_config()
     mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
     if mode not in ("watch", "active"):
@@ -354,14 +360,14 @@ def cmd_run(a):
                     if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
                         _save_runtime(node)
                         if not held_permit or sbfed.role(cfg) != "primary":
-                            site.activate(sb.load_config(), node.epoch)
+                            backend.activate(sb.load_config(), node.epoch)
                         held_permit = publish_grant(node, rep, held_permit and resumed)
                         resumed = held_permit
                     elif rep.get("epoch"):
                         prev_ep = node.epoch
                         node.sync_view(rep, boottime())
                         if node.epoch > prev_ep and rep.get("main"):
-                            site.returned(node.main, rep.get("capture"))
+                            backend.returned(node.main, rep.get("capture"))
                             sb.write_json_durable(auth_path, {
                                 "v": 1, "epoch": int(rep["epoch"]), "main": str(rep["main"]),
                                 "members": list(rep.get("members") or node.members),
@@ -374,20 +380,20 @@ def cmd_run(a):
                     node.sync_view(view, boottime())
                     if node.epoch > prev_ep and view.get("main"):
                         if node.main != me and auth.get("main") == me:
-                            site.returned(node.main, view.get("capture"))
+                            backend.returned(node.main, view.get("capture"))
                         sb.write_json_durable(auth_path, {
                             "v": 1, "epoch": int(view["epoch"]), "main": str(view["main"]),
                             "members": list(view.get("members") or node.members),
                             "counter": int(view.get("counter") or 0),
                         }, mode=0o600)
                     extra_wait = _rank_extra_wait(cfg, me)
-                    if view.get("managed") and not view.get("restarting") and sbt3refresh.target(cfg) == me and (
+                    if view.get("managed") and not view.get("restarting") and (backend is group or sbt3refresh.target(cfg) == me) and (
                             extra_wait is not None and node.candidate_ready(boottime())) and (
                             node.observed_wait(boottime()) >= node.wait_s + extra_wait) and probe_control_write():
                         if boottime() < next_drill:
                             raise ValueError("Waiting before retrying the standby restore drill")
                         next_drill = boottime() + 300
-                        capture = site.prepare(cfg, node.main, node.epoch)
+                        capture = backend.prepare(cfg, node.main, node.epoch)
                         send_m = boottime()
                         rep = send("/takeover", {
                             "managed": True, "capture": capture, "expected_epoch": node.epoch,
@@ -398,7 +404,7 @@ def cmd_run(a):
                         if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
                             sb.write_json_durable(auth_path, rep, mode=0o600)
                             _save_runtime(node)
-                            site.activate(sb.load_config(), node.epoch)
+                            backend.activate(sb.load_config(), node.epoch)
                             held_permit = publish_grant(node, rep, False)
                             resumed = held_permit
                 seen["error"] = ""

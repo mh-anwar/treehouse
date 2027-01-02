@@ -88,7 +88,12 @@ def gather():
     pending, note = sb.pending_shutdown(), sb.read_json(RESTART, {}) or {}
     if not pending and time.time() - note.get("ts", 0) > 900:
         note = {}               # said long ago, and the machine is still up: that restart didn't happen
-    return {"setup": unit("treehouse-setup.service"), "tools": unit("treehouse-tools-first.service"), "tools_there": bool(tools),
+    try:
+        with open("/etc/treehouse/start-address") as src:
+            address = src.read(201).strip()
+    except OSError:
+        address = ""
+    return {"start_address": address, "setup": unit("treehouse-setup.service"), "tools": unit("treehouse-tools-first.service"), "tools_there": bool(tools),
             "missing": missing_tools(tools), "incomplete": os.path.exists(TOOLS_RETRY), "tailscale": ts, "link": link,
             "online": ts == "Running" or sh(["curl", "-sfI", "--max-time", "8", "-o", "/dev/null",
                                              "https://cache.nixos.org/nix-cache-info"]).returncode == 0,
@@ -135,7 +140,11 @@ def decide(f):
                          "again": "Another try follows by itself." if f["tools"] == "retry" else "Ask your agent."}, steps
     if f["old_version"]:
         return "TH-62", {}, steps
-    return "TH-60", {"machine": f["machine"], "port": f["port"]}, steps
+    if f.get("start_address"):
+        return "TH-60", {"address": f["start_address"], "next": "Sign in to open the app."}, steps
+    return "TH-60", {"machine": f["machine"], "port": f["port"],
+                     "address": f"http://{f['machine']}:{f['port']}/",
+                     "next": "Use another device on your Tailscale. Sign in with a provider and choose Open T3."}, steps
 
 
 def qr(link):

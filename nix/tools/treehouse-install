@@ -534,13 +534,19 @@ def connect():
 def connect_alone(wifi):
     """Like connect(), with nobody there: the cable, else the network on the stick, for as long as it takes. That network
     goes to the machine either way, as the plan said: it may be installed at a cable and used without one."""
-    conf = wifi_conf(wifi["name"], wifi.get("password", "")) if wifi else None
+    networks = [wifi] if wifi else []
+    if wifi and wifi.get("hotspot"):
+        networks.append(wifi["hotspot"])
+    conf = None
+    for net in networks:
+        block = wifi_conf(net["name"], net.get("password", ""))
+        conf = conf + block.partition("\n")[2] if conf else block
     while True:
         for _ in range(5):
             if online():
                 return conf
             time.sleep(2)
-        if wifi and try_wifi(wifi["name"], wifi.get("password", "")):
+        if any(try_wifi(net["name"], net.get("password", "")) for net in networks):
             return conf
         screen.show("TH-12")
         time.sleep(10)
@@ -773,7 +779,7 @@ def write_config(a, url, release):
     data = [d for d in setup.unmounted_disks() if d["label"].lower().startswith("data")]
     write(f"{etc}/treehouse.nix", setup.treehouse_nix(facts(a, data)))
     write(f"{etc}/treehouse-packages.json", "[]\n")
-    write(f"{etc}/flake.nix", setup.FLAKE.format(url=q(setup.DEFAULT_URL), host=a["host"]))
+    write(f"{etc}/flake.nix", setup.system_flake(setup.DEFAULT_URL, a["host"], a.get("start_app")))
     # the release by its commit in flake.lock, the way treehouse's own updates do it
     run(["nix", "flake", "lock", f"path:{etc}", "--override-input", "treehouse", url],
         "Downloading treehouse", "TH-35")
@@ -824,6 +830,11 @@ def written():
 
 
 def install(a, url):
+    if a.get("start_app"):
+        app = a["start_app"]
+        output = "nixosModules.default" if app["kind"] == "module" else "packages.x86_64-linux.default"
+        run(["nix", "eval", "--raw", "--apply", "builtins.typeOf", f"{app['source']}#{output}"],
+            "Checking the chosen app", "TH-38")
     if a.get("authkey"):
         a["tailscale"] = tailscale_key(a["host"], a["authkey"])
         if not a["tailscale"]:
@@ -932,9 +943,13 @@ def auto_answers():
          "nopasswd": bool(d.get("nopasswd")), "zone": d.get("zone", "UTC"), "join": d.get("join", ""),
          "join_code": d.get("join_code", ""), "others": d.get("others", []), "authkey": d.get("authkey", ""), "tailscale": False, "wifi": d.get("wifi"),
          "drive": d.get("drive"), "source": d.get("source", ""), "settings": {k: str(v) for k, v in (d.get("settings") or {}).items()}}
+    if "start_app" in d:
+        a["start_app"] = d["start_app"]
     problem = stick.problem_with(a) or check_zone(a["zone"])
     if not problem and a["wifi"] and "password" not in a["wifi"]:
         problem = "The Wi-Fi password field is missing."
+    if not problem and a["wifi"] and "hotspot" in a["wifi"] and not a["wifi"]["hotspot"].get("password"):
+        problem = "The hotspot password is missing."
     if problem:
         raise Failed(f"The answers on this stick aren't complete. {problem} Make the stick again.", "TH-30")
     if a["join_code"]:

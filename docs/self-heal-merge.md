@@ -4,7 +4,31 @@ Off by default. A treehouse installation never gets merge rights by joining a gr
 isolated repair agent sign fixes for this repository. The agent opens a pull request. GitHub verifies the
 signature and tests before merging. A merge makes no release and changes no running machine.
 
-## One-time setup for a maintainer
+There are two ways. The short one uses the maintainer's own GitHub sign-in. The signed one suits an isolated repair
+agent without any right to merge.
+
+## The short way
+
+For a maintainer whose account can already merge in the repository. In `~/.config/treehouse/repair-signer.json` of
+that account, on **one** machine with T3 Code:
+
+```json
+{"repo": "ada/treehouse", "merge": true}
+```
+
+Every 10 minutes treehouse (`lib/sbhealmerge.py`) looks at that account's open `self-heal(area): ...` pull requests that carry a
+`Self-healed:` trailer. It brings the oldest healthy one up to date with main, waits for its checks and merges it when GitHub
+calls it clean. One at a time. It stays within the branch rules and merges exactly the commit that was checked.
+Keep the ruleset from step 1 below, it is what makes the checks count.
+
+It leaves alone: drafts, forks, other people's pull requests, requested changes, conflicts, a failed check, and anything that
+touches `.github/`, `share/crash-review/`, the top-level agent instructions or this feature itself. To hold one repair, make it a
+draft. To stop all of them, remove `"merge": true`.
+
+Everything that can open pull requests as this account can then get a passing repair merged. That is the same
+trust the account's sign-in already carries. Use the signed way where it isn't.
+
+## The signed way: one-time setup for a maintainer
 
 1. Apply an active GitHub branch ruleset to `main`. Require both `lint` and `vm` in the same rule and
    turn on **Require branches to be up to date before merging**. Give GitHub Actions no bypass.

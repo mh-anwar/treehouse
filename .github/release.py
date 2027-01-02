@@ -438,7 +438,7 @@ def image_files(iso, out, sha):
     with open(os.path.join(out, IMAGE + ".sha256"), "w") as f:
         f.writelines(f"{p['sha256']}  {p['name']}\n" for p in parts)
     with open(os.path.join(out, IMAGE_INFO), "w") as f:
-        json.dump({"answers": 1, "commit": sha, "size": size, "sha256": whole.hexdigest(), "parts": parts,
+        json.dump({"answers": 1, "hotspot": True, "start_app": True, "commit": sha, "size": size, "sha256": whole.hexdigest(), "parts": parts,
                    "zones": sorted(zoneinfo.available_timezones())}, f, indent=1)
     output(sha256=whole.hexdigest())
     return 0
