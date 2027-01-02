@@ -328,6 +328,27 @@ class HookInstall(unittest.TestCase):
         sbboxrules.sync_balance_hook()
         self.assertEqual(self.pre(), [dict(old, matcher=b.HOOK_MATCHER), mine])
 
+    def test_existing_accounts_get_gradles_idle_time_once(self):
+        folder, line = os.path.join(self.home, ".gradle"), "org.gradle.daemon.idletimeout=900000\n"
+        path = os.path.join(folder, "gradle.properties")
+        sbboxrules.sync_gradle_idle()
+        self.assertFalse(os.path.exists(folder))        # Gradle was never used: asked again next time
+        for cur, added in (("org.gradle.jvmargs=-Xmx8g", True), ("org.gradle.daemon.idletimeout = 60000\n", False),
+                           ("# org.gradle.daemon.idletimeout=1\n", True), (None, True)):
+            shutil.rmtree(self.home)
+            os.makedirs(folder)
+            if cur is not None:
+                with open(path, "w") as f:
+                    f.write(cur)
+            sbboxrules.sync_gradle_idle()
+            with open(path) as f:
+                got = f.read()
+            self.assertTrue(got.startswith(cur or ""))
+            self.assertEqual("\n" + line in got, added, cur)
+        os.remove(path)
+        sbboxrules.sync_gradle_idle()
+        self.assertFalse(os.path.exists(path))          # taken out by somebody: stays out
+
     def test_fresh_settings_use_the_same_absolute_commands(self):
         root = sbtestenv.ROOT
         with open(os.path.join(root, "share", "skel", ".claude", "settings.json")) as f:
