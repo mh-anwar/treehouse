@@ -50,7 +50,7 @@ ANSWERS_NAME = "treehouse-auto.json"
 ANSWERS_SIZE = 64 * 1024
 CHUNK = 4 << 20                 # a multiple of every sector size
 HEAD = 4 << 20                  # the partition table and the start of the file system: written last
-SECRETS = {"tailscale-key": "authkey", "wifi-password": "wifi"}
+SECRETS = {"tailscale-key": "authkey", "wifi-password": "wifi", "hotspot-password": "hotspot", "join-code": "join_code"}
 MAC, WINDOWS = sys.platform == "darwin", os.name == "nt"
 RESERVED = {"root", "nixos", "nobody", "sharedbox", "sbshared", "friends", "daemon", "sshd", "messagebus", "wheel",
             "users", "docker", "adm", "kvm", "ssh-users", "systemd-journal"}
@@ -68,7 +68,7 @@ class NoImage(Stop):
 def sh(cmd, timeout=60, **kw):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
@@ -139,6 +139,15 @@ def key_line(key):
 
 def problem_with(a, zones=None):
     """The first thing wrong with a complete set of answers, or None. The installer asks the same function."""
+    app = a.get("start_app")
+    if app is not None:
+        if (not isinstance(app, dict) or app.get("kind") not in ("module", "package")
+                or not re.fullmatch(r"github:[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/[0-9a-f]{40}", str(app.get("source", "")))):
+            return "Choose a trusted app flake pinned to a full GitHub commit."
+        address = app.get("address")
+        if (not isinstance(address, str) or len(address) > 180
+                or not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~/-]*)?", address)):
+            return "Give the app's HTTPS sign-in address without keys, query or fragment."
     drive = a.get("drive")
     if drive is not None and (not isinstance(drive, dict)
                               or not isinstance(drive.get("model", ""), str)
@@ -164,7 +173,12 @@ def problem_with(a, zones=None):
     if a.get("wifi") is not None:
         if not isinstance(a["wifi"], dict):
             return "The Wi-Fi details are incomplete."
-        return check_wifi(a["wifi"].get("name"), a["wifi"].get("password", ""))
+        for net in [a["wifi"]] + ([a["wifi"]["hotspot"]] if "hotspot" in a["wifi"] else []):
+            if not isinstance(net, dict):
+                return "The Wi-Fi details are incomplete."
+            problem = check_wifi(net.get("name"), net.get("password", ""))
+            if problem:
+                return problem
     return None
 
 
@@ -217,7 +231,8 @@ def lsblk_drives(tree):
                 walk(n.get("children") or [])
         walk([d])
         yes = (True, 1, "1")
-        out.append({"dev": d["path"], "model": " ".join(((d.get("vendor") or "") + " " + (d.get("model") or "")).split()),
+        out.append({"dev": d["path"], "disk_model": " ".join((d.get("model") or "").split()),
+                    "model": " ".join(((d.get("vendor") or "") + " " + (d.get("model") or "")).split()),
                     "serial": (d.get("serial") or "").strip(), "size": int(d.get("size") or 0), "usb": d.get("tran") == "usb",
                     "removable": d.get("rm") in yes, "readonly": d.get("ro") in yes, "virtual": d.get("type") == "loop",
                     "system": any(m == "[SWAP]" or not m.startswith(("/media/", "/run/media/", "/mnt/")) for m in mounts),
@@ -400,15 +415,39 @@ def password_step():
     return "NOT POSSIBLE FROM HERE: this account can't write to a drive without a password, and there is no window to ask in."
 
 
+def wifi_here():
+    """Names only. Never request stored passwords or turn on a radio."""
+    if WINDOWS:
+        listing = sh(["netsh", "wlan", "show", "interfaces"], 8).stdout
+        names = re.findall(r"^\s*SSID\s*:\s*(.+)$", listing, re.M)
+    elif MAC:
+        ports = sh(["networksetup", "-listallhardwareports"], 8).stdout
+        names = []
+        for dev in re.findall(r"Hardware Port: (?:Wi-Fi|AirPort)\nDevice: (en\d+)", ports):
+            line = sh(["networksetup", "-getairportnetwork", dev], 8).stdout
+            if line.startswith("Current Wi-Fi Network: "):
+                names.append(line.split(": ", 1)[1].rstrip("\n"))
+    else:
+        names = sh(["nmcli", "-t", "--escape", "no", "-f", "SSID", "device", "wifi", "list", "--rescan", "no"], 8).stdout.splitlines()
+        if not names:
+            names = sh(["iwgetid", "-r"], 5).stdout.splitlines()
+    return list(dict.fromkeys(n for n in names if not check_wifi(n, "") and n != "<redacted>"))[:20]
+
+
 def look():
     wsl = not (MAC or WINDOWS) and "microsoft" in platform.release().lower()
     ds = [{**d, "why_not": why_not(d)} for d in drives()]
-    return {"system": "macOS" if MAC else "Windows" if WINDOWS else "Linux", "machine": platform.machine(),
+    peers = tailnet()
+    host = next(f"treehouse-{i}" for i in range(1, len(peers or []) + 2) if f"treehouse-{i}" not in (peers or []))
+    return {"wifi_networks": wifi_here(), "suggested_host": host,
+            "local_drives": [{"model": d.get("disk_model", d["model"]), "size": d["size"], "serial_end": d["serial"][-6:]}
+                             for d in ds if not d["usb"] and not d["virtual"] and not d["removable"]],
+            "system": "macOS" if MAC else "Windows" if WINDOWS else "Linux", "machine": platform.machine(),
             "note": "Linux inside Windows can't see USB sticks: run this with Windows' own Python." if wsl else "",
             "treehouse_machine": treehouse_here(), "sticks": [d for d in ds if not d["why_not"]],
             "refused": [{"dev": d["dev"], "model": d["model"], "why": d["why_not"]} for d in ds if d["why_not"] and d["usb"]],
             "free_here": shutil.disk_usage(os.path.expanduser("~")).free, "time_zone": zone_here(), "ssh_keys": keys_here(),
-            "tailscale_machines": tailnet(), "account": re.sub(r"[^a-z0-9-]", "", os.path.basename(os.path.expanduser("~")).lower()),
+            "tailscale_machines": peers, "account": re.sub(r"[^a-z0-9-]", "", os.path.basename(os.path.expanduser("~")).lower()),
             "password_step": password_step()}
 
 
@@ -463,12 +502,33 @@ def drop(*names):
 def secret_window(what):
     """Ask in a window of the system, so that a secret never goes through a chat. None: there is no window here."""
     label = {"tailscale-key": "Paste the one-time Tailscale key for the new treehouse machine.",
+             "join-code": "Paste the one-time code from Add a machine on the main dashboard.",
+             "hotspot-password": "Type the password of the phone hotspot for backup internet.",
              "wifi-password": "Type the password of the Wi-Fi network the new treehouse machine should use."}[what]
     if MAC:
         r = sh(["osascript", "-e", f'text returned of (display dialog "{label}" with title "treehouse" default answer "" '
                 'with hidden answer buttons {"Cancel", "OK"} default button "OK")'], 600)
     elif WINDOWS:
-        r = powershell(f"(Get-Credential -UserName 'treehouse' -Message '{label}').GetNetworkCredential().Password", 600)
+        # The agent has no interactive console. Use a masked desktop dialog.
+        r = powershell(f"""
+Add-Type -AssemblyName PresentationFramework
+$window = New-Object Windows.Window
+$window.Title = 'treehouse'
+$window.SizeToContent = 'WidthAndHeight'
+$panel = New-Object Windows.Controls.StackPanel
+$panel.Margin = 16
+$text = New-Object Windows.Controls.TextBlock
+$text.Text = '{label}'
+$inputBox = New-Object Windows.Controls.PasswordBox
+$ok = New-Object Windows.Controls.Button
+$ok.Content = 'OK'
+$ok.IsDefault = $true
+$ok.Add_Click({{ $window.DialogResult = $true }})
+$text,$inputBox,$ok | ForEach-Object {{ [void]$panel.Children.Add($_) }}
+$window.Content = $panel
+if ($window.ShowDialog() -ne $true) {{ exit 1 }}
+[Console]::Write($inputBox.Password)
+""", 600)
     elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         if shutil.which("zenity"):
             r = sh(["zenity", "--password", "--title", label], 600)
@@ -495,6 +555,9 @@ def cmd_secret(a):
     if a.what == "tailscale-key":
         value = value.strip()
         problem = check_authkey(value)
+    elif a.what == "join-code":
+        value = joining_code(value)
+        problem = None
     else:
         problem = check_wifi("x", value) or (None if value else "That was empty.")
     if problem:
@@ -547,7 +610,8 @@ def find_image(tag=""):
     parts = [{**p, "url": assets.get(p["name"], "")} for p in m["parts"]]
     if not all(p["url"].startswith("https://") for p in parts):
         raise Stop(f"The release {tag} is still being published. Try again in a few minutes.")
-    return {"tag": tag, "commit": m["commit"], "size": m["size"], "sha256": m["sha256"], "parts": parts, "zones": m.get("zones") or []}
+    return {"tag": tag, "commit": m["commit"], "size": m["size"], "sha256": m["sha256"], "parts": parts, "zones": m.get("zones") or [],
+            "hotspot": m.get("hotspot") is True, "start_app": m.get("start_app") is True}
 
 
 def sha256_of(path, progress=None):
@@ -663,6 +727,17 @@ def answers_from(a, image):
            "wifi": {"name": a.wifi} if a.wifi is not None else None,
            "drive": drive_wanted(a.drive) if a.drive else None,
            "settings": shared_settings() if a.like_this_machine else {}}
+    if a.app_module or a.app_package or a.app_address:
+        if image.get("tag") and not image.get("start_app"):
+            raise Stop("This installer release cannot install a first app. Choose a newer image.")
+        ans["start_app"] = {"kind": "module" if a.app_module else "package",
+                            "source": a.app_module or a.app_package, "address": a.app_address}
+    if a.hotspot:
+        if image.get("tag") and not image.get("hotspot"):
+            raise Stop("This installer release supports one network. Use --wifi for the hotspot or choose a newer image.")
+        if not a.wifi or a.hotspot == a.wifi:
+            raise Stop("Give --hotspot a different name from --wifi. For a hotspot alone use --wifi.")
+        ans["wifi"]["hotspot"] = {"name": a.hotspot}
     if a.source:
         ans["source"] = a.source
     checked = {**ans, "keys": [k for k in keys if k != NEW_KEY] or ([SAMPLE_KEY] if keys else [])}
@@ -714,6 +789,22 @@ foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityId
         raise Stop(f"{path} can't be read as a private file.") from None
 
 
+def joining_code(code):
+    if code.startswith("{"):
+        try:
+            code = json.loads(code)["code"]
+        except (ValueError, KeyError, TypeError):
+            raise Stop("No joining code in the file.") from None
+    # This file runs on its own on the computer writing the stick. The installer checks the code with
+    # the main machine before writing a drive. Reject typing errors here too.
+    alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    raw = re.sub(r"[\s-]+", "", str(code)).upper().translate(str.maketrans("OIL", "011"))
+    if (len(raw) != 25 or raw[0] not in "0123" or any(c not in alphabet for c in raw)
+            or raw[-1] != alphabet[hashlib.sha256(("treehouse-join-code:" + raw[:-1]).encode()).digest()[0] & 31]):
+        raise Stop("The file doesn't contain a valid joining code.")
+    return raw
+
+
 def secrets_for(a):
     """{authkey, wifi password} from the private files. Read again when the stick is written."""
     def one(path, name):
@@ -737,23 +828,16 @@ def secrets_for(a):
     if a["join"] and not key:
         raise Stop("A machine that joins others needs a one-time Tailscale key first: treehouse-stick secret tailscale-key")
     secrets = {"authkey": key, "wifi": pw}
-    if a.get("join_code_file"):
+    if a.get("hotspot"):
+        password = one("", "hotspot-password")
+        if not password or check_wifi(a["hotspot"], password):
+            raise Stop("Save the phone hotspot password with treehouse-stick secret hotspot-password.")
+        secrets["hotspot"] = password
+    if a.get("join_code_file") or a.get("saved_join_code"):
         if a["join"] or a.get("others") or not key:
-            raise Stop("Use --join-code-file with a one-time Tailscale key and without --join or --others.")
+            raise Stop("Use a joining code with a one-time Tailscale key and without --join or --others.")
         code = one(a["join_code_file"], "join-code").strip()
-        if code.startswith("{"):
-            try:
-                code = json.loads(code)["code"]
-            except (ValueError, KeyError, TypeError):
-                raise Stop("No joining code in the file.") from None
-        # This file runs on its own on the computer writing the stick. The installer checks the code with
-        # the main machine before writing a drive. Reject typing errors here too.
-        alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-        raw = re.sub(r"[\s-]+", "", str(code)).upper().translate(str.maketrans("OIL", "011"))
-        if (len(raw) != 25 or raw[0] not in "0123" or any(c not in alphabet for c in raw)
-                or raw[-1] != alphabet[hashlib.sha256(("treehouse-join-code:" + raw[:-1]).encode()).digest()[0] & 31]):
-            raise Stop("The file doesn't contain a valid joining code.")
-        secrets["join_code"] = raw
+        secrets["join_code"] = joining_code(code)
     return secrets
 
 
@@ -773,6 +857,8 @@ def plan_text(p):
     if a["wifi"]:
         copied.append(f"The Wi-Fi network {a['wifi']['name']}" + (" and its password" if p["secrets"]["wifi"] else " (open, no password)")
                       + " for any supported Wi-Fi adapter, even if you install by cable")
+        if a["wifi"].get("hotspot"):
+            copied.append(f"Backup hotspot {a['wifi']['hotspot']['name']} and its password. Setup can use mobile data (several GB).")
     if p["secrets"]["authkey"]:
         copied.append("A one-time Tailscale key (used once, then removed from the stick)")
     if p["secrets"].get("join_code"):
@@ -792,7 +878,12 @@ def plan_text(p):
                      "Before moving it, check that this machine has another working connection.")
     steps.append("Tailscale: nothing to do, the key signs the new machine in." if p["secrets"]["authkey"] else
                  "Tailscale: when the new machine shows a code on its screen, scan it with your phone and approve.")
-    steps.append("Your AI account (Claude, ChatGPT or Google): later, on the new machine's dashboard.")
+    if a.get("start_app"):
+        app = a["start_app"]
+        copied.append(f"Trusted system {app['kind']} from {app['source']} (can change the system)")
+        steps.append(f"After setup, sign in at {app['address']}.")
+    else:
+        steps.append("On another device on your Tailscale, sign in on the dashboard and choose Open T3.")
     out = ["THE PLAN (nothing has been changed yet)", "", "Will be ERASED:",
            f"  1. The USB stick in this computer: {drive_line(s)}", f"     On it now: {', '.join(s['contents']) or 'nothing found'}",
            f"  2. In the new machine: {target}", "Not touched: every other drive, here and there.", "", "The new machine:",
@@ -813,8 +904,9 @@ def cmd_plan(a):
         raise Stop(f"There is no drive {a.stick}. treehouse-stick look lists them.")
     if why_not(found[0], image["size"]):
         raise Stop(f"{a.stick} can't be used: {why_not(found[0], image['size'])}.")
-    files = {"join_code_file": os.path.abspath(a.join_code_file) if a.join_code_file else "", "others": a.others,
-             "wifi": a.wifi, "wifi_open": a.wifi_open, "join": a.join, "screen_signin": a.signin_on_screen,
+    files = {"saved_join_code": a.saved_join_code,
+             "join_code_file": os.path.abspath(a.join_code_file) if a.join_code_file else "", "others": a.others,
+             "hotspot": a.hotspot, "wifi": a.wifi, "wifi_open": a.wifi_open, "join": a.join, "screen_signin": a.signin_on_screen,
              "authkey_file": os.path.abspath(a.authkey_file) if a.authkey_file else "",
              "wifi_password_file": os.path.abspath(a.wifi_password_file) if a.wifi_password_file else ""}
     answers = answers_from(a, image)
@@ -1044,6 +1136,8 @@ def full_answers(plan):
         a["join_code"] = sec["join_code"]
     if a["wifi"]:
         a["wifi"] = {**a["wifi"], "password": sec["wifi"]}
+        if "hotspot" in sec:
+            a["wifi"]["hotspot"] = {**a["wifi"]["hotspot"], "password": sec["hotspot"]}
     return a
 
 
@@ -1140,8 +1234,9 @@ def cmd_file(a):
     """An image file with the answers: for a virtual machine, or to be written with another program."""
     if os.path.exists(a.out):
         raise Stop(f"{a.out} is already there.")
-    files = {"join_code_file": os.path.abspath(a.join_code_file) if a.join_code_file else "", "others": a.others,
-             "wifi": a.wifi, "wifi_open": a.wifi_open, "join": a.join, "authkey_file": a.authkey_file, "wifi_password_file": a.wifi_password_file,
+    files = {"saved_join_code": a.saved_join_code,
+             "join_code_file": os.path.abspath(a.join_code_file) if a.join_code_file else "", "others": a.others,
+             "hotspot": a.hotspot, "wifi": a.wifi, "wifi_open": a.wifi_open, "join": a.join, "authkey_file": a.authkey_file, "wifi_password_file": a.wifi_password_file,
              "screen_signin": a.signin_on_screen}
     answers = answers_from(a, {})
     if NEW_KEY in answers["keys"]:
@@ -1152,6 +1247,8 @@ def cmd_file(a):
         answers["join_code"] = sec["join_code"]
     if answers["wifi"]:
         answers["wifi"]["password"] = sec["wifi"]
+        if "hotspot" in sec:
+            answers["wifi"]["hotspot"]["password"] = sec["hotspot"]
     fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(fd, "wb") as f:
         for _off, b in image_chunks(a.image, answers):
@@ -1191,6 +1288,10 @@ def main(argv=None):
     s = ap.add_subparsers(dest="cmd", required=True)
 
     def answers(x):
+        apps = x.add_mutually_exclusive_group()
+        apps.add_argument("--app-module", help="trusted GitHub flake pinned by commit, with nixosModules.default")
+        apps.add_argument("--app-package", help="trusted GitHub flake pinned by commit, with packages.x86_64-linux.default")
+        x.add_argument("--app-address", help="first HTTPS sign-in address for the chosen app")
         x.add_argument("--host", required=True, help="the new machine's name")
         x.add_argument("--owner", required=True, help="the account on it")
         x.add_argument("--keys", action="append", help="file with SSH public keys that may sign in (repeatable)")
@@ -1198,11 +1299,14 @@ def main(argv=None):
         x.add_argument("--zone", default="", help="time zone, e.g. Europe/Berlin (default: this computer's)")
         x.add_argument("--drive", default="", help="the one drive that may be erased there: MODEL:END-OF-SERIAL, or the end of its serial number")
         x.add_argument("--wifi", help="Wi-Fi network to save on this machine, even when installing by cable")
+        x.add_argument("--hotspot", help="backup Wi-Fi name, with secret hotspot-password")
         x.add_argument("--wifi-open", action="store_true", help="that network has no password")
         x.add_argument("--wifi-password-file", default="", help="instead of `secret wifi-password`")
         x.add_argument("--authkey-file", default="", help="instead of `secret tailscale-key`")
         x.add_argument("--signin-on-screen", action="store_true", help="no Tailscale key: the new machine shows a code to scan")
-        x.add_argument("--join-code-file", default="", help="private file with the one-time code from the main machine")
+        codes = x.add_mutually_exclusive_group()
+        codes.add_argument("--saved-join-code", action="store_true", help="use the code from secret join-code")
+        codes.add_argument("--join-code-file", default="", help="private file with the one-time code from the main machine")
         x.add_argument("--join", default="", help="the main treehouse machine this one joins (needs a one-time Tailscale key)")
         x.add_argument("--others", default="", help="its other machines, with commas")
         x.add_argument("--passwordless-sudo", action="store_true", help="agents of the account may set up the machine by themselves")

@@ -10,6 +10,7 @@ import urllib.parse
 
 import sbcommon as sb
 import sbcrash
+import sbhealmerge
 import sbt3guard
 from sbboxcore import BRAND, CFG, HOME, ME, T3_PROXY, T3_UNIT, fed_peers, is_friend, sctl, user_env
 from sbboxt3 import (
@@ -595,6 +596,10 @@ def cmd_t3_tick(a):
         steward_tick()
     except Exception as ex:  # noqa: BLE001
         sbcrash.note("box", ex, "service problems in the T3 tick")
+    try:  # a maintainer's own repairs, only where they turned that on
+        sbhealmerge.tick(HOME)
+    except Exception as ex:  # noqa: BLE001
+        sbcrash.note("box", ex, "merging repairs, in the T3 tick")
     try:  # remote-recovery alerts that root couldn't hand over right away
         machine_trouble()
     except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick

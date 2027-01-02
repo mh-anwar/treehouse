@@ -290,6 +290,8 @@ def save_record(rec, saved):
             history.pop()
         if not history:
             del rec["usb_wifi"]
+    if rec is not saved:
+        sbrecord.remember_drives(rec, saved)
     os.makedirs(os.path.dirname(RECORD_SELF), mode=0o755, exist_ok=True)
     sb.write_json(RECORD_SELF, rec, mode=0o600)
     return rec
