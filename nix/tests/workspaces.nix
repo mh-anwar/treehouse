@@ -109,7 +109,8 @@ pkgs.testers.runNixOSTest {
         ada(oakbox, "cd trees/cart && echo two > app.txt && git commit -qam cart && echo half > half.txt")
         ref = "refs/treehouse/away/oakbox/cart"
         birchbox.wait_until_succeeds(at_home(f"cd shop && git show {ref}:half.txt | grep -q half"), timeout=180)
-        birchbox.succeed(at_home("cd shop && git show cart:app.txt | grep -q two"))
+        # the branch is a push of its own, after that one (sbworkspace.save)
+        birchbox.wait_until_succeeds(at_home("cd shop && git show cart:app.txt | grep -q two"), timeout=60)
 
     with subtest("power cut on the other machine: one agent at work, another start half way, a save half way"):
         ada(oakbox, "touch slow")
