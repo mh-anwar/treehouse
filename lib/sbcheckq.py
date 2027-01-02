@@ -317,7 +317,8 @@ class Queue:
         """Under pressure let checks drain to one. Never stop work already admitted. Keep the usual hold
         timeout so a hung check cannot block progress. A half minute clear avoids reopening on a single dip."""
         total, available = memory.get("MemTotal", 0), memory.get("MemAvailable")
-        low = total and available is not None and available < min(total // 10, 2 << 30)
+        # A tenth at any size: earlyoom stops programs at 8%, so a fixed 2 GB holds too late on a big machine
+        low = total and available is not None and available < total // 10
         if low or stalled >= 20:  # some avg60, the busy level in sbcommon.PRESSURE
             reason = "memory"
         elif any(total and free < min(total * critical_pct / 100, 4 << 30) for total, free in disks):

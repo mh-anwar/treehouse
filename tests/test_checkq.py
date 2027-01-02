@@ -235,6 +235,12 @@ class QueuePressure(unittest.TestCase):
             queue.measure_pressure(40, {}, 0, [], 10)
             self.assertEqual(queue.admit(40), [4])
 
+    def test_memory_holds_before_programs_are_stopped(self):
+        for gb, free, held in ((8, 0.9, False), (8, 0.7, True), (32, 3.5, False), (32, 2.9, True), (128, 11, True)):
+            queue = q.Queue(8)
+            queue.measure_pressure(0, {"MemTotal": gb << 30, "MemAvailable": int(free * (1 << 30))}, 0, [], 10)
+            self.assertEqual(bool(queue.pressure), held, f"{free} of {gb} GB free")   # earlyoom acts at 8%
+
     def test_pressure_does_not_advertise_spare_capacity_or_block_lone_job(self):
         queue = q.Queue(8, hold_max_s=10)
         queue.measure_pressure(0, {}, 0, [(1 << 40, 5 << 30)], 10)

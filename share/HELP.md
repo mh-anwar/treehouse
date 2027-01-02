@@ -137,8 +137,8 @@ is enough (`box help guard`).
   work, prints `[treehouse] ... waits its turn (#N in line)`, and starts by itself when a slot frees (the account with
   the fewest running checks first). It isn't hung: leave it, or run it in the background and do other work.
   Watch modes and dev servers don't count; a check stops holding its slot after {check_hold} minutes.
-  When memory or disk space runs low, or all active work spends a quarter of the last minute waiting on disk,
-  running checks continue. New checks take turns one at a time until
+  When less than a tenth of the memory is free, disk space runs low, or all active work spends a quarter of the last
+  minute waiting on disk, running checks continue. New checks take turns one at a time until
   the machine has had room for 30 seconds. Other machines see no spare slots during that time.
   One that uses many cores (a cargo or go build, a whole vitest suite) takes several slots, at most half. Nix builds,
   VMs and job containers are never paused; the cores they use come off the slots, at most half.

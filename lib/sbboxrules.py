@@ -757,6 +757,30 @@ def sync_t3_project_dir():
     open(T3_PROJECT_DIR_MARK, "a").close()
 
 
+GRADLE_IDLE = "org.gradle.daemon.idletimeout"
+
+
+def sync_gradle_idle():
+    """Accounts that were here before treehouse (the owner account) get the idle time new ones get from skel, once:
+    Gradle otherwise keeps every finished build's daemon for 3 hours, and six of them held 8 GB of a 32 GB machine.
+    Only that line: memory sizes in this file would win over a project's own. A value somebody set stays."""
+    folder, mark = os.path.join(HOME, ".gradle"), os.path.join(HOME, ".sharedbox", "gradle-idle-added")
+    if os.path.exists(mark) or not os.path.isdir(folder):
+        return
+    path = os.path.join(folder, "gradle.properties")
+    try:
+        with open(path, encoding="latin-1") as f:
+            cur = f.read()
+    except FileNotFoundError:
+        cur = ""
+    if not re.search(rf"^\s*{re.escape(GRADLE_IDLE)}\s*[=:\s]", cur, re.M):
+        with open(path, "a", encoding="latin-1") as f:   # appended, so a symlink to somebody's dotfiles stays one
+            f.write(("\n" if cur and not cur.endswith("\n") else "")
+                    + f"# treehouse: a build's helper leaves after 15 idle minutes, not 3 hours\n{GRADLE_IDLE}=900000\n")
+    os.makedirs(os.path.dirname(mark), exist_ok=True)
+    open(mark, "a").close()
+
+
 def sync_hooks():
     try:
         drop_legacy_hook()
@@ -776,6 +800,10 @@ def sync_hooks():
         pass
     try:
         sync_t3_project_dir()
+    except OSError:
+        pass
+    try:
+        sync_gradle_idle()
     except OSError:
         pass
 
