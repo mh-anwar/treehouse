@@ -73,6 +73,29 @@ class Look(unittest.TestCase):
         with mock.patch.object(D, "PROBE", "import time; time.sleep(60)"):
             self.assertEqual(D.probe("/nowhere", timeout=0.5)[0], "hangs")
 
+    def test_a_drive_list_that_is_slow_once_gets_a_second_try(self):
+        """lsblk takes no time normally; on a swamped machine it once missed its 30 s and the hourly pass failed."""
+        import importlib.machinery
+        import importlib.util
+        import types
+        path = os.path.join(sbtestenv.LIB, "sharedbox-janitor")
+        loader = importlib.machinery.SourceFileLoader("sbjanitor_drives_test", path)
+        jan = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(jan)
+        answers = iter([(None, ""), (0, '{"blockdevices": []}')])
+        asked = []
+        with mock.patch.object(D, "ask", lambda cmd, timeout, data=None: asked.append(timeout) or next(answers)), \
+                mock.patch.object(jan, "drive_places", lambda cfg, tree, old: []), \
+                mock.patch.object(jan, "tmp_in_memory", lambda: False), \
+                mock.patch.object(D, "STATE", os.path.join(tempfile.mkdtemp(dir=sbtestenv.TMP), "drives.json")), \
+                mock.patch("builtins.print"):
+            jan.cmd_drives({}, types.SimpleNamespace(dry_run=True))
+        self.assertEqual(asked, [30, 120])
+        answers = iter([(None, ""), (None, "")])
+        with mock.patch.object(D, "ask", lambda cmd, timeout, data=None: next(answers)), \
+                self.assertRaisesRegex(SystemExit, "didn't answer"):
+            jan.cmd_drives({}, types.SimpleNamespace(dry_run=True))
+
     def test_probe_and_backups(self):
         with tempfile.TemporaryDirectory() as d:
             said, free, total = D.probe(d)

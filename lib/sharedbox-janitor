@@ -1859,11 +1859,15 @@ def cmd_drives(cfg, a):
     """Look at every drive, then let each account's idle folders in /tmp go to the best one besides the system's."""
     import sbdrives as dr
     old = sb.read_json(dr.STATE, {}) or {}
-    _, out = dr.ask(["lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,SIZE,MODEL,TRAN,ROTA,RM,HOTPLUG,FSTYPE,UUID,MOUNTPOINTS"], 30)
+    lsblk = ["lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,SIZE,MODEL,TRAN,ROTA,RM,HOTPLUG,FSTYPE,UUID,MOUNTPOINTS"]
+    rc, out = dr.ask(lsblk, 30)
+    if rc is None:   # it takes no time normally: a machine swamped for a moment gets one more, longer try
+        rc, out = dr.ask(lsblk, 120)
     try:
         tree = json.loads(out)
     except ValueError:
-        sys.exit("the drives can't be listed")
+        sys.exit("the drives can't be listed: " + ("lsblk didn't answer in 2.5 minutes" if rc is None else
+                                                  f"lsblk gave no usable answer (exit {rc})"))
     boot, places, rows = dr.boot_id(), drive_places(cfg, tree, old), dr.inventory(tree)
     was = {d.get("name"): d.get("counts") for d in old.get("drives") or []}
     for d in rows:
